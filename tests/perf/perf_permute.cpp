@@ -139,7 +139,7 @@ static int perf_permute_net(int threads)
 }
 #endif // NCNN_STRING
 
-int main(int argc, char** argv)
+static int perf_permute_run(int argc, char** argv)
 {
     if (argc > 1 && (strcmp(argv[1], "--case") == 0 || strcmp(argv[1], "--naive-case") == 0))
     {
@@ -229,3 +229,18 @@ int main(int argc, char** argv)
     }
     return 0;
 }
+
+#ifdef main
+// perf_all renames main and calls every registered case with no arguments.
+int main()
+{
+    char program_name[] = "perf_permute";
+    char* argv[] = {program_name, 0};
+    return perf_permute_run(1, argv);
+}
+#else
+int main(int argc, char** argv)
+{
+    return perf_permute_run(argc, argv);
+}
+#endif

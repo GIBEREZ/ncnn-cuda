@@ -3,6 +3,10 @@
 
 #include "testutil.h"
 
+#if NCNN_CUDA
+#include <memory>
+#endif
+
 #if NCNN_VULKAN
 #include "command.h"
 #include "gpu.h"
@@ -51,6 +55,79 @@ static int test_instancenorm_1()
            || test_instancenorm(RandomMat(5, 4, 3, 3), 0.01f, 1)
            || test_instancenorm(RandomMat(3, 3, 2, 8), 0.002f, 1);
 }
+
+#if NCNN_CUDA
+static int test_instancenorm_cuda(const ncnn::Mat& a, float eps, int affine, bool inplace = true)
+{
+    const int typeindex = ncnn::layer_to_index("InstanceNorm");
+    const int channels = a.c;
+
+    ncnn::ParamDict pd;
+    pd.set(0, affine ? channels : 0);
+    pd.set(1, eps);
+    pd.set(2, affine);
+
+    std::vector<ncnn::Mat> weights;
+    if (affine)
+    {
+        weights.push_back(RandomMat(channels));
+        weights.push_back(RandomMat(channels));
+    }
+
+    ncnn::Mat expected;
+    int ret = test_layer_naive(typeindex, pd, weights, a, expected, 0);
+    if (ret != 0)
+        return ret;
+
+    std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(typeindex));
+    if (!op || !op->support_cuda || !op->support_inplace)
+    {
+        fprintf(stderr, "InstanceNorm CUDA inplace implementation is missing\n");
+        return -1;
+    }
+
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    ncnn::ModelBinFromMatArray mb(weights.data());
+    ncnn::CudaMat input_gpu;
+    ncnn::CudaMat output_gpu;
+    input_gpu.create_like(a);
+    ncnn::CudaMat& actual_gpu = inplace ? input_gpu : output_gpu;
+    ncnn::Mat actual = a.clone();
+    const size_t bytes = a.total() * a.elemsize;
+    if (op->load_param(pd) != 0 || op->load_model(mb) != 0 || !input_gpu.gpu_data || actual.empty()
+        || ncnn::cudaMemcpy(input_gpu.gpu_data, a.data, bytes, ncnn::cudaMemcpyHostToDevice) != ncnn::cudaSuccess
+        || (inplace ? op->forward_inplace(input_gpu, opt) : op->forward(input_gpu, output_gpu, opt)) != 0
+        || ncnn::cudaMemcpy(actual.data, actual_gpu.gpu_data, bytes, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess
+        || CompareMat(expected, actual) != 0)
+    {
+        fprintf(stderr, "test_instancenorm_cuda failed a.dims=%d a=(%d %d %d %d) eps=%g affine=%d inplace=%d\n",
+                a.dims, a.w, a.h, a.d, a.c, eps, affine, inplace);
+        return -1;
+    }
+
+    return 0;
+}
+
+static int test_instancenorm_cuda_shapes()
+{
+    return 0
+           || test_instancenorm_cuda(RandomMat(1), 1e-5f, 0)
+           || test_instancenorm_cuda(RandomMat(1, 1, 1), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(43, 3), 0.002f, 0)
+           || test_instancenorm_cuda(RandomMat(43, 3, 5), 0.002f, 1)
+           || test_instancenorm_cuda(RandomMat(5, 7, 9, 3), 0.01f, 0)
+           || test_instancenorm_cuda(RandomMat(5, 7, 9, 3), 0.01f, 1, false)
+           || test_instancenorm_cuda(RandomMat(64, 64, 128), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(32, 32, 256), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(16, 16, 512), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(8, 8, 512), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(224, 224, 64), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(224, 224, 3), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(4096, 1, 1), 1e-5f, 1)
+           || test_instancenorm_cuda(RandomMat(512, 1, 1), 1e-5f, 1);
+}
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 static ncnn::Mat instancenorm_reference(const ncnn::Mat& a, float eps)
@@ -241,6 +318,9 @@ int main()
     return 0
            || test_instancenorm_0()
            || test_instancenorm_1()
+#if NCNN_CUDA
+           || test_instancenorm_cuda_shapes()
+#endif // NCNN_CUDA
 #if NCNN_VULKAN
            || test_instancenorm_gpu_numerics()
            || test_instancenorm_gpu_dispatch()

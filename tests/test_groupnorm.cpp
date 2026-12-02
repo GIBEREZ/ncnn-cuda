@@ -6,11 +6,10 @@
 #include "layer_type.h"
 
 #include <limits.h>
+#include <math.h>
 
 #if NCNN_VULKAN
 #include "gpu.h"
-
-#include <math.h>
 #endif
 
 static int test_groupnorm(const ncnn::Mat& a, int group, float eps, int affine)
@@ -156,7 +155,6 @@ static int test_groupnorm_load_param()
 }
 #endif // NCNN_VALIDATION
 
-#if NCNN_VULKAN
 static ncnn::Mat groupnorm_reference(const ncnn::Mat& a, int group, float eps, int affine, const std::vector<ncnn::Mat>& weights)
 {
     // use double precision instead of the generic cpu layer's serial float sums
@@ -199,7 +197,9 @@ static ncnn::Mat groupnorm_reference(const ncnn::Mat& a, int group, float eps, i
     return expected;
 }
 
-static int test_groupnorm_gpu_reference(const ncnn::Mat& a, int group, int affine, float tolerance = 0.005f)
+typedef int (*GroupNormCheck)(const ncnn::ParamDict&, const std::vector<ncnn::Mat>&, ncnn::Option&, const ncnn::Mat&, const ncnn::Mat&, float);
+
+static int test_groupnorm_gpu_reference(GroupNormCheck check, const ncnn::Mat& a, int group, int affine, float tolerance = 0.005f)
 {
     const float eps = 1e-5f;
     const int channels = a.dims == 1 ? a.w : a.dims == 2 ? a.h : a.c;
@@ -220,6 +220,12 @@ static int test_groupnorm_gpu_reference(const ncnn::Mat& a, int group, int affin
     opt.use_fp16_arithmetic = false;
     opt.use_bf16_packed = false;
     opt.use_bf16_storage = false;
+    return check(pd, weights, opt, a, expected, tolerance);
+}
+
+#if NCNN_VULKAN
+static int check_groupnorm_vulkan(const ncnn::ParamDict& pd, const std::vector<ncnn::Mat>& weights, ncnn::Option& opt, const ncnn::Mat& a, const ncnn::Mat& expected, float tolerance)
+{
     for (int subgroup = 0; subgroup < 2; subgroup++)
     {
         opt.use_subgroup_ops = subgroup != 0;
@@ -228,24 +234,36 @@ static int test_groupnorm_gpu_reference(const ncnn::Mat& a, int group, int affin
         // allow rounding in the existing float coeffs/norm shaders, including FMA
         if (ret != 233 && (ret != 0 || CompareMat(expected, b, tolerance) != 0))
         {
-            fprintf(stderr, "test_groupnorm_gpu_reference failed a.dims=%d a=(%d %d %d %d) group=%d affine=%d subgroup=%d ret=%d\n", a.dims, a.w, a.h, a.d, a.c, group, affine, subgroup, ret);
+            fprintf(stderr, "test_groupnorm_gpu_reference failed a.dims=%d a=(%d %d %d %d) group=%d affine=%d subgroup=%d ret=%d\n", a.dims, a.w, a.h, a.d, a.c, pd.get(0, 1), pd.get(3, 1), subgroup, ret);
             return -1;
         }
     }
     return 0;
 }
+#endif // NCNN_VULKAN
 
-static int test_groupnorm_gpu_numerics()
+#if NCNN_CUDA
+static int check_groupnorm_cuda(const ncnn::ParamDict& pd, const std::vector<ncnn::Mat>& weights, ncnn::Option& opt, const ncnn::Mat& a, const ncnn::Mat& expected, float tolerance)
 {
-    if (ncnn::get_gpu_count() == 0)
-        return 0;
+    ncnn::Mat b;
+    int ret = test_layer_cuda(ncnn::layer_to_index("GroupNorm"), pd, weights, opt, a, b, ncnn::Mat(), 0);
+    if (ret != 0 || CompareMat(expected, b, tolerance) != 0)
+    {
+        fprintf(stderr, "test_groupnorm_cuda_reference failed a.dims=%d a=(%d %d %d %d) group=%d affine=%d ret=%d\n", a.dims, a.w, a.h, a.d, a.c, pd.get(0, 1), pd.get(3, 1), ret);
+        return -1;
+    }
+    return 0;
+}
+#endif // NCNN_CUDA
 
+static int test_groupnorm_gpu_numerics(GroupNormCheck check)
+{
     const int channels[] = {1, 4};
     for (int c = 0; c < 2; c++)
     {
         ncnn::Mat a(128, 128, channels[c]);
         a.fill(100.1f);
-        if (test_groupnorm_gpu_reference(a, channels[c], 0) != 0)
+        if (test_groupnorm_gpu_reference(check, a, channels[c], 0) != 0)
             return -1;
     }
 
@@ -259,17 +277,14 @@ static int test_groupnorm_gpu_numerics()
             for (int i = 0; i < a.w * a.h; i++)
                 ptr[i] = 10.f + q * 0.5f + (i % 7 - 3) * 0.125f;
         }
-        if (test_groupnorm_gpu_reference(a, groups[g], 1) != 0)
+        if (test_groupnorm_gpu_reference(check, a, groups[g], 1) != 0)
             return -1;
     }
     return 0;
 }
 
-static int test_groupnorm_gpu_variance()
+static int test_groupnorm_gpu_variance(GroupNormCheck check)
 {
-    if (ncnn::get_gpu_count() == 0)
-        return 0;
-
     const int shapes[][3] = {{1024, 512, 4}, {1024, 128, 17}};
     for (int c = 0; c < 2; c++)
     {
@@ -292,22 +307,23 @@ static int test_groupnorm_gpu_variance()
             ptr0[i] = 64.f;
             ptr1[i] = -64.f;
         }
-        if (test_groupnorm_gpu_reference(a, 1, 0, 0.0001f) != 0)
+        if (test_groupnorm_gpu_reference(check, a, 1, 0, 0.0001f) != 0)
             return -1;
     }
     return 0;
 }
 
-static int test_groupnorm_gpu_dispatch()
+static int test_groupnorm_gpu_dispatch(GroupNormCheck check)
 {
-    if (ncnn::get_gpu_count() == 0)
-        return 0;
-
     ncnn::Mat a(65536);
     a.fill(1.f);
-    return test_groupnorm_gpu_reference(a, 65536, 0);
+    return test_groupnorm_gpu_reference(check, a, 65536, 0);
 }
-#endif // NCNN_VULKAN
+
+static inline int test_groupnorm_gpu_cases(GroupNormCheck check)
+{
+    return test_groupnorm_gpu_numerics(check) || test_groupnorm_gpu_variance(check) || test_groupnorm_gpu_dispatch(check);
+}
 
 int main()
 {
@@ -319,10 +335,11 @@ int main()
            || test_groupnorm_2()
            || test_groupnorm_3()
 #if NCNN_VULKAN
-           || test_groupnorm_gpu_numerics()
-           || test_groupnorm_gpu_variance()
-           || test_groupnorm_gpu_dispatch()
+           || (ncnn::get_gpu_count() > 0 && test_groupnorm_gpu_cases(check_groupnorm_vulkan))
 #endif // NCNN_VULKAN
+#if NCNN_CUDA
+           || test_groupnorm_gpu_cases(check_groupnorm_cuda)
+#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_groupnorm_load_param()
 #endif // NCNN_VALIDATION
