@@ -1,0 +1,746 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "reduction_cuda.h"
+
+#include <float.h>
+
+namespace ncnn {
+
+enum ReductionCudaOp
+{
+    ReductionCudaOp_SUM = Reduction::ReductionOp_SUM,
+    ReductionCudaOp_ASUM = Reduction::ReductionOp_ASUM,
+    ReductionCudaOp_SUMSQ = Reduction::ReductionOp_SUMSQ,
+    ReductionCudaOp_MEAN = Reduction::ReductionOp_MEAN,
+    ReductionCudaOp_MAX = Reduction::ReductionOp_MAX,
+    ReductionCudaOp_MIN = Reduction::ReductionOp_MIN,
+    ReductionCudaOp_PROD = Reduction::ReductionOp_PROD,
+    ReductionCudaOp_L1 = Reduction::ReductionOp_L1,
+    ReductionCudaOp_L2 = Reduction::ReductionOp_L2,
+    ReductionCudaOp_LogSum = Reduction::ReductionOp_LogSum,
+    ReductionCudaOp_LogSumExp = Reduction::ReductionOp_LogSumExp
+};
+
+struct ReductionCudaParam
+{
+    int op;
+    int dims;
+
+    int in_w;
+    int in_h;
+    int in_d;
+    int in_c;
+    int in_cstep;
+
+    int out_dims;
+    int out_w;
+    int out_h;
+    int out_d;
+    int out_c;
+    int out_cstep;
+    int out_total;
+
+    int reduce_w;
+    int reduce_h;
+    int reduce_d;
+    int reduce_c;
+    int reduce_size;
+
+    int map_w;
+    int map_h;
+    int map_d;
+    int map_c;
+
+    float coeff;
+};
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_init()
+{
+    if constexpr (OP == ReductionCudaOp_MAX)
+        return -FLT_MAX;
+    if constexpr (OP == ReductionCudaOp_MIN)
+        return FLT_MAX;
+    if constexpr (OP == ReductionCudaOp_PROD)
+        return 1.f;
+    return 0.f;
+}
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_apply(float acc, float v)
+{
+    if constexpr (OP == ReductionCudaOp_ASUM || OP == ReductionCudaOp_L1)
+        return acc + fabsf(v);
+    if constexpr (OP == ReductionCudaOp_SUMSQ || OP == ReductionCudaOp_L2)
+        return acc + v * v;
+    if constexpr (OP == ReductionCudaOp_MAX)
+        return acc > v ? acc : v;
+    if constexpr (OP == ReductionCudaOp_MIN)
+        return acc < v ? acc : v;
+    if constexpr (OP == ReductionCudaOp_PROD)
+        return acc * v;
+    return acc + v;
+}
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_combine(float a, float b)
+{
+    if constexpr (OP == ReductionCudaOp_MAX)
+        return a > b ? a : b;
+    if constexpr (OP == ReductionCudaOp_MIN)
+        return a < b ? a : b;
+    if constexpr (OP == ReductionCudaOp_PROD)
+        return a * b;
+    return a + b;
+}
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_warp_reduce(float value)
+{
+    for (int offset = 16; offset > 0; offset >>= 1)
+    {
+        const float other = __shfl_down_sync(0xffffffffu, value, offset);
+        value = reduction_cuda_combine<OP>(value, other);
+    }
+
+    return value;
+}
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_block_reduce(float value, float* warp_values)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warp_count = (blockDim.x + 31) >> 5;
+
+    value = reduction_cuda_warp_reduce<OP>(value);
+    if (lane == 0)
+        warp_values[warp] = value;
+    __syncthreads();
+
+    if (warp == 0)
+    {
+        value = lane < warp_count ? warp_values[lane] : reduction_cuda_init<OP>();
+        value = reduction_cuda_warp_reduce<OP>(value);
+        if (lane == 0)
+            warp_values[0] = value;
+    }
+    __syncthreads();
+
+    return warp_values[0];
+}
+
+template<int OP>
+static __device__ __forceinline__ float reduction_cuda_finalize(float value, float coeff)
+{
+    if constexpr (OP == ReductionCudaOp_LogSum)
+        value = logf(value);
+    if constexpr (OP == ReductionCudaOp_L2)
+        value = sqrtf(value < FLT_MIN ? 0.f : value);
+
+    return coeff == 1.f ? value : value * coeff;
+}
+
+static __device__ __forceinline__ void reduction_cuda_decode_output(int index, const ReductionCudaParam& p,
+                                                                    int& ow, int& oh, int& od, int& oc)
+{
+    ow = 0;
+    oh = 0;
+    od = 0;
+    oc = 0;
+
+    if (p.out_dims == 1)
+    {
+        ow = index;
+    }
+    else if (p.out_dims == 2)
+    {
+        ow = index % p.out_w;
+        oh = index / p.out_w;
+    }
+    else if (p.out_dims == 3)
+    {
+        ow = index % p.out_w;
+        const int t = index / p.out_w;
+        oh = t % p.out_h;
+        oc = t / p.out_h;
+    }
+    else
+    {
+        ow = index % p.out_w;
+        const int t0 = index / p.out_w;
+        oh = t0 % p.out_h;
+        const int t1 = t0 / p.out_h;
+        od = t1 % p.out_d;
+        oc = t1 / p.out_d;
+    }
+}
+
+static __device__ __forceinline__ int reduction_cuda_input_base(int ow, int oh, int od, int oc,
+                                                                const ReductionCudaParam& p)
+{
+    int coordinate[4] = {0, 0, 0, 0};
+    if (p.map_w >= 0)
+        coordinate[p.map_w] = ow;
+    if (p.map_h >= 0)
+        coordinate[p.map_h] = oh;
+    if (p.map_d >= 0)
+        coordinate[p.map_d] = od;
+    if (p.map_c >= 0)
+        coordinate[p.map_c] = oc;
+
+    return coordinate[0] * p.in_cstep
+           + coordinate[1] * p.in_h * p.in_w
+           + coordinate[2] * p.in_w
+           + coordinate[3];
+}
+
+static __device__ __forceinline__ int reduction_cuda_output_offset(int ow, int oh, int od, int oc,
+                                                                   const ReductionCudaParam& p)
+{
+    if (p.out_dims == 1)
+        return ow;
+    if (p.out_dims == 2)
+        return oh * p.out_w + ow;
+    if (p.out_dims == 3)
+        return oc * p.out_cstep + oh * p.out_w + ow;
+
+    return oc * p.out_cstep + od * p.out_h * p.out_w + oh * p.out_w + ow;
+}
+
+template<int OP>
+__global__ void reduction_cuda_contiguous_kernel(const float* __restrict__ bottom_blob,
+                                                 float* __restrict__ top_blob, ReductionCudaParam p)
+{
+    __shared__ float warp_values[32];
+
+    const int output_index = blockIdx.x;
+    if (output_index >= p.out_total)
+        return;
+
+    int ow, oh, od, oc;
+    reduction_cuda_decode_output(output_index, p, ow, oh, od, oc);
+
+    const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
+    const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
+
+    float acc = reduction_cuda_init<OP>();
+    for (int i = threadIdx.x; i < p.reduce_size; i += blockDim.x)
+        acc = reduction_cuda_apply<OP>(acc, bottom_blob[input_base + i]);
+
+    acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
+    if (threadIdx.x == 0)
+        top_blob[output_offset] = reduction_cuda_finalize<OP>(acc, p.coeff);
+}
+
+template<int OP>
+__global__ void reduction_cuda_strided_kernel(const float* __restrict__ bottom_blob,
+                                              float* __restrict__ top_blob, ReductionCudaParam p)
+{
+    __shared__ float warp_values[32];
+
+    const int output_index = blockIdx.x;
+    if (output_index >= p.out_total)
+        return;
+
+    int ow, oh, od, oc;
+    reduction_cuda_decode_output(output_index, p, ow, oh, od, oc);
+
+    const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
+    const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
+    const int plane_size = p.in_h * p.in_w;
+
+    float acc = reduction_cuda_init<OP>();
+    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
+    {
+        int index = t;
+
+        int iw = 0;
+        int ih = 0;
+        int id = 0;
+        int ic = 0;
+
+        if (p.reduce_w)
+        {
+            iw = index % p.in_w;
+            index /= p.in_w;
+        }
+        if (p.reduce_h)
+        {
+            ih = index % p.in_h;
+            index /= p.in_h;
+        }
+        if (p.dims == 4 && p.reduce_d)
+        {
+            id = index % p.in_d;
+            index /= p.in_d;
+        }
+        if (p.dims >= 3 && p.reduce_c)
+        {
+            ic = index % p.in_c;
+        }
+
+        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
+        acc = reduction_cuda_apply<OP>(acc, bottom_blob[input_offset]);
+    }
+
+    acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
+    if (threadIdx.x == 0)
+        top_blob[output_offset] = reduction_cuda_finalize<OP>(acc, p.coeff);
+}
+
+template<int OP>
+__global__ void reduction_cuda_multiblock_partial_kernel(const float* __restrict__ bottom_blob,
+                                                         float* __restrict__ partials, int reduce_size)
+{
+    __shared__ float warp_values[32];
+
+    float acc = reduction_cuda_init<OP>();
+    const int stride = blockDim.x * gridDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < reduce_size; i += stride)
+        acc = reduction_cuda_apply<OP>(acc, bottom_blob[i]);
+
+    acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
+    if (threadIdx.x == 0)
+        partials[blockIdx.x] = acc;
+}
+
+template<int OP>
+__global__ void reduction_cuda_multiblock_final_kernel(const float* __restrict__ partials,
+                                                       float* __restrict__ top_blob, int partial_count, float coeff)
+{
+    __shared__ float warp_values[32];
+
+    float acc = reduction_cuda_init<OP>();
+    for (int i = threadIdx.x; i < partial_count; i += blockDim.x)
+        acc = reduction_cuda_apply<OP>(acc, partials[i]);
+
+    acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
+    if (threadIdx.x == 0)
+        top_blob[0] = reduction_cuda_finalize<OP>(acc, coeff);
+}
+
+__global__ void reduction_cuda_logsumexp_contiguous_kernel(const float* __restrict__ bottom_blob,
+                                                           float* __restrict__ top_blob, ReductionCudaParam p)
+{
+    __shared__ float warp_values[32];
+
+    const int output_index = blockIdx.x;
+    if (output_index >= p.out_total)
+        return;
+
+    int ow, oh, od, oc;
+    reduction_cuda_decode_output(output_index, p, ow, oh, od, oc);
+
+    const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
+    const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
+
+    float max_value = -FLT_MAX;
+    for (int i = threadIdx.x; i < p.reduce_size; i += blockDim.x)
+        max_value = fmaxf(max_value, bottom_blob[input_base + i]);
+    max_value = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(max_value, warp_values);
+
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < p.reduce_size; i += blockDim.x)
+        sum += expf(bottom_blob[input_base + i] - max_value);
+    sum = reduction_cuda_block_reduce<ReductionCudaOp_SUM>(sum, warp_values);
+
+    if (threadIdx.x == 0)
+        top_blob[output_offset] = (max_value + logf(sum)) * p.coeff;
+}
+
+__global__ void reduction_cuda_logsumexp_strided_kernel(const float* __restrict__ bottom_blob,
+                                                        float* __restrict__ top_blob, ReductionCudaParam p)
+{
+    __shared__ float warp_values[32];
+
+    const int output_index = blockIdx.x;
+    if (output_index >= p.out_total)
+        return;
+
+    int ow, oh, od, oc;
+    reduction_cuda_decode_output(output_index, p, ow, oh, od, oc);
+
+    const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
+    const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
+    const int plane_size = p.in_h * p.in_w;
+
+    float max_value = -FLT_MAX;
+    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
+    {
+        int index = t;
+        int iw = 0;
+        int ih = 0;
+        int id = 0;
+        int ic = 0;
+
+        if (p.reduce_w)
+        {
+            iw = index % p.in_w;
+            index /= p.in_w;
+        }
+        if (p.reduce_h)
+        {
+            ih = index % p.in_h;
+            index /= p.in_h;
+        }
+        if (p.dims == 4 && p.reduce_d)
+        {
+            id = index % p.in_d;
+            index /= p.in_d;
+        }
+        if (p.dims >= 3 && p.reduce_c)
+            ic = index % p.in_c;
+
+        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
+        max_value = fmaxf(max_value, bottom_blob[input_offset]);
+    }
+    max_value = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(max_value, warp_values);
+
+    float sum = 0.f;
+    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
+    {
+        int index = t;
+        int iw = 0;
+        int ih = 0;
+        int id = 0;
+        int ic = 0;
+
+        if (p.reduce_w)
+        {
+            iw = index % p.in_w;
+            index /= p.in_w;
+        }
+        if (p.reduce_h)
+        {
+            ih = index % p.in_h;
+            index /= p.in_h;
+        }
+        if (p.dims == 4 && p.reduce_d)
+        {
+            id = index % p.in_d;
+            index /= p.in_d;
+        }
+        if (p.dims >= 3 && p.reduce_c)
+            ic = index % p.in_c;
+
+        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
+        sum += expf(bottom_blob[input_offset] - max_value);
+    }
+    sum = reduction_cuda_block_reduce<ReductionCudaOp_SUM>(sum, warp_values);
+
+    if (threadIdx.x == 0)
+        top_blob[output_offset] = (max_value + logf(sum)) * p.coeff;
+}
+
+static int reduction_cuda_block_size(int reduce_size)
+{
+    if (reduce_size <= 64)
+        return 32;
+    if (reduce_size <= 256)
+        return 64;
+    if (reduce_size <= 1024)
+        return 128;
+    return 256;
+}
+
+template<int OP>
+static int reduction_cuda_launch(const float* bottom_blob, float* top_blob, const ReductionCudaParam& p, bool contiguous)
+{
+    // clang-format off
+    const int block_size = reduction_cuda_block_size(p.reduce_size);
+    if (contiguous)
+        reduction_cuda_contiguous_kernel<OP><<<p.out_total, block_size>>>(bottom_blob, top_blob, p);
+    else
+        reduction_cuda_strided_kernel<OP><<<p.out_total, block_size>>>(bottom_blob, top_blob, p);
+    // clang-format on
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+static int reduction_cuda_launch(int op, const float* bottom_blob, float* top_blob, const ReductionCudaParam& p, bool contiguous)
+{
+    if (op == ReductionCudaOp_LogSumExp)
+    {
+        // clang-format off
+        const int block_size = reduction_cuda_block_size(p.reduce_size);
+        if (contiguous)
+            reduction_cuda_logsumexp_contiguous_kernel<<<p.out_total, block_size>>>(bottom_blob, top_blob, p);
+        else
+            reduction_cuda_logsumexp_strided_kernel<<<p.out_total, block_size>>>(bottom_blob, top_blob, p);
+        // clang-format on
+
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
+    switch (op)
+    {
+    case ReductionCudaOp_SUM:
+        return reduction_cuda_launch<ReductionCudaOp_SUM>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_ASUM:
+        return reduction_cuda_launch<ReductionCudaOp_ASUM>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_SUMSQ:
+        return reduction_cuda_launch<ReductionCudaOp_SUMSQ>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_MEAN:
+        return reduction_cuda_launch<ReductionCudaOp_MEAN>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_MAX:
+        return reduction_cuda_launch<ReductionCudaOp_MAX>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_MIN:
+        return reduction_cuda_launch<ReductionCudaOp_MIN>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_PROD:
+        return reduction_cuda_launch<ReductionCudaOp_PROD>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_L1:
+        return reduction_cuda_launch<ReductionCudaOp_L1>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_L2:
+        return reduction_cuda_launch<ReductionCudaOp_L2>(bottom_blob, top_blob, p, contiguous);
+    case ReductionCudaOp_LogSum:
+        return reduction_cuda_launch<ReductionCudaOp_LogSum>(bottom_blob, top_blob, p, contiguous);
+    default:
+        return -1;
+    }
+}
+
+template<int OP>
+static int reduction_cuda_launch_multiblock(const float* bottom_blob, float* top_blob,
+                                            float* partials, int reduce_size, int partial_count, float coeff)
+{
+    // clang-format off
+    const int block_size = 256;
+    reduction_cuda_multiblock_partial_kernel<OP><<<partial_count, block_size>>>(
+        bottom_blob, partials, reduce_size);
+    reduction_cuda_multiblock_final_kernel<OP><<<1, block_size>>>(
+        partials, top_blob, partial_count, coeff);
+    // clang-format on
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+static int reduction_cuda_launch_multiblock(int op, const float* bottom_blob, float* top_blob,
+                                            float* partials, int reduce_size, int partial_count, float coeff)
+{
+    switch (op)
+    {
+    case ReductionCudaOp_SUM:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_SUM>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_ASUM:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_ASUM>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_SUMSQ:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_SUMSQ>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_MEAN:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_MEAN>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_MAX:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_MAX>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_MIN:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_MIN>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_PROD:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_PROD>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_L1:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_L1>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_L2:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_L2>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    case ReductionCudaOp_LogSum:
+        return reduction_cuda_launch_multiblock<ReductionCudaOp_LogSum>(
+            bottom_blob, top_blob, partials, reduce_size, partial_count, coeff);
+    default:
+        return -1;
+    }
+}
+
+static bool reduction_cuda_reuse_output(const CudaMat& top_blob, int dims, int w, int h, int d, int c, size_t elemsize)
+{
+    return top_blob.dims == dims && top_blob.w == w && top_blob.h == h
+           && top_blob.d == d && top_blob.c == c && top_blob.elemsize == elemsize;
+}
+
+static int reduction_cuda_prepare_output(CudaMat& top_blob, int dims, int w, int h, int d, int c, size_t elemsize)
+{
+    if (reduction_cuda_reuse_output(top_blob, dims, w, h, d, c, elemsize))
+        return 0;
+
+    top_blob.release();
+
+    if (dims == 1)
+        top_blob.create(w, elemsize);
+    else if (dims == 2)
+        top_blob.create(w, h, elemsize);
+    else if (dims == 3)
+        top_blob.create(w, h, c, elemsize);
+    else if (dims == 4)
+        top_blob.create(w, h, d, c, elemsize);
+    else
+        return -1;
+
+    return top_blob.empty() ? -100 : 0;
+}
+
+static void reduction_cuda_resolve_output_mapping(const CudaMat& bottom_blob, bool keepdims, bool reduce_w,
+                                                  bool reduce_h, bool reduce_d, bool reduce_c, int outdims,
+                                                  int& map_w, int& map_h, int& map_d, int& map_c)
+{
+    const int dims = bottom_blob.dims;
+
+    if (keepdims)
+    {
+        map_w = 3;
+        map_h = dims >= 2 ? 2 : -1;
+        map_d = dims >= 4 ? 1 : -1;
+        map_c = dims >= 3 ? 0 : -1;
+        return;
+    }
+
+    map_w = -1;
+    map_h = -1;
+    map_d = -1;
+    map_c = -1;
+
+    int surviving[4];
+    int surviving_count = 0;
+
+    if (dims >= 3 && !reduce_c)
+        surviving[surviving_count++] = 0;
+    if (dims >= 4 && !reduce_d)
+        surviving[surviving_count++] = 1;
+    if (dims >= 2 && !reduce_h)
+        surviving[surviving_count++] = 2;
+    if (!reduce_w)
+        surviving[surviving_count++] = 3;
+
+    if (surviving_count >= 1)
+        map_w = surviving[surviving_count - 1];
+    if (surviving_count >= 2)
+        map_h = surviving[surviving_count - 2];
+    if (surviving_count >= 3)
+    {
+        if (outdims >= 4)
+            map_d = surviving[surviving_count - 3];
+        else
+            map_c = surviving[surviving_count - 3];
+    }
+    if (surviving_count >= 4)
+        map_c = surviving[surviving_count - 4];
+}
+
+int Reduction_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) const
+{
+    if (bottom_blob.empty() || !bottom_blob.gpu_data || bottom_blob.elemsize != sizeof(float))
+        return -1;
+    if (bottom_blob.dims < 1 || bottom_blob.dims > 4)
+        return -1;
+    if (operation < ReductionCudaOp_SUM || operation > ReductionCudaOp_LogSumExp)
+        return -1;
+
+    Mat bottom_shape;
+    bottom_shape.dims = bottom_blob.dims;
+    bottom_shape.w = bottom_blob.w;
+    bottom_shape.h = bottom_blob.h;
+    bottom_shape.d = bottom_blob.d;
+    bottom_shape.c = bottom_blob.c;
+
+    bool reduce_w, reduce_h, reduce_d, reduce_c;
+    int outdims, outw, outh, outd, outc;
+    resolve_reduce_flags_and_output_shape(bottom_shape, reduce_w, reduce_h, reduce_d, reduce_c,
+                                          outdims, outw, outh, outd, outc);
+
+    const int output_dims = outdims == 0 ? 1 : outdims;
+    int ret = reduction_cuda_prepare_output(top_blob, output_dims, outw, outh, outd, outc, bottom_blob.elemsize);
+    if (ret != 0)
+        return ret;
+
+    ReductionCudaParam p;
+    p.op = operation;
+    p.dims = bottom_blob.dims;
+    p.in_w = bottom_blob.w;
+    p.in_h = bottom_blob.h;
+    p.in_d = bottom_blob.d;
+    p.in_c = bottom_blob.c;
+    p.in_cstep = (int)bottom_blob.cstep;
+    p.out_dims = top_blob.dims;
+    p.out_w = top_blob.w;
+    p.out_h = top_blob.h;
+    p.out_d = top_blob.d;
+    p.out_c = top_blob.c;
+    p.out_cstep = (int)top_blob.cstep;
+    p.out_total = top_blob.w * top_blob.h * top_blob.d * top_blob.c;
+    p.reduce_w = reduce_w ? 1 : 0;
+    p.reduce_h = reduce_h ? 1 : 0;
+    p.reduce_d = reduce_d ? 1 : 0;
+    p.reduce_c = reduce_c ? 1 : 0;
+    p.reduce_size = 1;
+    if (reduce_w)
+        p.reduce_size *= bottom_blob.w;
+    if (reduce_h)
+        p.reduce_size *= bottom_blob.h;
+    if (bottom_blob.dims == 4 && reduce_d)
+        p.reduce_size *= bottom_blob.d;
+    if (bottom_blob.dims >= 3 && reduce_c)
+        p.reduce_size *= bottom_blob.c;
+
+    reduction_cuda_resolve_output_mapping(bottom_blob, keepdims, reduce_w, reduce_h, reduce_d, reduce_c,
+                                          outdims, p.map_w, p.map_h, p.map_d, p.map_c);
+
+    float output_coeff = coeff;
+    if (operation == ReductionOp_MEAN)
+    {
+        int scale = 1;
+        if (bottom_blob.dims == 1)
+        {
+            scale = bottom_blob.w;
+        }
+        else
+        {
+            if (reduce_w)
+                scale *= bottom_blob.w;
+            if (reduce_h)
+                scale *= bottom_blob.h;
+            if (bottom_blob.dims == 4 && reduce_d)
+                scale *= bottom_blob.d;
+            if (bottom_blob.dims >= 3 && reduce_c)
+                scale *= bottom_blob.c;
+        }
+        output_coeff = coeff / scale;
+    }
+    p.coeff = output_coeff;
+
+    const bool reduce_channel = bottom_blob.dims >= 3 && reduce_c;
+    const bool reduce_depth = bottom_blob.dims == 4 && reduce_d;
+    const bool contiguous = !reduce_channel && reduce_w
+                            && (!reduce_h || reduce_w)
+                            && (!reduce_depth || (reduce_h && reduce_w));
+
+    const float* bottom_ptr = static_cast<const float*>(bottom_blob.gpu_data);
+    float* top_ptr = static_cast<float*>(top_blob.gpu_data);
+
+    if (contiguous && p.out_total == 1 && p.reduce_size >= 65536 && operation != ReductionOp_LogSumExp)
+    {
+        int partial_count = (p.reduce_size + 4095) / 4096;
+        if (partial_count > 256)
+            partial_count = 256;
+
+        if (partials_cuda.empty() || partials_cuda.dims != 1 || partials_cuda.w != partial_count
+            || partials_cuda.elemsize != sizeof(float) || !partials_cuda.gpu_data)
+        {
+            partials_cuda.release();
+            partials_cuda.create(partial_count);
+        }
+        if (partials_cuda.empty())
+            return -100;
+
+        float* partials_ptr = static_cast<float*>(partials_cuda.gpu_data);
+        return reduction_cuda_launch_multiblock(operation, bottom_ptr, top_ptr, partials_ptr,
+                                                p.reduce_size, partial_count, p.coeff);
+    }
+
+    return reduction_cuda_launch(operation, bottom_ptr, top_ptr, p, contiguous);
+}
+
+} // namespace ncnn
