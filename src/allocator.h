@@ -57,7 +57,7 @@ static NCNN_FORCEINLINE void* fastMalloc(size_t size)
 {
 #if _MSC_VER
     return _aligned_malloc(size + NCNN_MALLOC_OVERREAD, NCNN_MALLOC_ALIGN);
-#elif (defined(__unix__) || defined(__APPLE__)) && _POSIX_C_SOURCE >= 200112L || (__ANDROID__ && __ANDROID_API__ >= 17)
+#elif ((defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)) || (__ANDROID__ && __ANDROID_API__ >= 17)
     void* ptr = 0;
     if (posix_memalign(&ptr, NCNN_MALLOC_ALIGN, size + NCNN_MALLOC_OVERREAD))
         ptr = 0;
@@ -80,7 +80,7 @@ static NCNN_FORCEINLINE void fastFree(void* ptr)
     {
 #if _MSC_VER
         _aligned_free(ptr);
-#elif (defined(__unix__) || defined(__APPLE__)) && _POSIX_C_SOURCE >= 200112L || (__ANDROID__ && __ANDROID_API__ >= 17)
+#elif ((defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)) || (__ANDROID__ && __ANDROID_API__ >= 17)
         free(ptr);
 #elif __ANDROID__ && __ANDROID_API__ < 17
         free(ptr);
@@ -229,6 +229,13 @@ public:
 
     // initialize and modified by mat
     int refcount;
+
+    // storage type assigned by allocator
+    // 0 = device buffer
+    // 1 = host buffer
+    // 2 = cpu memory
+    // 3 = file mapping
+    int storage_type;
 };
 
 class NCNN_EXPORT VkImageMemory
@@ -287,6 +294,9 @@ public:
     uint32_t reserved_type_index;
     bool mappable;
     bool coherent;
+    // HOST_CACHED. Reading write-combined (uncached) memory from the CPU is
+    // ~30x slower than cached, so downloads must not memcpy out of it.
+    bool cached;
 
 protected:
     VkBuffer create_buffer(size_t size, VkBufferUsageFlags usage);
@@ -333,6 +343,20 @@ public:
     }
     virtual ~VkWeightAllocator();
 
+    // UTF-8, set before allocating weights; null or empty uses the system directory
+    void set_weight_file_directory(const char* path);
+
+    // configure before allocating weights
+    void set_weights_in_disk(bool enable);
+    // limit resident allocations, placing weights in loading order; zero disables a tier
+    void set_weight_memory_limit(size_t device_memory_limit, size_t host_memory_limit);
+
+    // flush and seal file weights after uploads complete
+    int finalize_weights();
+
+    // actual resident Vulkan and CPU host allocations, including padding; excludes temporary weights and file mappings
+    void get_weight_memory_usage(uint64_t& device_bytes, uint64_t& host_bytes) const;
+
 public:
     // release all blocks immediately
     virtual void clear();
@@ -342,6 +366,9 @@ public:
     virtual void fastFree(VkBufferMemory* ptr);
     virtual VkImageMemory* fastMalloc(int w, int h, int c, size_t elemsize, int elempack);
     virtual void fastFree(VkImageMemory* ptr);
+
+    virtual int flush(VkBufferMemory* ptr);
+    virtual int invalidate(VkBufferMemory* ptr);
 
 private:
     VkWeightAllocator(const VkWeightAllocator&);

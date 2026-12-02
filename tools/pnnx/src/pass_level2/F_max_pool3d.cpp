@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "pass_level2.h"
+#include "pooling.h"
 
 #include <float.h>
 
@@ -15,8 +16,8 @@ public:
         return R"PNNXIR(7767517
 8 7
 pnnx.Input              input       0 1 input
+pnnx.Input              input_1     0 1 stride
 prim::Constant          op_0        0 1 kernel_size value=%kernel_size
-prim::Constant          op_1        0 1 stride value=%stride
 prim::Constant          op_2        0 1 padding value=%padding
 prim::Constant          op_3        0 1 dilation value=%dilation
 prim::Constant          op_4        0 1 ceil_mode value=%ceil_mode
@@ -30,9 +31,17 @@ pnnx.Output             output      1 0 out
         return "F.max_pool3d";
     }
 
+    bool match(const std::map<std::string, const Operator*>& matched_operators, const std::map<std::string, Parameter>& /*captured_params*/, const std::map<std::string, Attribute>& /*captured_attrs*/) const
+    {
+        const Operator* stride = matched_operators.at("op_5")->inputs[2]->producer;
+        return match_pooling_stride(stride);
+    }
+
     void write(Operator* op, const std::map<std::string, Parameter>& captured_params) const
     {
         GraphRewriterPass::write(op, captured_params);
+
+        write_pooling_stride(op);
 
         op->params["return_indices"] = false;
     }
@@ -46,8 +55,8 @@ public:
         return R"PNNXIR(7767517
 8 8
 pnnx.Input              input       0 1 input
+pnnx.Input              input_1     0 1 stride
 prim::Constant          op_0        0 1 kernel_size value=%kernel_size
-prim::Constant          op_1        0 1 stride value=%stride
 prim::Constant          op_2        0 1 padding value=%padding
 prim::Constant          op_3        0 1 dilation value=%dilation
 prim::Constant          op_4        0 1 ceil_mode value=%ceil_mode
@@ -61,9 +70,17 @@ pnnx.Output             output      2 0 out indices
         return "F.max_pool3d";
     }
 
+    bool match(const std::map<std::string, const Operator*>& matched_operators, const std::map<std::string, Parameter>& /*captured_params*/, const std::map<std::string, Attribute>& /*captured_attrs*/) const
+    {
+        const Operator* stride = matched_operators.at("op_5")->inputs[2]->producer;
+        return match_pooling_stride(stride);
+    }
+
     void write(Operator* op, const std::map<std::string, Parameter>& captured_params) const
     {
         GraphRewriterPass::write(op, captured_params);
+
+        write_pooling_stride(op);
 
         op->params["return_indices"] = true;
     }
@@ -138,12 +155,14 @@ pnnx.Output             output      1 0 out
                 // ceil_mode for opset9
                 const Operator* avgpool = matched_operators.at("op_0");
                 const std::vector<int>& in_shape = avgpool->inputs[0]->shape;
-                if (in_shape.size() < 2)
+                if (in_shape.size() < 3)
                     return false;
 
                 const int ind = in_shape[in_shape.size() - 3];
                 const int inh = in_shape[in_shape.size() - 2];
                 const int inw = in_shape[in_shape.size() - 1];
+                if (ind <= 0 || inh <= 0 || inw <= 0)
+                    return false;
                 const int kd = captured_params.at("op_0.kernel_shape").ai[0];
                 const int kh = captured_params.at("op_0.kernel_shape").ai[1];
                 const int kw = captured_params.at("op_0.kernel_shape").ai[2];

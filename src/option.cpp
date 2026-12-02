@@ -17,6 +17,8 @@ Option::Option()
     num_threads = get_physical_big_cpu_count();
     blob_allocator = 0;
     workspace_allocator = 0;
+    kvcache_allocator = 0;
+    kvcache_max_seqlen_hint = 0;
 
 #if NCNN_CUDA
     use_cuda = false;
@@ -27,6 +29,9 @@ Option::Option()
     blob_vkallocator = 0;
     workspace_vkallocator = 0;
     staging_vkallocator = 0;
+    kvcache_vkallocator = 0;
+    weight_device_memory_limit = 0;
+    weight_host_memory_limit = 0;
     pipeline_cache = 0;
 #endif // NCNN_VULKAN
 
@@ -44,7 +49,7 @@ Option::Option()
     use_fp16_arithmetic = true;
     use_int8_packed = true;
     use_int8_storage = true;
-    use_int8_arithmetic = false;
+    use_int8_arithmetic = true;
 
     use_packing_layout = true;
 
@@ -52,7 +57,7 @@ Option::Option()
     use_bf16_packed = false;
 
     use_tensor_storage = false;
-    use_reserved_1p = false;
+    use_weights_in_disk = false;
 
     use_weights_in_host_memory = false;
 
@@ -75,8 +80,8 @@ Option::Option()
     use_fp16_uniform = true;
     use_int8_uniform = true;
 
-    use_reserved_9 = false;
-    use_reserved_10 = false;
+    use_int16_packed = true;
+    use_int16_storage = true;
     use_reserved_11 = false;
 }
 

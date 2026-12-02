@@ -1,93 +1,49 @@
-正在挖坑写CUDA实现
+# ncnn-cuda
 
-底层逻辑修改未实现部分：
-test测试系统魔改
-ex管理器 input支持Mat类输入，并非CudaMat类
-LLM模型支持
+ncnn-cuda 基于 [Tencent/ncnn](https://github.com/Tencent/ncnn)，为 NVIDIA GPU 增加 CUDA 推理后端。当前 CUDA 开发和验证范围为 **batch=1、FP32**，以 NCNN CPU 实现为正确性基准。算子覆盖随开发推进，算子在当前设备上的验证结果以相应的 `test_<算子名>` 为准。
 
-| Layer 算子              | FP32 | HALF16 | INT8 | CUDA 实现状态 | 备注                           | CUDA 测试状态 |
-|-----------------------| ---- | ------ | ---- |----------|------------------------------|----------|
-| Convolution           | ✅    | ❌      | ❌    | ✅ 已实现    | 卷积                           | ✅ 已测试    |
-| ReLU                  | ✅    | ❌      | ❌    | ✅ 已实现    | 激活                           | ✅ 已测试    |
-| Reshape               | ❌    | ❌      | ❌    | ❌ 未实现    | 维度变换                         | ❌ 未测试    |
-| InnerProduct          | ✅    | ❌      | ❌    | ❌ 未实现    | 全连接                          | ❌ 未测试    |
-| AbsVal                | ✅    | ❌      | ❌    | ❌ 未实现    | 绝对值                          | ❌ 未测试    |
-| ArgMax                | ❌    | ❌      | ❌    | ❌ 未实现    | 最大值索引/Top-k                  | ❌ 未测试    |
-| BatchNorm             | ✅    | ❌      | ❌    | ❌ 未实现    | 批归一化                         | ❌ 未测试    |
-| Bias                  | ✅    | ✅      | ✅    | ✅ 已实现    | 加偏置                          | ✅ 已测试    |
-| BinaryOp              | ✅    | ❌      | ❌    | ❌ 未实现    | 二元算子                         | ❌ 未测试    |
-| BNLL                  | ✅    | ❌      | ❌    | ✅ 已实现    | 双曲对数激活                       | ✅ 已测试    |
-| Cast                  | ✅    | ✅      | ✅    | ❌ 未实现    | 类型转换                         | ❌ 未测试    |
-| Celu                  | ✅    | ❌      | ❌    | ❌ 未实现    | 指数激活                         | ❌ 未测试    |
-| Clip                  | ✅    | ❌      | ❌    | ✅ 已实现    | 限幅                           | ✅ 已测试    |
-| Concat                | ❌    | ❌      | ❌    | ❌ 未实现    | 拼接 tensor                    | ❌ 未测试    |
-| Convolution1D         | ❌    | ❌      | ❌    | ❌ 未实现    | 一维卷积                         | ❌ 未测试    |
-| Convolution3D         | ❌    | ❌      | ❌    | ❌ 未实现    | 三维卷积                         | ❌ 未测试    |
-| ConvolutionDepthWise  | ❌    | ❌      | ❌    | ❌ 未实现    | Depthwise 卷积                 | ❌ 未测试    |
-| CopyTo                | ❌    | ❌      | ❌    | ❌ 未实现    | 拷贝 tensor                    | ❌ 未测试    |
-| Crop                  | ❌    | ❌      | ❌    | ❌ 未实现    | 裁剪                           | ❌ 未测试    |
-| CumulativeSum         | ✅    | ❌      | ❌    | ✅ 已实现    | 累加                           | ✅ 已测试    |
-| Deconvolution         | ❌    | ❌      | ❌    | ❌ 未实现    | 转置卷积                         | ❌ 未测试    |
-| DeformableConv2D      | ❌    | ❌      | ❌    | ❌ 未实现    | 可变形卷积                        | ❌ 未测试    |
-| Dequantize            | ❌    | ❌      | ❌    | ❌ 未实现    | 量化反向 (int8→float)            | ❌ 未测试    |
-| Diag                  | ❌    | ❌      | ❌    | ❌ 未实现    | 对角操作                         | ❌ 未测试    |
-| Dropout               | ❌    | ❌      | ❌    | ❌ 未实现    | Dropout                      | ❌ 未测试    |
-| Einsum                | ❌    | ❌      | ❌    | ❌ 未实现    | Einstein 求和                  | ❌ 未测试    |
-| Eltwise               | ❌    | ❌      | ❌    | ❌ 未实现    | 元素级运算                        | ❌ 未测试    |
-| ELU                   | ✅    | ❌      | ❌    | ✅ 已实现    | ELU 激活                       | ✅ 已测试    |
-| Embed                 | ❌    | ❌      | ❌    | ❌ 未实现    | Embedding                    | ❌ 未测试    |
-| Erf                   | ❌    | ❌      | ❌    | ❌ 未实现    | Gaussian 错误函数                | ❌ 未测试    |
-| Exp                   | ✅    | ❌      | ❌    | ✅ 已实现    | 指数运算                         | ✅ 已测试    |
-| ExpandDims            | ❌    | ❌      | ❌    | ❌ 未实现    | 扩展维度                         | ❌ 未测试    |
-| Flatten               | ❌    | ❌      | ❌    | ❌ 未实现    | 展平 tensor                    | ❌ 未测试    |
-| Flip                  | ❌    | ❌      | ❌    | ❌ 未实现    | 翻转 tensor                    | ❌ 未测试    |
-| Fold                  | ❌    | ❌      | ❌    | ❌ 未实现    | 折叠/重构                        | ❌ 未测试    |
-| GELU                  | ✅    | ❌      | ❌    | ✅ 已实现    | GELU 激活                      | ✅ 已测试    |
-| GLU                   | ❌    | ❌      | ❌    | ❌ 未实现    | Gated Linear Unit            | ❌ 未测试    |
-| Gemm                  | ✅    | ❌      | ❌    | ❌ 未实现    | 矩阵乘加                         | ❌ 未测试    |
-| GroupNorm             | ❌    | ❌      | ❌    | ❌ 未实现    | 分组归一化                        | ❌ 未测试    |
-| GRU                   | ❌    | ❌      | ❌    | ❌ 未实现    | GRU                          | ❌ 未测试    |
-| HardSigmoid           | ❌    | ❌      | ❌    | ❌ 未实现    | 硬 Sigmoid                    | ❌ 未测试    |
-| HardSwish             | ✅    | ❌      | ❌    | ✅ 已实现    | 硬 Swish                      | ✅ 已测试    |
-| InstanceNorm          | ❌    | ❌      | ❌    | ❌ 未实现    | 实例归一化                        | ❌ 未测试    |
-| Interp                | ❌    | ❌      | ❌    | ❌ 未实现    | 插值/上采样                       | ❌ 未测试    |
-| LayerNorm             | ❌    | ❌      | ❌    | ❌ 未实现    | 层归一化                         | ❌ 未测试    |
-| LRN                   | ❌    | ❌      | ❌    | ❌ 未实现    | 局部响应归一化                      | ❌ 未测试    |
-| LSTM                  | ❌    | ❌      | ❌    | ❌ 未实现    | LSTM                         | ❌ 未测试    |
-| MatMul                | ❌    | ❌      | ❌    | ❌ 未实现    | 矩阵乘法                         | ❌ 未测试    |
-| MemoryData            | ❌    | ❌      | ❌    | ❌ 未实现    | 内存数据层                        | ❌ 未测试    |
-| Mish                  | ✅    | ❌      | ❌    | ✅ 已实现    | Mish 激活                      | ✅ 已测试    |
-| MultiHeadAttention    | ❌    | ❌      | ❌    | ❌ 未实现    | 多头注意力                        | ❌ 未测试    |
-| Noop                  | ❌    | ❌      | ❌    | ❌ 未实现    | 无操作                          | ❌ 未测试    |
-| Normalize             | ❌    | ❌      | ❌    | ❌ 未实现    | 归一化操作                        | ❌ 未测试    |
-| Padding               | ❌    | ❌      | ❌    | ❌ 未实现    | 填充                           | ❌ 未测试    |
-| Permute               | ❌    | ❌      | ❌    | ❌ 未实现    | 维度置换                         | ❌ 未测试    |
-| PixelShuffle          | ❌    | ❌      | ❌    | ❌ 未实现    | 像素重排                         | ❌ 未测试    |
-| Pooling               | ❌    | ❌      | ❌    | ❌ 未实现    | 池化                           | ❌ 未测试    |
-| Power                 | ❌    | ❌      | ❌    | ❌ 未实现    | 幂运算                          | ❌ 未测试    |
-| PReLU                 | ❌    | ❌      | ❌    | ❌ 未实现    | 参数化 ReLU                     | ❌ 未测试    |
-| PriorBox              | ❌    | ❌      | ❌    | ❌ 未实现    | 生成先验框                        | ❌ 未测试    |
-| Quantize              | ❌    | ❌      | ❌    | ❌ 未实现    | 量化                           | ❌ 未测试    |
-| Reduction             | ❌    | ❌      | ❌    | ❌ 未实现    | 归约                           | ❌ 未测试    |
-| Reorg                 | ❌    | ❌      | ❌    | ❌ 未实现    | Reorg                        | ❌ 未测试    |
-| Requantize            | ❌    | ❌      | ❌    | ❌ 未实现    | 重新量化                         | ❌ 未测试    |
-| RMSNorm               | ❌    | ❌      | ❌    | ❌ 未实现    | RMS 层归一化                     | ❌ 未测试    |
-| RNN                   | ❌    | ❌      | ❌    | ❌ 未实现    | RNN                          | ❌ 未测试    |
-| ROIPooling            | ❌    | ❌      | ❌    | ❌ 未实现    | ROI Pooling                  | ❌ 未测试    |
-| ROIAlign              | ❌    | ❌      | ❌    | ❌ 未实现    | ROI Align                    | ❌ 未测试    |
-| Scale                 | ❌    | ❌      | ❌    | ❌ 未实现    | 缩放                           | ❌ 未测试    |
-| SDPA                  | ❌    | ❌      | ❌    | ❌ 未实现    | Scaled Dot-Product Attention | ❌ 未测试    |
-| SELU                  | ✅    | ❌      | ❌    | ✅ 已实现    | SELU 激活                      | ✅ 已测试    |
-| Shrink                | ❌    | ❌      | ❌    | ❌ 未实现    | Shrink                       | ❌ 未测试    |
-| ShuffleChannel        | ❌    | ❌      | ❌    | ❌ 未实现    | 通道打散                         | ❌ 未测试    |
-| Sigmoid               | ✅    | ❌      | ❌    | ✅ 已实现    | Sigmoid 激活                   | ✅ 已测试    |
-| Slice                 | ❌    | ❌      | ❌    | ❌ 未实现    | Slice                        | ❌ 未测试    |
-| Softmax               | ✅    | ❌      | ❌    | ✅ 已实现    | Softmax                      | ✅ 已测试    |
-| Softplus              | ❌    | ❌      | ❌    | ❌ 未实现    | Softplus                     | ❌ 未测试    |
-| Spectrogram           | ❌    | ❌      | ❌    | ❌ 未实现    | 频谱                           | ❌ 未测试    |
-| Squeeze               | ❌    | ❌      | ❌    | ❌ 未实现    | 删除维度                         | ❌ 未测试    |
-| Swish                 | ❌    | ❌      | ❌    | ❌ 未实现    | Swish                        | ❌ 未测试    |
-| TanH                  | ❌    | ❌      | ❌    | ❌ 未实现    | 双曲正切                         | ❌ 未测试    |
-| Tile                  | ❌    | ❌      | ❌    | ❌ 未实现    | 重复制                          | ❌ 未测试    |
-| Unfold                | ❌    | ❌      | ❌    | ❌ 未实现    | 展开                           | ❌ 未测试    |
-| Yolov3DetectionOutput | ❌    | ❌      | ❌    | ❌ 未实现    | YOLOv3 检测输出                  | ❌ 未测试    |
+## 获取源码
+
+```sh
+git clone --recurse-submodules https://github.com/GIBEREZ/ncnn-cuda.git
+cd ncnn-cuda
+```
+
+已有工作副本可以执行 `git submodule update --init --recursive`。Vulkan 构建使用 `glslang` 子模块，提交指针与同步的 NCNN 上游版本对应。
+
+## 构建 CUDA 后端
+
+下面以 Windows x64 为例。在配置了 MSVC x64 的开发终端中运行命令。安装 CMake、NVIDIA CUDA Toolkit 和 cuDNN，并将 `CUDA_PATH` 指向包含 CUDA 和 cuDNN 头文件及库的工具包目录。
+
+```sh
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DNCNN_CUDA=ON -DNCNN_VULKAN=OFF -DNCNN_BUILD_TESTS=ON -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF
+cmake --build build-cuda --config Release --parallel
+```
+
+构建生成 `ncnn` 库和 `ncnn_cuda` 本地调试示例。运行示例前，按本地模型修改 [main.cpp](main.cpp) 中的模型路径和输入形状。CUDA 和 Vulkan 使用各自的构建目录，Vulkan 配置使用 `-DNCNN_CUDA=OFF -DNCNN_VULKAN=ON`。
+
+## 验证算子
+
+```sh
+ctest --test-dir build-cuda -C Release -R "test_(relu|binaryop|innerproduct)$" --output-on-failure
+```
+
+开发 CUDA 算子时，先通过对应的 CPU/CUDA 一致性测试，再用 Release 构建进行性能测试。通用用法、模型转换和平台配置参见 [NCNN 上游文档](https://github.com/Tencent/ncnn) 和[构建指南](docs/how-to-build/how-to-build.md)。
+
+## 同步 NCNN 上游
+
+本项目保留自己的 `.github/workflows/`。首次同步前，可用 `git remote add upstream https://github.com/Tencent/ncnn.git` 配置上游。同步时从干净的工作区开始，在完成合并提交前把整个工作流目录恢复为合并前的版本。
+
+```sh
+git fetch upstream master
+git merge --no-ff --no-commit upstream/master
+git rm -r -f -- .github/workflows/
+git restore --source=HEAD --staged --worktree -- .github/workflows/
+git diff --cached --exit-code HEAD -- .github/workflows/
+```
+
+工作流目录的暂存差异应为空。解决其余冲突并完成验证后，再提交合并。
+
+## 许可证
+
+[BSD 3-Clause](LICENSE.txt)

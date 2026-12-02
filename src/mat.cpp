@@ -16,12 +16,65 @@
 
 namespace ncnn {
 
+#if NCNN_BATCH
+static Mat reshape_batch(const Mat& bottom_blob, int dims, int w, int h, int d, int c, Allocator* allocator)
+{
+    Mat top_blob;
+    for (int b = 0; b < bottom_blob.n; b++)
+    {
+        Mat bottom_blob_b = bottom_blob.batch(b);
+        Mat top_blob_b;
+        if (dims == 1)
+            top_blob_b = bottom_blob_b.reshape(w, allocator);
+        else if (dims == 2)
+            top_blob_b = bottom_blob_b.reshape(w, h, allocator);
+        else if (dims == 3)
+            top_blob_b = bottom_blob_b.reshape(w, h, c, allocator);
+        else // if (dims == 4)
+            top_blob_b = bottom_blob_b.reshape(w, h, d, c, allocator);
+
+        if (top_blob_b.empty())
+            return Mat();
+
+        if (b == 0)
+        {
+            top_blob.create_like(top_blob_b, bottom_blob.n, allocator);
+            if (top_blob.empty())
+                return top_blob;
+        }
+
+        memcpy(top_blob.batch(b), top_blob_b, top_blob_b.total() * top_blob_b.elemsize);
+    }
+
+    return top_blob;
+}
+#endif // NCNN_BATCH
+
 Mat Mat::clone(Allocator* _allocator) const
 {
     if (empty())
         return Mat();
 
     Mat m;
+#if NCNN_BATCH
+    if (n > 1)
+    {
+        m.create_like(*this, n, _allocator);
+
+        if (m.empty())
+            return m;
+
+        // copy batch by batch (nstep may include 4K padding)
+        size_t single_batch_size = total() * elemsize;
+        for (int b = 0; b < n; b++)
+        {
+            memcpy(m.batch(b), batch(b), single_batch_size);
+        }
+
+        return m;
+    }
+#endif // NCNN_BATCH
+
     if (dims == 1)
         m.create(w, elemsize, elempack, _allocator);
     else if (dims == 2)
@@ -64,6 +117,11 @@ Mat Mat::reshape(int _w, Allocator* _allocator) const
 
     if (dims >= 3 && cstep != (size_t)w * h * d)
     {
+#if NCNN_BATCH
+        if (n > 1)
+            return reshape_batch(*this, 1, _w, 0, 0, 0, _allocator);
+#endif
+
         Mat m;
         m.create(_w, elemsize, elempack, _allocator);
         if (m.empty())
@@ -100,6 +158,11 @@ Mat Mat::reshape(int _w, int _h, Allocator* _allocator) const
 
     if (dims >= 3 && cstep != (size_t)w * h * d)
     {
+#if NCNN_BATCH
+        if (n > 1)
+            return reshape_batch(*this, 2, _w, _h, 0, 0, _allocator);
+#endif
+
         Mat m;
         m.create(_w, _h, elemsize, elempack, _allocator);
         if (m.empty())
@@ -139,6 +202,11 @@ Mat Mat::reshape(int _w, int _h, int _c, Allocator* _allocator) const
     {
         if ((size_t)_w * _h != alignSize((size_t)_w * _h * elemsize, 16) / elemsize)
         {
+#if NCNN_BATCH
+            if (n > 1)
+                return reshape_batch(*this, 3, _w, _h, 0, _c, _allocator);
+#endif
+
             Mat m;
             m.create(_w, _h, _c, elemsize, elempack, _allocator);
             if (m.empty())
@@ -186,6 +254,11 @@ Mat Mat::reshape(int _w, int _h, int _d, int _c, Allocator* _allocator) const
     {
         if ((size_t)_w * _h * _d != alignSize((size_t)_w * _h * _d * elemsize, 16) / elemsize)
         {
+#if NCNN_BATCH
+            if (n > 1)
+                return reshape_batch(*this, 4, _w, _h, _d, _c, _allocator);
+#endif
+
             Mat m;
             m.create(_w, _h, _d, _c, elemsize, elempack, _allocator);
             if (m.empty())
@@ -226,7 +299,11 @@ Mat Mat::reshape(int _w, int _h, int _d, int _c, Allocator* _allocator) const
 
 void Mat::create(int _w, size_t _elemsize, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 1 && w == _w && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -242,6 +319,9 @@ void Mat::create(int _w, size_t _elemsize, Allocator* _allocator)
     c = 1;
 
     cstep = alignSize(w * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -261,7 +341,11 @@ void Mat::create(int _w, size_t _elemsize, Allocator* _allocator)
 
 void Mat::create(int _w, int _h, size_t _elemsize, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -277,6 +361,9 @@ void Mat::create(int _w, int _h, size_t _elemsize, Allocator* _allocator)
     c = 1;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -296,7 +383,11 @@ void Mat::create(int _w, int _h, size_t _elemsize, Allocator* _allocator)
 
 void Mat::create(int _w, int _h, int _c, size_t _elemsize, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -312,6 +403,9 @@ void Mat::create(int _w, int _h, int _c, size_t _elemsize, Allocator* _allocator
     c = _c;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -331,7 +425,11 @@ void Mat::create(int _w, int _h, int _c, size_t _elemsize, Allocator* _allocator
 
 void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -347,6 +445,9 @@ void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, Allocator* _a
     c = _c;
 
     cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -366,7 +467,11 @@ void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, Allocator* _a
 
 void Mat::create(int _w, size_t _elemsize, int _elempack, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -382,6 +487,9 @@ void Mat::create(int _w, size_t _elemsize, int _elempack, Allocator* _allocator)
     c = 1;
 
     cstep = alignSize(w * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -401,7 +509,11 @@ void Mat::create(int _w, size_t _elemsize, int _elempack, Allocator* _allocator)
 
 void Mat::create(int _w, int _h, size_t _elemsize, int _elempack, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -417,6 +529,9 @@ void Mat::create(int _w, int _h, size_t _elemsize, int _elempack, Allocator* _al
     c = 1;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -436,7 +551,11 @@ void Mat::create(int _w, int _h, size_t _elemsize, int _elempack, Allocator* _al
 
 void Mat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -452,6 +571,9 @@ void Mat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, Alloca
     c = _c;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -471,7 +593,11 @@ void Mat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, Alloca
 
 void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -487,6 +613,9 @@ void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack
     c = _c;
 
     cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     size_t totalsize = alignSize(total() * elemsize, 4);
     if (totalsize > 0)
@@ -506,6 +635,14 @@ void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack
 
 void Mat::create_like(const Mat& m, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (m.n > 1)
+    {
+        create_like(m, m.n, _allocator);
+        return;
+    }
+#endif
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -532,9 +669,228 @@ void Mat::create_like(const CudaMat& m, Allocator* _allocator)
 }
 #endif
 
+#if NCNN_BATCH
+void Mat::create_like(const Mat& m, int _n, Allocator* _allocator)
+{
+    if (m.dims == 1)
+        create(m.w, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _n, _allocator);
+}
+
+void Mat::create(int _w, size_t _elemsize, int _elempack, int _n, Allocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 1;
+    w = _w;
+    h = 1;
+    d = 1;
+    c = 1;
+    n = _n;
+
+    cstep = alignSize((size_t)w * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        if (allocator)
+            data = allocator->fastMalloc(totalsize + (int)sizeof(*refcount));
+        else
+            data = fastMalloc(totalsize + (int)sizeof(*refcount));
+    }
+
+    if (data)
+    {
+        refcount = (int*)(((unsigned char*)data) + totalsize);
+        *refcount = 1;
+    }
+}
+
+void Mat::create(int _w, int _h, size_t _elemsize, int _elempack, int _n, Allocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 2;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = 1;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        if (allocator)
+            data = allocator->fastMalloc(totalsize + (int)sizeof(*refcount));
+        else
+            data = fastMalloc(totalsize + (int)sizeof(*refcount));
+    }
+
+    if (data)
+    {
+        refcount = (int*)(((unsigned char*)data) + totalsize);
+        *refcount = 1;
+    }
+}
+
+void Mat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, int _n, Allocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _c, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 3;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = _c;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * c * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        if (allocator)
+            data = allocator->fastMalloc(totalsize + (int)sizeof(*refcount));
+        else
+            data = fastMalloc(totalsize + (int)sizeof(*refcount));
+    }
+
+    if (data)
+    {
+        refcount = (int*)(((unsigned char*)data) + totalsize);
+        *refcount = 1;
+    }
+}
+
+void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, int _n, Allocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _d, _c, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 4;
+    w = _w;
+    h = _h;
+    d = _d;
+    c = _c;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * c * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        if (allocator)
+            data = allocator->fastMalloc(totalsize + (int)sizeof(*refcount));
+        else
+            data = fastMalloc(totalsize + (int)sizeof(*refcount));
+    }
+
+    if (data)
+    {
+        refcount = (int*)(((unsigned char*)data) + totalsize);
+        *refcount = 1;
+    }
+}
+#else
+void Mat::create_like(const Mat& m, int, Allocator* _allocator)
+{
+    create_like(m, _allocator);
+}
+
+void Mat::create(int _w, size_t _elemsize, int _elempack, int, Allocator* _allocator)
+{
+    create(_w, _elemsize, _elempack, _allocator);
+}
+
+void Mat::create(int _w, int _h, size_t _elemsize, int _elempack, int, Allocator* _allocator)
+{
+    create(_w, _h, _elemsize, _elempack, _allocator);
+}
+
+void Mat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, int, Allocator* _allocator)
+{
+    create(_w, _h, _c, _elemsize, _elempack, _allocator);
+}
+
+void Mat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, int, Allocator* _allocator)
+{
+    create(_w, _h, _d, _c, _elemsize, _elempack, _allocator);
+}
+#endif // NCNN_BATCH
+
 #if NCNN_VULKAN
 void Mat::create_like(const VkMat& m, Allocator* _allocator)
 {
+#if NCNN_BATCH
+    if (m.n > 1)
+    {
+        create_like(m, m.n, _allocator);
+        return;
+    }
+#endif
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -545,6 +901,25 @@ void Mat::create_like(const VkMat& m, Allocator* _allocator)
     if (_dims == 4)
         create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _allocator);
 }
+
+#if NCNN_BATCH
+void Mat::create_like(const VkMat& m, int _n, Allocator* _allocator)
+{
+    if (m.dims == 1)
+        create(m.w, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _n, _allocator);
+}
+#else
+void Mat::create_like(const VkMat& m, int, Allocator* _allocator)
+{
+    create_like(m, _allocator);
+}
+#endif // NCNN_BATCH
 
 void Mat::create_like(const VkImageMat& im, Allocator* _allocator)
 {
@@ -1047,7 +1422,11 @@ int CudaMat::total() const
 #if NCNN_VULKAN
 void VkMat::create(int _w, size_t _elemsize, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 1 && w == _w && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1063,6 +1442,9 @@ void VkMat::create(int _w, size_t _elemsize, VkAllocator* _allocator)
     c = 1;
 
     cstep = alignSize(w * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1080,7 +1462,11 @@ void VkMat::create(int _w, size_t _elemsize, VkAllocator* _allocator)
 
 void VkMat::create(int _w, int _h, size_t _elemsize, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1096,6 +1482,9 @@ void VkMat::create(int _w, int _h, size_t _elemsize, VkAllocator* _allocator)
     c = 1;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1113,7 +1502,11 @@ void VkMat::create(int _w, int _h, size_t _elemsize, VkAllocator* _allocator)
 
 void VkMat::create(int _w, int _h, int _c, size_t _elemsize, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1129,6 +1522,9 @@ void VkMat::create(int _w, int _h, int _c, size_t _elemsize, VkAllocator* _alloc
     c = _c;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1146,7 +1542,11 @@ void VkMat::create(int _w, int _h, int _c, size_t _elemsize, VkAllocator* _alloc
 
 void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator && n == 1)
+#else
     if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == 1 && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1162,6 +1562,9 @@ void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, VkAllocator
     c = _c;
 
     cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1179,7 +1582,11 @@ void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, VkAllocator
 
 void VkMat::create(int _w, size_t _elemsize, int _elempack, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1195,6 +1602,9 @@ void VkMat::create(int _w, size_t _elemsize, int _elempack, VkAllocator* _alloca
     c = 1;
 
     cstep = alignSize(w * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1212,7 +1622,11 @@ void VkMat::create(int _w, size_t _elemsize, int _elempack, VkAllocator* _alloca
 
 void VkMat::create(int _w, int _h, size_t _elemsize, int _elempack, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1228,6 +1642,9 @@ void VkMat::create(int _w, int _h, size_t _elemsize, int _elempack, VkAllocator*
     c = 1;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1245,7 +1662,11 @@ void VkMat::create(int _w, int _h, size_t _elemsize, int _elempack, VkAllocator*
 
 void VkMat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1261,6 +1682,9 @@ void VkMat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, VkAl
     c = _c;
 
     cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1278,7 +1702,11 @@ void VkMat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, VkAl
 
 void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == 1)
+#else
     if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator)
+#endif
         return;
 
     release();
@@ -1294,6 +1722,9 @@ void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempa
     c = _c;
 
     cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+#if NCNN_BATCH
+    nstep = total();
+#endif
 
     if (total() > 0)
     {
@@ -1311,6 +1742,14 @@ void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempa
 
 void VkMat::create_like(const Mat& m, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (m.n > 1)
+    {
+        create_like(m, m.n, _allocator);
+        return;
+    }
+#endif
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -1324,6 +1763,14 @@ void VkMat::create_like(const Mat& m, VkAllocator* _allocator)
 
 void VkMat::create_like(const VkMat& m, VkAllocator* _allocator)
 {
+#if NCNN_BATCH
+    if (m.n > 1)
+    {
+        create_like(m, m.n, _allocator);
+        return;
+    }
+#endif
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -1334,6 +1781,42 @@ void VkMat::create_like(const VkMat& m, VkAllocator* _allocator)
     if (_dims == 4)
         create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _allocator);
 }
+
+#if NCNN_BATCH
+void VkMat::create_like(const Mat& m, int _n, VkAllocator* _allocator)
+{
+    if (m.dims == 1)
+        create(m.w, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _n, _allocator);
+}
+
+void VkMat::create_like(const VkMat& m, int _n, VkAllocator* _allocator)
+{
+    if (m.dims == 1)
+        create(m.w, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, m.elempack, _n, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, m.elempack, _n, _allocator);
+}
+#else
+void VkMat::create_like(const Mat& m, int, VkAllocator* _allocator)
+{
+    create_like(m, _allocator);
+}
+
+void VkMat::create_like(const VkMat& m, int, VkAllocator* _allocator)
+{
+    create_like(m, _allocator);
+}
+#endif // NCNN_BATCH
 
 void VkMat::create_like(const VkImageMat& im, VkAllocator* _allocator)
 {
@@ -1347,6 +1830,188 @@ void VkMat::create_like(const VkImageMat& im, VkAllocator* _allocator)
     if (_dims == 4)
         create(im.w, im.h, im.d, im.c, im.elemsize, im.elempack, _allocator);
 }
+
+#if NCNN_BATCH
+void VkMat::create(int _w, size_t _elemsize, int _elempack, int _n, VkAllocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 1 && w == _w && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 1;
+    w = _w;
+    h = 1;
+    d = 1;
+    c = 1;
+    n = _n;
+
+    cstep = alignSize((size_t)w * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        data = allocator->fastMalloc(totalsize);
+    }
+
+    if (data)
+    {
+        refcount = (int*)((unsigned char*)data + offsetof(VkBufferMemory, refcount));
+        *refcount = 1;
+    }
+}
+
+void VkMat::create(int _w, int _h, size_t _elemsize, int _elempack, int _n, VkAllocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 2;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = 1;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        data = allocator->fastMalloc(totalsize);
+    }
+
+    if (data)
+    {
+        refcount = (int*)((unsigned char*)data + offsetof(VkBufferMemory, refcount));
+        *refcount = 1;
+    }
+}
+
+void VkMat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, int _n, VkAllocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _c, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 3;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = _c;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * c * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        data = allocator->fastMalloc(totalsize);
+    }
+
+    if (data)
+    {
+        refcount = (int*)((unsigned char*)data + offsetof(VkBufferMemory, refcount));
+        *refcount = 1;
+    }
+}
+
+void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, int _n, VkAllocator* _allocator)
+{
+    if (_n <= 1)
+    {
+        create(_w, _h, _d, _c, _elemsize, _elempack, _allocator);
+        return;
+    }
+
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && elempack == _elempack && allocator == _allocator && n == _n)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    elempack = _elempack;
+    allocator = _allocator;
+
+    dims = 4;
+    w = _w;
+    h = _h;
+    d = _d;
+    c = _c;
+    n = _n;
+
+    cstep = alignSize((size_t)w * h * d * elemsize, 16) / elemsize;
+    nstep = alignSize(cstep * c * elemsize, 4096) / elemsize;
+
+    size_t totalsize = alignSize(nstep * n * elemsize, 4);
+    if (totalsize > 0)
+    {
+        data = allocator->fastMalloc(totalsize);
+    }
+
+    if (data)
+    {
+        refcount = (int*)((unsigned char*)data + offsetof(VkBufferMemory, refcount));
+        *refcount = 1;
+    }
+}
+#else
+void VkMat::create(int _w, size_t _elemsize, int _elempack, int, VkAllocator* _allocator)
+{
+    create(_w, _elemsize, _elempack, _allocator);
+}
+
+void VkMat::create(int _w, int _h, size_t _elemsize, int _elempack, int, VkAllocator* _allocator)
+{
+    create(_w, _h, _elemsize, _elempack, _allocator);
+}
+
+void VkMat::create(int _w, int _h, int _c, size_t _elemsize, int _elempack, int, VkAllocator* _allocator)
+{
+    create(_w, _h, _c, _elemsize, _elempack, _allocator);
+}
+
+void VkMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _elempack, int, VkAllocator* _allocator)
+{
+    create(_w, _h, _d, _c, _elemsize, _elempack, _allocator);
+}
+#endif // NCNN_BATCH
 
 void VkImageMat::create(int _w, size_t _elemsize, VkAllocator* _allocator)
 {
@@ -1584,6 +2249,13 @@ void VkImageMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, int _e
 
 void VkImageMat::create_like(const Mat& m, VkAllocator* _allocator)
 {
+    if (m.n > 1)
+    {
+        NCNN_LOGE("VkImageMat does not support batch");
+        release();
+        return;
+    }
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -1597,6 +2269,13 @@ void VkImageMat::create_like(const Mat& m, VkAllocator* _allocator)
 
 void VkImageMat::create_like(const VkMat& m, VkAllocator* _allocator)
 {
+    if (m.n > 1)
+    {
+        NCNN_LOGE("VkImageMat does not support batch");
+        release();
+        return;
+    }
+
     int _dims = m.dims;
     if (_dims == 1)
         create(m.w, m.elemsize, m.elempack, _allocator);
@@ -1696,7 +2375,11 @@ void Mat::substract_mean_normalize(const float* mean_vals, const float* norm_val
 
     op->create_pipeline(opt);
 
-    op->forward_inplace(*this, opt);
+    for (int b = 0; b < n; b++)
+    {
+        Mat m = batch(b);
+        op->forward_inplace(m, opt);
+    }
 
     op->destroy_pipeline(opt);
 
@@ -1711,6 +2394,18 @@ Mat Mat::from_float16(const unsigned short* data, int size)
     Option opt;
     opt.num_threads = 1; // TODO
     cast_float16_to_float32(src, dst, opt);
+
+    return dst;
+}
+
+Mat Mat::from_bfloat16(const unsigned short* data, int size)
+{
+    Mat src(size, (void*)data, (size_t)2u);
+    Mat dst;
+
+    Option opt;
+    opt.num_threads = 1; // TODO
+    cast_bfloat16_to_float32(src, dst, opt);
 
     return dst;
 }
@@ -1777,7 +2472,8 @@ unsigned short float32_to_float16(float value)
         else
         {
             // normal fp16
-            fp16 = (sign << 15) | (newexp << 10) | (significand >> 13);
+            significand += 0x1000;
+            fp16 = (sign << 15) | ((newexp << 10) + (significand >> 13));
         }
     }
 
@@ -1880,7 +2576,8 @@ unsigned char float16_to_float8(unsigned short value)
         else
         {
             // normal fp8
-            fp8 = (sign << 7) | (newexp << 3) | (significand >> 7);
+            significand += 0x40;
+            fp8 = (sign << 7) | ((newexp << 3) + (significand >> 7));
         }
     }
 

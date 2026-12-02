@@ -214,12 +214,17 @@ int Padding_mips::forward(const Mat& bottom_blob, Mat& top_blob, const Option& o
         opt_pack1.blob_allocator = opt.workspace_allocator;
 
         convert_packing(bottom_blob, bottom_blob_unpacked, 1, opt_pack1);
+        if (bottom_blob_unpacked.empty())
+            return -100;
     }
 
     Mat top_blob_unpacked;
     int ret = Padding::forward(bottom_blob_unpacked, top_blob_unpacked, opt);
     if (ret != 0)
+    {
+        top_blob.release();
         return ret;
+    }
 
     int out_elempack = 1;
 #if __mips_msa
@@ -230,6 +235,8 @@ int Padding_mips::forward(const Mat& bottom_blob, Mat& top_blob, const Option& o
 #endif
 
     convert_packing(top_blob_unpacked, top_blob, out_elempack, opt);
+    if (top_blob.empty())
+        return -100;
 
     return 0;
 }
@@ -571,7 +578,10 @@ int Padding_mips::forward_bf16s(const Mat& bottom_blob, Mat& top_blob, const Opt
     Mat top_blob_unpacked;
     int ret = Padding::forward(bottom_blob_unpacked, top_blob_unpacked, opt);
     if (ret != 0)
+    {
+        top_blob.release();
         return ret;
+    }
 
     int out_elempack = 1;
 #if __mips_msa
@@ -586,6 +596,8 @@ int Padding_mips::forward_bf16s(const Mat& bottom_blob, Mat& top_blob, const Opt
 #endif
 
     convert_packing(top_blob_unpacked, top_blob, out_elempack, opt);
+    if (top_blob.empty())
+        return -100;
 
     return 0;
 }
@@ -617,8 +629,8 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
                 if (top_blob.empty())
                     return -100;
 
-                int64_t v8 = (int64_t)value;
-                int64_t pad_value = v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56);
+                uint64_t v8 = (unsigned char)(signed char)value;
+                int64_t pad_value = (int64_t)(v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56));
                 padding_constant_pack8_int8_msa(bottom_blob, top_blob, 0, 0, left / 8, right / 8, pad_value);
 
                 return 0;
@@ -639,8 +651,8 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
                 if (top_blob.empty())
                     return -100;
 
-                int64_t v8 = (int64_t)value;
-                int64_t pad_value = v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56);
+                uint64_t v8 = (unsigned char)(signed char)value;
+                int64_t pad_value = (int64_t)(v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56));
                 padding_constant_pack8_int8_msa(bottom_blob, top_blob, top / 8, bottom / 8, left, right, pad_value);
 
                 return 0;
@@ -670,8 +682,8 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
 
                     // TODO perchannel
                     //                     int64_t pad_value = per_channel_pad_data_size ? vld1_s8(per_channel_pad_data + q * 8) : vdup_n_s8((signed char)value);
-                    int64_t v8 = (int64_t)value;
-                    int64_t pad_value = v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56);
+                    uint64_t v8 = (unsigned char)(signed char)value;
+                    int64_t pad_value = (int64_t)(v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56));
 
                     //Channel padding
                     if ((q - front_) < 0 || (q - front_) >= channels)
@@ -711,8 +723,8 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
                 {
                     // TODO perchannel
                     //                     int64_t pad_value = per_channel_pad_data_size ? vld1_s8(per_channel_pad_data + q * 8) : vdup_n_s8((signed char)value);
-                    int64_t v8 = (int64_t)value;
-                    int64_t pad_value = v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56);
+                    uint64_t v8 = (unsigned char)(signed char)value;
+                    int64_t pad_value = (int64_t)(v8 | (v8 << 8) | (v8 << 16) | (v8 << 24) | (v8 << 32) | (v8 << 40) | (v8 << 48) | (v8 << 56));
 
                     for (int z = 0; z < outd; z++)
                     {
@@ -744,12 +756,17 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
         opt_pack1.blob_allocator = opt.workspace_allocator;
 
         convert_packing(bottom_blob, bottom_blob_unpacked, 1, opt_pack1);
+        if (bottom_blob_unpacked.empty())
+            return -100;
     }
 
     Mat top_blob_unpacked;
     int ret = Padding::forward(bottom_blob_unpacked, top_blob_unpacked, opt);
     if (ret != 0)
+    {
+        top_blob.release();
         return ret;
+    }
 
     int out_elempack = 1;
 #if __mips_msa
@@ -760,6 +777,8 @@ int Padding_mips::forward_int8(const Mat& bottom_blob, Mat& top_blob, const Opti
 #endif
 
     convert_packing(top_blob_unpacked, top_blob, out_elempack, opt);
+    if (top_blob.empty())
+        return -100;
 
     return 0;
 }

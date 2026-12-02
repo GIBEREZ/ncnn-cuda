@@ -43,6 +43,12 @@ public:
     // workspace memory allocator
     Allocator* workspace_allocator;
 
+    // kv cache memory allocator
+    Allocator* kvcache_allocator;
+
+    // maximum kv cache sequence length hint
+    int kvcache_max_seqlen_hint;
+
 #if NCNN_VULKAN
     // blob memory allocator
     VkAllocator* blob_vkallocator;
@@ -52,6 +58,13 @@ public:
 
     // staging memory allocator
     VkAllocator* staging_vkallocator;
+
+    // kv cache memory allocator
+    VkAllocator* kvcache_vkallocator;
+
+    // disk weight resident limits; both zero disable resident placement
+    size_t weight_device_memory_limit;
+    size_t weight_host_memory_limit;
 
     // pipeline cache
     PipelineCache* pipeline_cache;
@@ -109,7 +122,7 @@ public:
 
     bool use_tensor_storage;
 
-    bool use_reserved_1p;
+    bool use_weights_in_disk;
     bool use_weights_in_host_memory;
 
     // enable DAZ(Denormals-Are-Zero) and FTZ(Flush-To-Zero)
@@ -145,8 +158,9 @@ public:
     bool use_fp16_uniform;
     bool use_int8_uniform;
 
-    bool use_reserved_9;
-    bool use_reserved_10;
+    // enable int16 layout options for vulkan int8 shader intermediate data
+    bool use_int16_packed;
+    bool use_int16_storage;
     bool use_reserved_11;
 
 #if NCNN_CUDA

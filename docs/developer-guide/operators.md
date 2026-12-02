@@ -101,6 +101,7 @@
 * [Split](#split)
 * [StatisticsPooling](#statisticspooling)
 * [Squeeze](#squeeze)
+* [SwiGLU](#swiglu)
 * [Swish](#swish)
 * [TanH](#tanh)
 * [Threshold](#threshold)
@@ -1151,7 +1152,7 @@ y = (gemm(a, b) + c * beta) * alpha
 | 12        | output_elempack | int | 0         |                   |
 | 13        | output_elemtype | int | 0         |                   |
 | 14        | output_transpose | int| 0         |                   |
-| 18        | int8_scale_term | int | 0         |                   |
+| 18        | quantize_term | int | 0         | 0=no quant, nonzero below 400=legacy int8, 4xx/6xx=weight-only block quant, 8xx=dynamic W8A8 per-block |
 | 20        | constant_TILE_M | int | 0         |                   |
 | 21        | constant_TILE_N | int | 0         |                   |
 | 22        | constant_TILE_K | int | 0         |                   |
@@ -1163,6 +1164,18 @@ y = (gemm(a, b) + c * beta) * alpha
 | C_data        | float | [1], [M] or [N] or [1, M] or [N,1] or [N, M] |
 | A_data_int8_scales| float | [M]               |
 | B_data_int8_scales| float | [1]               |
+| B_data_quantize_scales| float | [ceil(K / block_size), N] for block quantized constant B |
+| B_data_input_scales| float | [K] for block quantized constant B with input scale |
+
+For block quantized Gemm:
+
+* `constantA=0`, `constantB=1`, `transA=0`, `transB=1`
+* output is fp32 pack1 with `output_N1M=0`, `output_elempack=0`, `output_transpose=0`
+* `B_data` is tagged int8 bytes with shape `[ceil(K * weight_bits / 8), N]`
+* `quantize_term = bits * 100 + input_scale * 10 + block_code`
+* `block_code`: 0=32, 1=64, 2=128
+* 4xx and 6xx keep A in fp32 and dequantize int4/int6 weights while accumulating
+* 8xx dynamically quantizes A independently for every row and block, computes signed int8 dot products with the constant W8 weights, accumulates in int32, applies the per-block activation and weight descales, and writes fp32 output; there is no W8A32 compatibility path
 
 # GridSample
 ```
@@ -1530,11 +1543,13 @@ y = data
 | 1         | h             | int   | 0         |                   |
 | 11        | d             | int   | 0         |                   |
 | 2         | c             | int   | 0         |                   |
-| 21        | load_type     | int   | 1         | 1=fp32            |
+| 21        | load_type     | int   | 1         | 1=fp32, 3=int8    |
 
-| weight        | type  | shape                 |
-| ------------- | ----- | --------------------- |
-| data          | float | [w, h, d, c]          |
+| weight        | type       | shape                 |
+| ------------- | ---------- | --------------------- |
+| data          | float/int8 | [w, h, d, c]          |
+
+For `load_type=3`, data consists of raw int8 bytes without a type tag, padded with zeros to a multiple of 4 bytes.
 
 # Mish
 ```
@@ -1575,7 +1590,7 @@ y = affine(out)
 | 5         | attn_mask     | int   | 0         |                   |
 | 6         | scale         | float | 1.f / sqrt(embed_dim / num_heads) | |
 | 7         | kv_cache      | int   | 0         |                   |
-| 18        | int8_scale_term | int | 0         |                   |
+| 18        | quantize_term | int | 0         | 0=no quant, nonzero below 400=legacy int8, 4xx/6xx=weight-only block quant, 8xx=dynamic W8A8 per-block |
 
 | weight        | type  | shape                 |
 | ------------- | ----- | --------------------- |
@@ -1591,6 +1606,16 @@ y = affine(out)
 | k_weight_data_int8_scales| float | [embed_dim] |
 | v_weight_data_int8_scales| float | [embed_dim] |
 | out_weight_data_int8_scales| float | [1]      |
+| q_weight_data_quantize_scales| float | [ceil(qdim / block_size), embed_dim] for block quantized weight |
+| k_weight_data_quantize_scales| float | [ceil(kdim / block_size), embed_dim] for block quantized weight |
+| v_weight_data_quantize_scales| float | [ceil(vdim / block_size), embed_dim] for block quantized weight |
+| out_weight_data_quantize_scales| float | [ceil(embed_dim / block_size), qdim] for block quantized weight |
+| q_weight_data_input_scales| float | [qdim] for block quantized weight with input scale |
+| k_weight_data_input_scales| float | [kdim] for block quantized weight with input scale |
+| v_weight_data_input_scales| float | [vdim] for block quantized weight with input scale |
+| out_weight_data_input_scales| float | [embed_dim] for block quantized weight with input scale |
+
+Block quantized MultiHeadAttention stores q/k/v/out weights as tagged int8 bytes. The `quantize_term` rule is the same as Gemm: 4xx and 6xx are weight-only, while 8xx dynamically quantizes the projection activations per row and block and runs W8A8 projection Gemm. The portable base layer computes the complete MHA directly without creating other layers; architecture-derived CPU layers route only the q/k/v/out projections through their persistent optimized Gemm pipelines. QK, softmax, PV, KV-cache storage, and the fp32 output contract are unchanged.
 
 # MVN
 ```
@@ -2195,6 +2220,7 @@ for each num_head part
 ```
 
 * input mat dims: q 3d; k 3d; v 3d; attn_mask optional 2d
+* attn_mask values must be finite; use a large negative value for masked positions and keep at least one key unmasked for each query
 * output mat dims: 3d
 
 | param id  | name          | type  | default   | description       |
@@ -2386,6 +2412,31 @@ y = mean(x) or concat(mean(x), stddev(x))
 | 11        | squeeze_d     | int   | 0         |                   |
 | 2         | squeeze_c     | int   | 0         |                   |
 | 3         | axes          | array | [ ]       |                   |
+
+# SwiGLU
+```
+gate2 = activation_limit > 0 ? min(gate, activation_limit) : gate
+up2   = activation_limit > 0 ? clamp(up, -activation_limit, activation_limit) : up
+y     = gate2 / (1 + exp(-sigmoid_scale * gate2)) * (up2 + up_offset)
+```
+
+* input mat dims: 1d, 2d, 3d, 4d; two inputs with the same shape
+* input order: gate first, up second
+* output mat dims: same as input
+
+| param id  | name             | type  | default   | description                                  |
+| --------- | ---------------- | ----- | --------- | -------------------------------------------- |
+| 0         | sigmoid_scale    | float | 1.f       | scale applied to gate                        |
+| 1         | up_offset        | float | 0.f       | offset added to up after clamping            |
+| 2         | activation_limit | float | 0.f       | asymmetric clamp bound, disabled when <= 0   |
+
+Common configurations:
+
+| model family      | sigmoid_scale | up_offset | activation_limit |
+| ----------------- | ------------- | --------- | ---------------- |
+| standard SwiGLU   | 1.f           | 0.f       | 0.f              |
+| gpt-oss           | 1.702f        | 1.f       | 7.f              |
+| DeepSeek-V4       | 1.f           | 0.f       | 10.f             |
 
 # Swish
 ```

@@ -265,6 +265,24 @@ static NCNN_FORCEINLINE float __lsx_reduce_fmax_s(__m128 _v)
     return result;
 }
 
+static NCNN_FORCEINLINE __m128 __lsx_comp_rsqrt1_s(const __m128& _x)
+{
+    __m128 _y = __lsx_vfrsqrt_s(_x);
+    __m128 _t = __lsx_vfmul_s(_x, _y);
+    _t = __lsx_vfsub_s((__m128)__lsx_vreplfr2vr_s(3.f), __lsx_vfmul_s(_t, _y));
+    _y = __lsx_vfmul_s(_y, __lsx_vfmul_s(_t, (__m128)__lsx_vreplfr2vr_s(0.5f)));
+    return _y;
+}
+
+static NCNN_FORCEINLINE __m128 __lsx_comp_rsqrt_s(const __m128& _x)
+{
+    __m128 _y = __lsx_comp_rsqrt1_s(_x);
+    __m128 _t = __lsx_vfmul_s(_x, _y);
+    _t = __lsx_vfsub_s((__m128)__lsx_vreplfr2vr_s(3.f), __lsx_vfmul_s(_t, _y));
+    _y = __lsx_vfmul_s(_y, __lsx_vfmul_s(_t, (__m128)__lsx_vreplfr2vr_s(0.5f)));
+    return _y;
+}
+
 #endif // __loongarch_sx
 
 #if __loongarch_asx
@@ -297,6 +315,24 @@ static NCNN_FORCEINLINE float __lasx_reduce_fmax_s(__m256 _v)
     __m128 hi = __lasx_extract_128_hi_s(_v);
     __m128 maxv = __lsx_vfmax_s(lo, hi);
     return __lsx_reduce_fmax_s(maxv);
+}
+
+static NCNN_FORCEINLINE __m256 __lasx_comp_rsqrt1_s(const __m256& _x)
+{
+    __m256 _y = __lasx_xvfrsqrt_s(_x);
+    __m256 _t = __lasx_xvfmul_s(_x, _y);
+    _t = __lasx_xvfsub_s((__m256)__lasx_xvreplfr2vr_s(3.f), __lasx_xvfmul_s(_t, _y));
+    _y = __lasx_xvfmul_s(_y, __lasx_xvfmul_s(_t, (__m256)__lasx_xvreplfr2vr_s(0.5f)));
+    return _y;
+}
+
+static NCNN_FORCEINLINE __m256 __lasx_comp_rsqrt_s(const __m256& _x)
+{
+    __m256 _y = __lasx_comp_rsqrt1_s(_x);
+    __m256 _t = __lasx_xvfmul_s(_x, _y);
+    _t = __lasx_xvfsub_s((__m256)__lasx_xvreplfr2vr_s(3.f), __lasx_xvfmul_s(_t, _y));
+    _y = __lasx_xvfmul_s(_y, __lasx_xvfmul_s(_t, (__m256)__lasx_xvreplfr2vr_s(0.5f)));
+    return _y;
 }
 #endif // __loongarch_asx
 
@@ -357,7 +393,7 @@ static NCNN_FORCEINLINE int64_t float2int8(__m128 _vlow, __m128 _vhigh)
     __m128i _v16_8 = __lsx_vsat_h(_v16, 7);
     __m128i _v8 = __lsx_vpickev_b(_v16_8, _v16_8);
 
-    return _v8[0];
+    return __lsx_vpickve2gr_d(_v8, 0);
 }
 
 static NCNN_FORCEINLINE __m128i float2int8relu(__m128 _v)
@@ -400,75 +436,17 @@ static NCNN_FORCEINLINE int64_t float2int8relu(__m128 _vlow, __m128 _vhigh)
 
 static NCNN_FORCEINLINE __m128i float2int8leakyrelu(__m128 _v, __m128 _slope)
 {
-    __m128 _v_leaky = __lsx_vfmul_s(_v, _slope);
-
-    // simulate round to nearest via +/-0.5
-    __m128 _p5 = (__m128)__lsx_vreplfr2vr_s(0.5f);
-    __m128i _signmask = __lsx_vreplgr2vr_w(1 << 31);
-
-    __m128i _sign = __lsx_vand_v((__m128i)_v, _signmask);
-    __m128 _p5s = (__m128)__lsx_vor_v((__m128i)_p5, _sign);
-    __m128 _v5 = __lsx_vfadd_s(_v, _p5s);
-    __m128i _v32 = __lsx_vftintrz_w_s(_v5);
-
-    __m128i _sign_leaky = __lsx_vand_v((__m128i)_v_leaky, _signmask);
-    __m128 _p5_leaky = (__m128)__lsx_vor_v((__m128i)_p5, _sign_leaky);
-    __m128 _v5_leaky = __lsx_vfadd_s(_v_leaky, _p5_leaky);
-    __m128i _v32_leaky = __lsx_vftintrz_w_s(_v5_leaky);
-
-    __m128i _v32_16 = __lsx_vsat_w(_v32, 15);
-    __m128i _v16 = __lsx_vpickev_h(_v32_16, _v32_16);
-
-    __m128i _v32_16_leaky = __lsx_vsat_w(_v32_leaky, 15);
-    __m128i _v16_leaky = __lsx_vpickev_h(_v32_16_leaky, _v32_16_leaky);
-
-    _v16 = __lsx_vmax_h(_v16, _v16_leaky);
-    __m128i _v16_8 = __lsx_vsat_h(_v16, 7);
-    __m128i _v8 = __lsx_vpickev_b(_v16_8, _v16_8);
-
-    return _v8;
+    // leakyrelu(v) = max(v, v * slope) for 0 < slope <= 1
+    _v = __lsx_vfmax_s(_v, __lsx_vfmul_s(_v, _slope));
+    return float2int8(_v);
 }
 
 static NCNN_FORCEINLINE int64_t float2int8leakyrelu(__m128 _vlow, __m128 _vhigh, __m128 _slope)
 {
-    __m128 _vlow_leaky = __lsx_vfmul_s(_vlow, _slope);
-    __m128 _vhigh_leaky = __lsx_vfmul_s(_vhigh, _slope);
-
-    // simulate round to nearest via +/-0.5
-    __m128i _p5 = (__m128i)__lsx_vreplfr2vr_s(0.5f);
-    __m128i _signmask = __lsx_vreplgr2vr_w(1 << 31);
-
-    __m128i _signlow = __lsx_vand_v((__m128i)_vlow, _signmask);
-    __m128i _signhigh = __lsx_vand_v((__m128i)_vhigh, _signmask);
-    __m128 _p5low = (__m128)__lsx_vor_v(_p5, _signlow);
-    __m128 _p5high = (__m128)__lsx_vor_v(_p5, _signhigh);
-    __m128 _vlow5 = __lsx_vfadd_s(_vlow, _p5low);
-    __m128 _vhigh5 = __lsx_vfadd_s(_vhigh, _p5high);
-    __m128i _vlow32 = __lsx_vftintrz_w_s(_vlow5);
-    __m128i _vhigh32 = __lsx_vftintrz_w_s(_vhigh5);
-
-    __m128i _signlow_leaky = __lsx_vand_v((__m128i)_vlow_leaky, _signmask);
-    __m128i _signhigh_leaky = __lsx_vand_v((__m128i)_vhigh_leaky, _signmask);
-    __m128 _p5low_leaky = (__m128)__lsx_vor_v(_p5, _signlow_leaky);
-    __m128 _p5high_leaky = (__m128)__lsx_vor_v(_p5, _signhigh_leaky);
-    __m128 _vlow5_leaky = __lsx_vfadd_s(_vlow_leaky, _p5low_leaky);
-    __m128 _vhigh5_leaky = __lsx_vfadd_s(_vhigh_leaky, _p5high_leaky);
-    __m128i _vlow32_leaky = __lsx_vftintrz_w_s(_vlow5_leaky);
-    __m128i _vhigh32_leaky = __lsx_vftintrz_w_s(_vhigh5_leaky);
-
-    __m128i _vlow32_16 = __lsx_vsat_w(_vlow32, 15);
-    __m128i _vhigh32_16 = __lsx_vsat_w(_vhigh32, 15);
-    __m128i _v16 = __lsx_vpickev_h(_vhigh32_16, _vlow32_16);
-
-    __m128i _vlow32_16_leaky = __lsx_vsat_w(_vlow32_leaky, 15);
-    __m128i _vhigh32_16_leaky = __lsx_vsat_w(_vhigh32_leaky, 15);
-    __m128i _v16_leaky = __lsx_vpickev_h(_vhigh32_16_leaky, _vlow32_16_leaky);
-
-    _v16 = __lsx_vmax_h(_v16, _v16_leaky);
-    __m128i _v16_8 = __lsx_vsat_h(_v16, 7);
-    __m128i _v8 = __lsx_vpickev_b(_v16_8, _v16_8);
-
-    return _v8[0];
+    // leakyrelu(v) = max(v, v * slope) for 0 < slope <= 1
+    _vlow = __lsx_vfmax_s(_vlow, __lsx_vfmul_s(_vlow, _slope));
+    _vhigh = __lsx_vfmax_s(_vhigh, __lsx_vfmul_s(_vhigh, _slope));
+    return float2int8(_vlow, _vhigh);
 }
 #endif // __loongarch_sx
 
@@ -522,7 +500,7 @@ static NCNN_FORCEINLINE int64_t float2int8(__m256 _vlow, __m256 _vhigh)
     __m256i _v16_8 = __lasx_xvsat_h(_v16, 7);
     __m256i _v8 = __lasx_xvpickev_b(_v16_8, _v16_8);
 
-    return _v8[0];
+    return __lsx_vpickve2gr_d(__lasx_extract_128_lo(_v8), 0);
 }
 
 static NCNN_FORCEINLINE __m256i float2int8relu(__m256 _v)
@@ -566,76 +544,17 @@ static NCNN_FORCEINLINE int64_t float2int8relu(__m256 _vlow, __m256 _vhigh)
 
 static NCNN_FORCEINLINE __m256i float2int8leakyrelu(__m256 _v, __m256 _slope)
 {
-    __m256 _v_leaky = __lasx_xvfmul_s(_v, _slope);
-
-    // simulate round to nearest via +/-0.5
-    __m256 _p5 = (__m256)__lasx_xvreplfr2vr_s(0.5f);
-    __m256i _signmask = __lasx_xvreplgr2vr_w(1 << 31);
-
-    __m256i _sign = __lasx_xvand_v((__m256i)_v, _signmask);
-    __m256 _p5s = (__m256)__lasx_xvor_v((__m256i)_p5, _sign);
-    __m256 _v5 = __lasx_xvfadd_s(_v, _p5s);
-    __m256i _v32 = __lasx_xvftintrz_w_s(_v5);
-
-    __m256i _sign_leaky = __lasx_xvand_v((__m256i)_v_leaky, _signmask);
-    __m256 _p5_leaky = (__m256)__lasx_xvor_v((__m256i)_p5, _sign_leaky);
-    __m256 _v5_leaky = __lasx_xvfadd_s(_v_leaky, _p5_leaky);
-    __m256i _v32_leaky = __lasx_xvftintrz_w_s(_v5_leaky);
-
-    __m256i _v32_16 = __lasx_xvsat_w(_v32, 15);
-    __m256i _v16 = __lasx_xvpickev_h(_v32_16, _v32_16);
-
-    __m256i _v32_16_leaky = __lasx_xvsat_w(_v32_leaky, 15);
-    __m256i _v16_leaky = __lasx_xvpickev_h(_v32_16_leaky, _v32_16_leaky);
-
-    _v16 = __lasx_xvmax_h(_v16, _v16_leaky);
-    __m256i _v16_8 = __lasx_xvsat_h(_v16, 7);
-    __m256i _v8 = __lasx_xvpickev_b(_v16_8, _v16_8);
-    _v8 = __lasx_cast_128(__lsx_vilvl_w(__lasx_extract_128_hi(_v8), __lasx_extract_128_lo(_v8)));
-
-    return _v8;
+    // leakyrelu(v) = max(v, v * slope) for 0 < slope <= 1
+    _v = __lasx_xvfmax_s(_v, __lasx_xvfmul_s(_v, _slope));
+    return float2int8(_v);
 }
 
 static NCNN_FORCEINLINE int64_t float2int8leakyrelu(__m256 _vlow, __m256 _vhigh, __m256 _slope)
 {
-    __m256 _vlow_leaky = __lasx_xvfmul_s(_vlow, _slope);
-    __m256 _vhigh_leaky = __lasx_xvfmul_s(_vhigh, _slope);
-
-    // simulate round to nearest via +/-0.5
-    __m256i _p5 = (__m256i)__lasx_xvreplfr2vr_s(0.5f);
-    __m256i _signmask = __lasx_xvreplgr2vr_w(1 << 31);
-
-    __m256i _signlow = __lasx_xvand_v((__m256i)_vlow, _signmask);
-    __m256i _signhigh = __lasx_xvand_v((__m256i)_vhigh, _signmask);
-    __m256 _p5low = (__m256)__lasx_xvor_v(_p5, _signlow);
-    __m256 _p5high = (__m256)__lasx_xvor_v(_p5, _signhigh);
-    __m256 _vlow5 = __lasx_xvfadd_s(_vlow, _p5low);
-    __m256 _vhigh5 = __lasx_xvfadd_s(_vhigh, _p5high);
-    __m256i _vlow32 = __lasx_xvftintrz_w_s(_vlow5);
-    __m256i _vhigh32 = __lasx_xvftintrz_w_s(_vhigh5);
-
-    __m256i _signlow_leaky = __lasx_xvand_v((__m256i)_vlow_leaky, _signmask);
-    __m256i _signhigh_leaky = __lasx_xvand_v((__m256i)_vhigh_leaky, _signmask);
-    __m256 _p5low_leaky = (__m256)__lasx_xvor_v(_p5, _signlow_leaky);
-    __m256 _p5high_leaky = (__m256)__lasx_xvor_v(_p5, _signhigh_leaky);
-    __m256 _vlow5_leaky = __lasx_xvfadd_s(_vlow_leaky, _p5low_leaky);
-    __m256 _vhigh5_leaky = __lasx_xvfadd_s(_vhigh_leaky, _p5high_leaky);
-    __m256i _vlow32_leaky = __lasx_xvftintrz_w_s(_vlow5_leaky);
-    __m256i _vhigh32_leaky = __lasx_xvftintrz_w_s(_vhigh5_leaky);
-
-    __m256i _vlow32_16 = __lasx_xvsat_w(_vlow32, 15);
-    __m256i _vhigh32_16 = __lasx_xvsat_w(_vhigh32, 15);
-    __m256i _v16 = __lasx_xvpickev_h(_vhigh32_16, _vlow32_16);
-
-    __m256i _vlow32_16_leaky = __lasx_xvsat_w(_vlow32_leaky, 15);
-    __m256i _vhigh32_16_leaky = __lasx_xvsat_w(_vhigh32_leaky, 15);
-    __m256i _v16_leaky = __lasx_xvpickev_h(_vhigh32_16_leaky, _vlow32_16_leaky);
-
-    _v16 = __lasx_xvmax_h(_v16, _v16_leaky);
-    __m256i _v16_8 = __lasx_xvsat_h(_v16, 7);
-    __m256i _v8 = __lasx_xvpickev_b(_v16_8, _v16_8);
-
-    return _v8[0];
+    // leakyrelu(v) = max(v, v * slope) for 0 < slope <= 1
+    _vlow = __lasx_xvfmax_s(_vlow, __lasx_xvfmul_s(_vlow, _slope));
+    _vhigh = __lasx_xvfmax_s(_vhigh, __lasx_xvfmul_s(_vhigh, _slope));
+    return float2int8(_vlow, _vhigh);
 }
 #endif // __loongarch_asx
 
@@ -831,20 +750,12 @@ static NCNN_FORCEINLINE __m128 bfloat2float_lsx(const unsigned short* ptr)
 
 static NCNN_FORCEINLINE __m128i float2bfloat_lsx(const __m128& v)
 {
-    __m128i _a = (__m128i)v;
-    _a = __lsx_vsrli_w(_a, 16);
-    __m128i _v = __lsx_vpickev_h(__lsx_vreplgr2vr_w(0), _a);
-    return _v;
+    return __lsx_vsrlrni_h_w(__lsx_vreplgr2vr_w(0), (__m128i)v, 16);
 }
 
 static NCNN_FORCEINLINE __m128i float2bfloat_lsx(const __m128& v0, const __m128& v1)
 {
-    __m128i _a = (__m128i)v0;
-    __m128i _b = (__m128i)v1;
-    _a = __lsx_vsrli_w(_a, 16);
-    _b = __lsx_vsrli_w(_b, 16);
-    __m128i _v = __lsx_vpickev_h(_b, _a);
-    return _v;
+    return __lsx_vsrlrni_h_w((__m128i)v1, (__m128i)v0, 16);
 }
 
 // HorizontalSums for 4 accumulators (LSX)
@@ -1195,26 +1106,15 @@ static NCNN_FORCEINLINE __m256 bfloat2float_lasx(const __m128i* ptr)
 
 static NCNN_FORCEINLINE __m128i float2bfloat_lasx(const __m256& v0)
 {
-    __m256i _ab = (__m256i)v0;
-    _ab = __lasx_xvsrli_w(_ab, 16);
-    __m128i _a = __lasx_extract_128_lo(_ab);
-    __m128i _b = __lasx_extract_128_hi(_ab);
-    __m128i _v = __lsx_vpickev_h(_b, _a);
-    return _v;
+    __m256i _v = __lasx_xvsrlrni_h_w((__m256i)v0, (__m256i)v0, 16);
+    _v = __lasx_xvpermi_d(_v, 0xd8);
+    return __lasx_extract_128_lo(_v);
 }
 
 static NCNN_FORCEINLINE __m256i float2bfloat_lasx(const __m256& v0, const __m256& v1)
 {
-    // Convert each 256-bit float vector to 128-bit bf16 separately
-    __m128i _v0_bf16 = float2bfloat_lasx(v0);
-    __m128i _v1_bf16 = float2bfloat_lasx(v1);
-    // Combine: lo128 = v0's 8 bf16, hi128 = v1's 8 bf16
-    __m256i _r = (__m256i)__lasx_xvreplgr2vr_d(0);
-    _r = __lasx_xvinsgr2vr_d(_r, __lsx_vpickve2gr_d(_v0_bf16, 0), 0);
-    _r = __lasx_xvinsgr2vr_d(_r, __lsx_vpickve2gr_d(_v0_bf16, 1), 1);
-    _r = __lasx_xvinsgr2vr_d(_r, __lsx_vpickve2gr_d(_v1_bf16, 0), 2);
-    _r = __lasx_xvinsgr2vr_d(_r, __lsx_vpickve2gr_d(_v1_bf16, 1), 3);
-    return _r;
+    __m256i _v = __lasx_xvsrlrni_h_w((__m256i)v1, (__m256i)v0, 16);
+    return __lasx_xvpermi_d(_v, 0xd8);
 }
 #endif // __loongarch_asx
 
