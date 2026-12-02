@@ -283,6 +283,27 @@ static int test_concat_9()
     return 0;
 }
 
+static int test_concat_yolov8n()
+{
+    return 0
+           || test_concat(RandomMat(80, 80, 32), 0)
+           || test_concat(RandomMat(40, 40, 64), 0)
+           || test_concat(RandomMat(20, 20, 128), 0)
+           || test_concat(std::vector<ncnn::Mat>{
+                              RandomMat(40, 40, 64),
+                              RandomMat(40, 40, 128)},
+                          0)
+           || test_concat(std::vector<ncnn::Mat>{
+                              RandomMat(20, 20, 64),
+                              RandomMat(20, 20, 256)},
+                          0)
+           || test_concat(std::vector<ncnn::Mat>{
+                              RandomMat(84, 8400),
+                              RandomMat(84, 8400),
+                              RandomMat(84, 8400)},
+                          0);
+}
+
 int main()
 {
     SRAND(7767517);
@@ -297,5 +318,6 @@ int main()
            || test_concat_6()
            || test_concat_7()
            || test_concat_8()
-           || test_concat_9();
+           || test_concat_9()
+           || test_concat_yolov8n();
 }
