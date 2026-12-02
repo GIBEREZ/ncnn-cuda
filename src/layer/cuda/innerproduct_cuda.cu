@@ -27,7 +27,10 @@ __global__ void innerproduct_gemm_kernel(
     float* C,
     int M,
     int N,
-    int K)
+    int K,
+    int channel_size,
+    int input_cstep,
+    int channel_strided)
 {
     int row = blockIdx.y * TILE_M + threadIdx.y;
     int col = blockIdx.x * TILE_N + threadIdx.x;
@@ -42,7 +45,10 @@ __global__ void innerproduct_gemm_kernel(
         // Load tile of A: As[ty][tx] = A[row][k_block*TILE_K + tx]
         int a_k = k_block * TILE_K + threadIdx.x;
         if (row < M && a_k < K)
-            As[threadIdx.y][threadIdx.x] = A[row * K + a_k];
+        {
+            int input_index = channel_strided ? a_k / channel_size * input_cstep + a_k % channel_size : row * K + a_k;
+            As[threadIdx.y][threadIdx.x] = A[input_index];
+        }
         else
             As[threadIdx.y][threadIdx.x] = 0.0f;
 
@@ -150,7 +156,7 @@ int InnerProduct_cuda::InnerProduct_cuda_forward(
     int w = input_blob.w;
     int h = input_blob.h;
     int channels = input_blob.c;
-    int size = w * h;
+    int size = w * h * input_blob.d;
 
     int M;  // batch size
 
@@ -170,19 +176,25 @@ int InnerProduct_cuda::InnerProduct_cuda_forward(
             K = w;
     }
 
-    NCNN_LOGE("  *  InnerProduct_cuda_forward: M=%d K=%d N=%d  in_dims=%d w=%d h=%d c=%d",
-              M, K, N, input_blob.dims, w, h, channels);
 
     // ---- Allocate output (match ncnn CPU convention) ----
     if (input_blob.dims == 2 && w == K)
     {
         // Batched: output [N, M]
-        output_blob.create(N, M, input_blob.elemsize);
+        if (output_blob.dims != 2 || output_blob.w != N || output_blob.h != M || output_blob.elemsize != input_blob.elemsize)
+        {
+            output_blob.release();
+            output_blob.create(N, M, input_blob.elemsize);
+        }
     }
     else
     {
         // Single vector: output [N]
-        output_blob.create(N, input_blob.elemsize);
+        if (output_blob.dims != 1 || output_blob.w != N || output_blob.elemsize != input_blob.elemsize)
+        {
+            output_blob.release();
+            output_blob.create(N, input_blob.elemsize);
+        }
     }
 
     if (output_blob.empty())
@@ -205,7 +217,9 @@ int InnerProduct_cuda::InnerProduct_cuda_forward(
             static_cast<const float*>(input_blob.gpu_data),
             static_cast<const float*>(weight_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
-            M, N, K);
+            M, N, K,
+            size, (int)input_blob.cstep,
+            M == 1 && channels > 1 && input_blob.cstep != (size_t)size);
 
         cudaDeviceSynchronize();
     }

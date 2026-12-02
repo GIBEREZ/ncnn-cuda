@@ -9,10 +9,15 @@
 #include "option.h"
 #include "paramdict.h"
 
+#define PERF_ALL_AVG_RUN_COUNT 10
+
 ncnn::Mat PerfMat(int w, float v = 0.01f);
 ncnn::Mat PerfMat(int w, int h, float v = 0.01f);
 ncnn::Mat PerfMat(int w, int h, int c, float v = 0.01f);
 ncnn::Mat PerfMat(int w, int h, int d, int c, float v = 0.01f);
+
+// Select the FP32 record output used by perf_all. The default is the native report.
+void perf_set_backend(const char* backend);
 
 // high-level perf entry point: benchmark a layer across all precision and GPU variations
 // layer_type: ncnn layer type name (e.g. "Convolution")

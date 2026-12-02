@@ -1,5 +1,6 @@
-// Copyright 2026 Tencent
-// SPDX-License-Identifier: BSD-3-Clause
+//
+// Created by GIBEREZ on 2026/6/2.
+//
 
 #include "testutil.h"
 

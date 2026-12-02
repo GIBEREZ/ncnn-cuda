@@ -1,6 +1,10 @@
 // Copyright 2026 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "platform.h"
+#if NCNN_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #include "perfutil.h"
 
 #include "benchmark.h"
@@ -12,6 +16,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#if NCNN_CUDA
+#include <memory>
+#endif
 
 #if NCNN_VULKAN
 #include "command.h"
@@ -277,7 +284,7 @@ static int perf_layer_cpu(const char* layer_type, const ncnn::ParamDict& pd,
                           int top_blob_count,
                           const ncnn::Option& _opt,
                           int forced_inner_loops,
-                          PerfResult& result)
+                          PerfResult& result, int run_count = PERF_RUN_COUNT)
 {
     ncnn::Option opt = _opt;
 
@@ -309,12 +316,12 @@ static int perf_layer_cpu(const char* layer_type, const ncnn::ParamDict& pd,
         return -1;
     }
 
-    op->load_param(pd);
-
     ncnn::ModelBinFromMatArray mb(weights.data());
-    op->load_model(mb);
-
-    op->create_pipeline(opt);
+    if (op->load_param(pd) || op->load_model(mb) || op->create_pipeline(opt))
+    {
+        delete op;
+        return -1;
+    }
 
     // pre-convert inputs to the layout the layer expects
     std::vector<ncnn::Mat> converted(inputs.size());
@@ -356,18 +363,24 @@ static int perf_layer_cpu(const char* layer_type, const ncnn::ParamDict& pd,
         }
     }
 
-    double* times = new double[PERF_RUN_COUNT];
+    double* times = new double[run_count];
     double time_sum = 0;
     double time_min_val = DBL_MAX;
     double time_max_val = -DBL_MAX;
 
-    for (int i = 0; i < PERF_RUN_COUNT; i++)
+    for (int i = 0; i < run_count; i++)
     {
         double start = ncnn::get_current_time();
 
         for (int k = 0; k < inner_loops; k++)
         {
-            run_layer_forward_cpu(op, converted, top_blob_count, opt);
+            if (run_layer_forward_cpu(op, converted, top_blob_count, opt) != 0)
+            {
+                delete[] times;
+                op->destroy_pipeline(opt);
+                delete op;
+                return -1;
+            }
         }
 
         double end = ncnn::get_current_time();
@@ -379,16 +392,16 @@ static int perf_layer_cpu(const char* layer_type, const ncnn::ParamDict& pd,
         if (t > time_max_val) time_max_val = t;
     }
 
-    sort_doubles(times, PERF_RUN_COUNT);
+    sort_doubles(times, run_count);
     double time_median_val;
-    if (PERF_RUN_COUNT % 2 == 0)
-        time_median_val = (times[PERF_RUN_COUNT / 2 - 1] + times[PERF_RUN_COUNT / 2]) / 2.0;
+    if (run_count % 2 == 0)
+        time_median_val = (times[run_count / 2 - 1] + times[run_count / 2]) / 2.0;
     else
-        time_median_val = times[PERF_RUN_COUNT / 2];
+        time_median_val = times[run_count / 2];
 
     result.time_min = time_min_val;
     result.time_max = time_max_val;
-    result.time_avg = time_sum / PERF_RUN_COUNT;
+    result.time_avg = time_sum / run_count;
     result.time_median = time_median_val;
     result.loop_count = inner_loops;
 
@@ -402,7 +415,7 @@ static int perf_layer_cpu(const char* layer_type, const ncnn::ParamDict& pd,
 
 #if NCNN_VULKAN
 
-static void run_layer_forward_gpu(ncnn::Layer* op,
+static int run_layer_forward_gpu(ncnn::Layer* op,
                                   const std::vector<ncnn::VkMat>& vk_inputs,
                                   int top_blob_count,
                                   ncnn::VkCompute& cmd, const ncnn::Option& opt)
@@ -412,12 +425,12 @@ static void run_layer_forward_gpu(ncnn::Layer* op,
         if (op->support_inplace)
         {
             ncnn::VkMat vk_in = vk_inputs[0];
-            op->forward_inplace(vk_in, cmd, opt);
+            return op->forward_inplace(vk_in, cmd, opt);
         }
         else
         {
             ncnn::VkMat vk_out;
-            op->forward(vk_inputs[0], vk_out, cmd, opt);
+            return op->forward(vk_inputs[0], vk_out, cmd, opt);
         }
     }
     else
@@ -425,12 +438,12 @@ static void run_layer_forward_gpu(ncnn::Layer* op,
         if (op->support_inplace)
         {
             std::vector<ncnn::VkMat> vk_in(vk_inputs);
-            op->forward_inplace(vk_in, cmd, opt);
+            return op->forward_inplace(vk_in, cmd, opt);
         }
         else
         {
             std::vector<ncnn::VkMat> vk_out(top_blob_count);
-            op->forward(vk_inputs, vk_out, cmd, opt);
+            return op->forward(vk_inputs, vk_out, cmd, opt);
         }
     }
 }
@@ -442,7 +455,7 @@ static int perf_layer_gpu(const char* layer_type, const ncnn::ParamDict& pd,
                           ncnn::VulkanDevice* vkdev,
                           const ncnn::Option& _opt,
                           int forced_inner_loops,
-                          PerfResult& result)
+                          PerfResult& result, int run_count = PERF_RUN_COUNT)
 {
     ncnn::Layer* op = ncnn::create_layer_vulkan(layer_type);
     if (!op)
@@ -450,9 +463,7 @@ static int perf_layer_gpu(const char* layer_type, const ncnn::ParamDict& pd,
         return -1;
     }
 
-    op->load_param(pd);
-
-    if (!op->support_vulkan)
+    if (op->load_param(pd) || !op->support_vulkan)
     {
         delete op;
         return -1;
@@ -488,138 +499,159 @@ static int perf_layer_gpu(const char* layer_type, const ncnn::ParamDict& pd,
     ncnn::VkWeightStagingAllocator weight_staging_vkallocator(vkdev);
 
     ncnn::ModelBinFromMatArray mb(weights.data());
-    op->load_model(mb);
+    const int ret = [&]() {
+        if (op->load_model(mb) || op->create_pipeline(opt) || !op->support_vulkan)
+            return -1;
 
-    op->create_pipeline(opt);
-
-    if (!op->support_vulkan)
-    {
-        op->destroy_pipeline(opt);
-        delete op;
-        vkdev->reclaim_blob_allocator(blob_vkallocator);
-        vkdev->reclaim_staging_allocator(staging_vkallocator);
-        return -1;
-    }
-
-    // upload model weights
-    {
-        ncnn::VkTransfer cmd(vkdev);
-
-        ncnn::Option opt_upload = opt;
-        opt_upload.blob_vkallocator = &weight_vkallocator;
-        opt_upload.workspace_vkallocator = &weight_vkallocator;
-        opt_upload.staging_vkallocator = &weight_staging_vkallocator;
-
-        op->upload_model(cmd, opt_upload);
-        cmd.submit_and_wait();
-    }
-
-    // pre-upload and pack inputs on GPU, exclude from timing
-    std::vector<ncnn::VkMat> vk_inputs(inputs.size());
-    {
-        ncnn::VkCompute cmd(vkdev);
-        for (size_t j = 0; j < inputs.size(); j++)
+        // upload model weights
         {
-            cmd.record_upload(inputs[j], vk_inputs[j], opt);
+            ncnn::VkTransfer cmd(vkdev);
+
+            ncnn::Option opt_upload = opt;
+            opt_upload.blob_vkallocator = &weight_vkallocator;
+            opt_upload.workspace_vkallocator = &weight_vkallocator;
+            opt_upload.staging_vkallocator = &weight_staging_vkallocator;
+
+            if (op->upload_model(cmd, opt_upload) || cmd.submit_and_wait())
+                return -1;
         }
 
-        // convert packing on gpu if needed
-        if (op->support_vulkan_packing)
+        // pre-upload and pack inputs on GPU, exclude from timing
+        std::vector<ncnn::VkMat> vk_inputs(inputs.size());
         {
-            for (size_t j = 0; j < vk_inputs.size(); j++)
+            ncnn::VkCompute cmd(vkdev);
+            for (size_t j = 0; j < inputs.size(); j++)
             {
-                int elemcount = 0;
-                int dims = inputs[j].dims;
-                if (dims == 1) elemcount = inputs[j].elempack * inputs[j].w;
-                if (dims == 2) elemcount = inputs[j].elempack * inputs[j].h;
-                if (dims == 3 || dims == 4) elemcount = inputs[j].elempack * inputs[j].c;
+                cmd.record_upload(inputs[j], vk_inputs[j], opt);
+            }
 
-                int dst_elempack = elemcount % 4 == 0 ? 4 : 1;
-                if (vk_inputs[j].elempack != dst_elempack)
+            // convert packing on gpu if needed
+            if (op->support_vulkan_packing)
+            {
+                for (size_t j = 0; j < vk_inputs.size(); j++)
                 {
-                    ncnn::VkMat vk_packed;
-                    vkdev->convert_packing(vk_inputs[j], vk_packed, dst_elempack, cmd, opt);
-                    vk_inputs[j] = vk_packed;
+                    int elemcount = 0;
+                    int dims = inputs[j].dims;
+                    if (dims == 1) elemcount = inputs[j].elempack * inputs[j].w;
+                    if (dims == 2) elemcount = inputs[j].elempack * inputs[j].h;
+                    if (dims == 3 || dims == 4) elemcount = inputs[j].elempack * inputs[j].c;
+
+                    int dst_elempack = elemcount % 4 == 0 ? 4 : 1;
+                    if (vk_inputs[j].elempack != dst_elempack)
+                    {
+                        ncnn::VkMat vk_packed;
+                        vkdev->convert_packing(vk_inputs[j], vk_packed, dst_elempack, cmd, opt);
+                        vk_inputs[j] = vk_packed;
+                    }
                 }
             }
+
+            if (cmd.submit_and_wait())
+                return -1;
         }
 
-        cmd.submit_and_wait();
-    }
+        const bool average_mode = run_count == PERF_ALL_AVG_RUN_COUNT;
+        std::vector<ncnn::VkMat> sample_inputs;
+        const auto prepare_inputs = [&]() {
+            if (!average_mode || !op->support_inplace)
+                return 0;
 
-    // warmup and calibrate inner loop count from warmup min time
-    // batch multiple forwards per submit to amortize submit_and_wait overhead
-    double warmup_min_ms = DBL_MAX;
-    for (int i = 0; i < PERF_GPU_WARMUP_COUNT; i++)
-    {
-        ncnn::VkCompute cmd(vkdev);
-        for (int b = 0; b < PERF_GPU_WARMUP_BATCH; b++)
+            sample_inputs.resize(vk_inputs.size());
+            ncnn::VkCompute copy(vkdev);
+            for (size_t j = 0; j < vk_inputs.size(); j++)
+            {
+                copy.record_clone(vk_inputs[j], sample_inputs[j], opt);
+                if (sample_inputs[j].empty())
+                    return -1;
+            }
+            return copy.submit_and_wait();
+        };
+        const std::vector<ncnn::VkMat>& forward_inputs = (average_mode && op->support_inplace) ? sample_inputs : vk_inputs;
+        const int warmup_count = average_mode ? PERF_WARMUP_COUNT : PERF_GPU_WARMUP_COUNT;
+        const int warmup_batch = average_mode ? 1 : PERF_GPU_WARMUP_BATCH;
+
+        // warmup and calibrate inner loop count from warmup min time
+        // batch multiple forwards per submit to amortize submit_and_wait overhead
+        double warmup_min_ms = DBL_MAX;
+        for (int i = 0; i < warmup_count; i++)
         {
-            run_layer_forward_gpu(op, vk_inputs, top_blob_count, cmd, opt);
+            if (prepare_inputs())
+                return -1;
+            ncnn::VkCompute cmd(vkdev);
+            for (int b = 0; b < warmup_batch; b++)
+            {
+                if (run_layer_forward_gpu(op, forward_inputs, top_blob_count, cmd, opt))
+                    return -1;
+            }
+            double t0 = ncnn::get_current_time();
+            if (cmd.submit_and_wait())
+                return -1;
+            double t1 = ncnn::get_current_time();
+            double t = (t1 - t0) / warmup_batch;
+            if (t < warmup_min_ms) warmup_min_ms = t;
         }
-        double t0 = ncnn::get_current_time();
-        cmd.submit_and_wait();
-        double t1 = ncnn::get_current_time();
-        double t = (t1 - t0) / PERF_GPU_WARMUP_BATCH;
-        if (t < warmup_min_ms) warmup_min_ms = t;
-    }
 
-    int inner_loops;
-    if (forced_inner_loops > 0)
-    {
-        inner_loops = forced_inner_loops;
-    }
-    else
-    {
-        // calibrate inner loop count to power of 10, so total time >= PERF_TARGET_MIN_MS
-        inner_loops = 1;
-        if (warmup_min_ms > 0 && warmup_min_ms < PERF_TARGET_MIN_MS)
+        int inner_loops;
+        if (forced_inner_loops > 0)
         {
-            while (inner_loops * warmup_min_ms < PERF_TARGET_MIN_MS)
-                inner_loops *= 10;
+            inner_loops = forced_inner_loops;
         }
-    }
-    // record inner_loops forwards into one command buffer, single submit
-    // this measures pure GPU kernel time, excluding per-launch overhead
-    double* times = new double[PERF_RUN_COUNT];
-    double time_sum = 0;
-    double time_min_val = DBL_MAX;
-    double time_max_val = -DBL_MAX;
-
-    for (int i = 0; i < PERF_RUN_COUNT; i++)
-    {
-        ncnn::VkCompute cmd(vkdev);
-        for (int k = 0; k < inner_loops; k++)
+        else
         {
-            run_layer_forward_gpu(op, vk_inputs, top_blob_count, cmd, opt);
+            // calibrate inner loop count to power of 10, so total time >= PERF_TARGET_MIN_MS
+            inner_loops = 1;
+            if (warmup_min_ms > 0 && warmup_min_ms < PERF_TARGET_MIN_MS)
+            {
+                while (inner_loops * warmup_min_ms < PERF_TARGET_MIN_MS)
+                    inner_loops *= 10;
+            }
+        }
+        // record inner_loops forwards into one command buffer, single submit
+        // this measures pure GPU kernel time, excluding per-launch overhead
+        double times[PERF_RUN_COUNT];
+        double time_sum = 0;
+        double time_min_val = DBL_MAX;
+        double time_max_val = -DBL_MAX;
+
+        for (int i = 0; i < run_count; i++)
+        {
+            if (prepare_inputs())
+                return -1;
+            ncnn::VkCompute cmd(vkdev);
+            for (int k = 0; k < inner_loops; k++)
+            {
+                if (run_layer_forward_gpu(op, forward_inputs, top_blob_count, cmd, opt))
+                    return -1;
+            }
+
+            double start = ncnn::get_current_time();
+            if (cmd.submit_and_wait())
+                return -1;
+            double end = ncnn::get_current_time();
+
+            double t = end - start;
+
+            times[i] = t;
+            time_sum += t;
+            if (t < time_min_val) time_min_val = t;
+            if (t > time_max_val) time_max_val = t;
         }
 
-        double start = ncnn::get_current_time();
-        cmd.submit_and_wait();
-        double end = ncnn::get_current_time();
+        sort_doubles(times, run_count);
+        double time_median_val;
+        if (run_count % 2 == 0)
+            time_median_val = (times[run_count / 2 - 1] + times[run_count / 2]) / 2.0;
+        else
+            time_median_val = times[run_count / 2];
 
-        double t = end - start;
+        result.time_min = time_min_val;
+        result.time_max = time_max_val;
+        result.time_avg = time_sum / run_count;
+        result.time_median = time_median_val;
+        result.loop_count = inner_loops;
 
-        times[i] = t;
-        time_sum += t;
-        if (t < time_min_val) time_min_val = t;
-        if (t > time_max_val) time_max_val = t;
-    }
-
-    sort_doubles(times, PERF_RUN_COUNT);
-    double time_median_val;
-    if (PERF_RUN_COUNT % 2 == 0)
-        time_median_val = (times[PERF_RUN_COUNT / 2 - 1] + times[PERF_RUN_COUNT / 2]) / 2.0;
-    else
-        time_median_val = times[PERF_RUN_COUNT / 2];
-
-    result.time_min = time_min_val;
-    result.time_max = time_max_val;
-    result.time_avg = time_sum / PERF_RUN_COUNT;
-    result.time_median = time_median_val;
-    result.loop_count = inner_loops;
-
-    delete[] times;
+        return 0;
+    }();
 
     op->destroy_pipeline(opt);
     delete op;
@@ -627,7 +659,7 @@ static int perf_layer_gpu(const char* layer_type, const ncnn::ParamDict& pd,
     vkdev->reclaim_blob_allocator(blob_vkallocator);
     vkdev->reclaim_staging_allocator(staging_vkallocator);
 
-    return 0;
+    return ret;
 }
 #endif // NCNN_VULKAN
 
@@ -778,12 +810,140 @@ static const PrecisionConfig s_configs[] = {
 };
 static const int s_num_configs = sizeof(s_configs) / sizeof(s_configs[0]);
 
+static const char* perf_backend = 0;
+
+void perf_set_backend(const char* backend)
+{
+    perf_backend = backend;
+}
+
+#if NCNN_CUDA
+static int perf_layer_cuda(const char* layer_type, const ncnn::ParamDict& pd,
+                           const std::vector<ncnn::Mat>& weights, const std::vector<ncnn::Mat>& inputs,
+                           int top_blob_count, ncnn::Option opt, PerfResult& result)
+{
+    if (strcmp(layer_type, "BinaryOp") == 0 || cudaSetDevice(0) != cudaSuccess)
+        return -1; // The registered BinaryOp implementation has an unfinished broadcast path.
+    std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(layer_type));
+    if (!op || !op->support_cuda || op->load_param(pd) || (op->one_blob_only && inputs.size() != 1))
+        return -1;
+
+    opt.use_cuda = true;
+    opt.use_packing_layout = false;
+    ncnn::ModelBinFromMatArray model(weights.data());
+    if (op->load_model(model))
+        return -1;
+
+    std::vector<ncnn::CudaMat> device_inputs(inputs.size());
+    std::vector<ncnn::CudaMat> outputs(top_blob_count);
+    for (size_t i = 0; i < inputs.size(); i++)
+    {
+        device_inputs[i].create_like(inputs[i]);
+        if (device_inputs[i].empty() || cudaMemcpy(device_inputs[i].gpu_data, inputs[i].data,
+                                                   device_inputs[i].total() * device_inputs[i].elemsize, cudaMemcpyHostToDevice) != cudaSuccess)
+            return -1;
+    }
+    std::vector<ncnn::CudaMat> inplace_inputs(op->support_inplace ? inputs.size() : 0);
+    for (size_t i = 0; i < inplace_inputs.size(); i++)
+    {
+        inplace_inputs[i].create_like(device_inputs[i]);
+        if (inplace_inputs[i].empty())
+            return -1;
+    }
+
+    cudaEvent_t start = 0, end = 0;
+    int err = (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess) ? -1 : 0;
+    const int runs = PERF_ALL_AVG_RUN_COUNT;
+    double total_ms = 0.;
+    for (int i = -PERF_WARMUP_COUNT; i < runs && !err; i++)
+    {
+        for (size_t j = 0; j < inplace_inputs.size(); j++)
+        {
+            const ncnn::CudaMat& src = device_inputs[j];
+            if (cudaMemcpyAsync(inplace_inputs[j].gpu_data, src.gpu_data, src.total() * src.elemsize, cudaMemcpyDeviceToDevice) != cudaSuccess)
+            {
+                err = -1;
+                break;
+            }
+        }
+        if (err || cudaEventRecord(start) != cudaSuccess)
+        {
+            err = -1;
+            break;
+        }
+
+        if (op->support_inplace)
+            err = op->one_blob_only ? op->forward_inplace(inplace_inputs[0], opt) : op->forward_inplace(inplace_inputs, opt);
+        else
+            err = op->one_blob_only ? op->forward(device_inputs[0], outputs[0], opt) : op->forward(device_inputs, outputs, opt);
+
+        float elapsed = 0.f;
+        if (err || cudaGetLastError() != cudaSuccess || cudaEventRecord(end) != cudaSuccess
+            || cudaEventSynchronize(end) != cudaSuccess || cudaEventElapsedTime(&elapsed, start, end) != cudaSuccess)
+        {
+            err = -1;
+            break;
+        }
+
+        const std::vector<ncnn::CudaMat>& result_blobs = op->support_inplace ? inplace_inputs : outputs;
+        for (size_t j = 0; j < result_blobs.size(); j++)
+        {
+            if (result_blobs[j].empty())
+                err = -1;
+        }
+        if (i >= 0)
+            total_ms += elapsed;
+    }
+    if (start) cudaEventDestroy(start);
+    if (end) cudaEventDestroy(end);
+    result.time_avg = total_ms / runs;
+    result.loop_count = 1;
+    return err;
+}
+#endif
+
+static void perf_report_fp32(const char* layer_type, const ncnn::ParamDict& pd,
+                             const std::vector<ncnn::Mat>& weights, const std::vector<ncnn::Mat>& inputs,
+                             int top_blob_count, const char* tag)
+{
+    ncnn::Option opt = make_perf_option(false, false, false);
+    opt.use_fp16_uniform = opt.use_int8_uniform = false;
+    opt.use_int8_inference = opt.use_int8_packed = opt.use_int8_storage = opt.use_int8_arithmetic = false;
+    PerfResult result;
+    int ret = -1;
+    if (strcmp(perf_backend, "cpu") == 0)
+        ret = perf_layer_cpu(layer_type, pd, weights, inputs, top_blob_count, opt, 1, result, PERF_ALL_AVG_RUN_COUNT);
+#if NCNN_VULKAN
+    else if (strcmp(perf_backend, "vulkan") == 0 && ncnn::get_gpu_count() > 0)
+    {
+        ncnn::VulkanDevice* device = ncnn::get_gpu_device(0);
+        if (device)
+            ret = perf_layer_gpu(layer_type, pd, weights, inputs, top_blob_count, device, opt, 1, result, PERF_ALL_AVG_RUN_COUNT);
+    }
+#endif
+#if NCNN_CUDA
+    else if (strcmp(perf_backend, "cuda") == 0)
+        ret = perf_layer_cuda(layer_type, pd, weights, inputs, top_blob_count, opt, result);
+#endif
+    if (ret == 0)
+        printf("NCNN_PERF\t%s\t%.8f\n", tag, result.time_avg / result.loop_count);
+    else
+        printf("NCNN_PERF\t%s\tFAIL\n", tag);
+    fflush(stdout);
+}
+
 static void perf_layer_impl(const char* layer_type, const ncnn::ParamDict& pd,
                             const std::vector<ncnn::Mat>& weights,
                             const std::vector<ncnn::Mat>& inputs,
                             int top_blob_count,
                             const char* tag)
 {
+    if (perf_backend)
+    {
+        perf_report_fp32(layer_type, pd, weights, inputs, top_blob_count, tag);
+        return;
+    }
+
     // --- CPU ---
     // run fp32 first to calibrate inner_loops, then reuse for all precisions
     int cpu_inner_loops = 0;

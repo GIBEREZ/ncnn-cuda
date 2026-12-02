@@ -11202,3 +11202,17 @@ cooling_down = 0
   vision_transformer  min =   29.36  max =   36.71  avg =   29.64
           FastestDet  min =    4.29  max =    5.33  avg =    4.36
 ```
+
+## Windows CUDA / CPU / Vulkan comparison
+
+From an MSVC x64 development terminal with Ninja, CUDA Toolkit and the glslang submodule:
+
+```powershell
+./benchmark/build_backend_comparison.ps1
+./build-benchmark-cuda/Debug/benchncnn.exe 4 1 0 -1 0 compare=1
+./build-benchmark-cuda/Debug/benchncnn.exe 4 1 0 -1 0 compare=1 model=squeezenet
+```
+
+The script builds the same `benchncnn` target for CUDA and Vulkan, then places both executables together. The CUDA build runs the CPU column as well. The command uses the native model list and reports CUDA min/max/avg and CPU/Vulkan avg in milliseconds. The timed interval covers inference through host output. Each backend uses batch 1, FP32 and 10 warmup iterations. A missing implementation, unavailable device, or inference failure produces `FAIL` for the affected backend. INT8 model rows display `FAIL` in this FP32 comparison.
+
+Use `model=relu` for a single-layer smoke test. Use `-Config Release` on the build script for performance measurements. The comparison tests whole models. Independent operator benchmarks are in `tests/perf/`.

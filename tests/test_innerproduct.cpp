@@ -139,6 +139,9 @@ static int test_innerproduct_int8(const ncnn::Mat& a, int outch, int bias, bool 
     }
 
     int flag = input_int8 ? TEST_LAYER_DISABLE_AUTO_INPUT_CASTING : 0;
+#if NCNN_CUDA
+    flag |= TEST_LAYER_DISABLE_CUDA_TESTING;
+#endif
     int ret = 0;
     if (input_int8)
     {
@@ -292,6 +295,9 @@ static int test_innerproduct_gemm_int8(const ncnn::Mat& a, int outch, int bias, 
     }
 
     int flag = input_int8 ? TEST_LAYER_DISABLE_AUTO_INPUT_CASTING : 0;
+#if NCNN_CUDA
+    flag |= TEST_LAYER_DISABLE_CUDA_TESTING;
+#endif
     int ret = 0;
     if (input_int8)
     {

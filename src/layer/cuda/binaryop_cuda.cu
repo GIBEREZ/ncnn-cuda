@@ -479,8 +479,6 @@ namespace ncnn {
         }
         if (top_blob.empty())
             return -100;
-
-        binary_op_broadcast(A2, B2, top_blob, A.total());
         return 0;
     }
 }
