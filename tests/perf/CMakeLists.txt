@@ -34,20 +34,6 @@ macro(ncnn_add_layer_perf class)
     endif()
 endmacro()
 
-if(NCNN_CUDA)
-    add_executable(perf_innerproduct_cuda perf_innerproduct_cuda.cpp)
-    target_link_libraries(perf_innerproduct_cuda PRIVATE
-        ncnntestutil
-        ncnn
-        ncnn_cuda_lib
-        ncnn
-        ${CUDART_LIBRARY}
-        ${CUBLAS_LIBRARY}
-        ${CUBLASLT_LIBRARY}
-        ${CUDNN_LIBRARY}
-    )
-    set_property(TARGET perf_innerproduct_cuda PROPERTY FOLDER "perftests")
-endif()
 ncnn_add_layer_perf(ReLU)
 ncnn_add_layer_perf(Convolution)
 ncnn_add_layer_perf(Convolution1D)

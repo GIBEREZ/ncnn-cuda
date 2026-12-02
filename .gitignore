@@ -1,6 +1,9 @@
 # CMake build directory
 build*/
 
+# Local agent instructions
+/AGENTS.md
+
 # Backup files.
 *~
 
