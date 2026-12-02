@@ -14,7 +14,9 @@ namespace ncnn {
         Reshape_cuda();
         virtual int load_param(const ParamDict& pd);
         using Layer::forward;
+        virtual int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
         virtual int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const;
+        int forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, int outw, int outh, int outd, int outc) const;
     };
 }
 
