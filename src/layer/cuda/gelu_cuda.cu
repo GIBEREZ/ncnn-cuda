@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // GELU CUDA kernel
 //   exact: 0.5 * x * (1 + erf(x / sqrt(2)))
 //   fast:  0.5 * x * (1 + tanh(sqrt(2/PI) * (x + 0.044715 * x^3)))

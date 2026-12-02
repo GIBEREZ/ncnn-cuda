@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/12/26.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 
 #ifndef NCNN_SIGMOID_CUDA_H
 #define NCNN_SIGMOID_CUDA_H

@@ -1,6 +1,6 @@
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // HardSwish CUDA header
-//
 
 #ifndef NCNN_HARDSWISH_CUDA_H
 #define NCNN_HARDSWISH_CUDA_H

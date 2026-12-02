@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/10/20.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "Convolution_cuda.h"
 

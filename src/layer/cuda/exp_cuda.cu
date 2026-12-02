@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Exp CUDA kernel: output = base ^ (scale * x + shift)
 //   base = -1 → exp(scale * x + shift)
 //   base > 0  → pow(base, scale * x + shift)

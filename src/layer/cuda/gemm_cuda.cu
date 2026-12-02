@@ -1,6 +1,6 @@
-//
-// Created by GIBEREZ on 2025/12/26.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "gemm_cuda.h"
 #include <cublas_v2.h>
 

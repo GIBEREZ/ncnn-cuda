@@ -1,7 +1,7 @@
-//
-// Created by GIBEREZ on 2025/11/4.
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // CUDA custom convolution implementation (im2col + tiled GEMM)
-//
+
 #include "convolution_cuda.h"
 #include "system.h"
 #include <cuda_runtime.h>

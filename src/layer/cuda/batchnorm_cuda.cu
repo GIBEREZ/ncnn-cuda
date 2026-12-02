@@ -1,6 +1,6 @@
-//
-// Created by GIBEREZ on 2025/12/31.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "batchnorm_cuda.h"
 
 namespace ncnn {

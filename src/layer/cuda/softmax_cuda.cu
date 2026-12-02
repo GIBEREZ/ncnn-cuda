@@ -1,7 +1,8 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Softmax CUDA kernel
 // Each thread handles one group (e.g., one spatial position for channel-wise softmax).
 // Uses pre-computed offsets to handle ncnn's cstep-aligned tensor layout.
-// Created by GIBEREZ on 2025/12/26.
 
 #include "softmax_cuda.h"
 #include <float.h>

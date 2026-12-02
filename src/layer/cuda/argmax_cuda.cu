@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/12/31.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Pure-CUDA ArgMax / Top-K implementation.
 // Strategy (mirrors the CPU version's partial_sort approach):
 //   1. Each thread scans its chunk, keeping a local sorted top-k in registers.
@@ -9,7 +8,6 @@
 //   4. Each block writes its top-k to a global temp buffer.
 //   5. If num_blocks == 1  →  write directly to output.
 //      If num_blocks >  1  →  launch a single-block merge kernel.
-//
 
 #include "argmax_cuda.h"
 

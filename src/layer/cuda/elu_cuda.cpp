@@ -1,6 +1,6 @@
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // ELU CUDA layer implementation
-//
 
 #include "elu_cuda.h"
 

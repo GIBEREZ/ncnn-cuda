@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // SELU CUDA kernel: f(x) = lambda * (x if x > 0 else alpha * (exp(x) - 1))
 
 #include "selu_cuda.h"

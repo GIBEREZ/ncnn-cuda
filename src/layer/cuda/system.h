@@ -1,3 +1,6 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "cuda_runtime.h"
 #include <cuda_fp16.h>
 

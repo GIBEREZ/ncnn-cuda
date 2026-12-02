@@ -1,5 +1,6 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Sigmoid CUDA kernel: f(x) = 1 / (1 + exp(-x))
-// Created by GIBEREZ on 2025/12/26.
 
 #include "sigmoid_cuda.h"
 

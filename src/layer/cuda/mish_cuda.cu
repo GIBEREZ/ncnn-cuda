@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Mish CUDA kernel: y = x * tanh(softplus(x)), softplus(x) = ln(1 + exp(x))
 
 #include "mish_cuda.h"

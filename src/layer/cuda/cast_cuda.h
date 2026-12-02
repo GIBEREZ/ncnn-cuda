@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/11/21.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 
 #ifndef NCNN_CAST_H
 #define NCNN_CAST_H

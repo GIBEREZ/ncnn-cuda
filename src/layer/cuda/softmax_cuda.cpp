@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/11/15.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "softmax_cuda.h"
 

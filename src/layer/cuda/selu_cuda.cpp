@@ -1,6 +1,6 @@
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // SELU CUDA layer implementation
-//
 
 #include "selu_cuda.h"
 

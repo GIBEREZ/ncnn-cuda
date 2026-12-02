@@ -1,6 +1,5 @@
-//
-// Created by GIBEREZ on 2025/11/5.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 
 #ifndef NCNN_INNERPRODUCT_CUDA_H
 #define NCNN_INNERPRODUCT_CUDA_H

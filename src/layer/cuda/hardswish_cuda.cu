@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // HardSwish CUDA kernel: y = x * clamp(alpha * x + beta, 0, 1)
 
 #include "hardswish_cuda.h"

@@ -1,6 +1,6 @@
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // Mish CUDA header
-//
 
 #ifndef NCNN_MISH_CUDA_H
 #define NCNN_MISH_CUDA_H

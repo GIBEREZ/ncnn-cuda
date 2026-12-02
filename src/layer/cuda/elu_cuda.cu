@@ -1,3 +1,5 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
 // ELU CUDA kernel: f(x) = x > 0 ? x : alpha * (exp(x) - 1)
 
 #include "elu_cuda.h"

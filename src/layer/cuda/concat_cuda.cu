@@ -1,6 +1,6 @@
-//
-// Created by GIBEREZ on 2026/1/1.
-//
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "concat_cuda.h"
 
 namespace ncnn {
