@@ -82,6 +82,62 @@ static int test_convolution3d_pad(int w, int h, int d, int c, int outch, int ker
     return ret;
 }
 
+static int test_convolution3d_axis(int w, int h, int d, int c, int outch,
+                                   int kernel_w, int kernel_h, int kernel_d,
+                                   int dilation_w, int dilation_h, int dilation_d,
+                                   int stride_w, int stride_h, int stride_d,
+                                   int pad_l, int pad_r, int pad_t, int pad_b, int pad_f, int pad_bh,
+                                   float pad_value, int bias, int activation_type, float param0, float param1)
+{
+    ncnn::Mat a = RandomMat(w, h, d, c);
+
+    ncnn::ParamDict pd;
+    pd.set(0, outch);
+    pd.set(1, kernel_w);
+    pd.set(11, kernel_h);
+    pd.set(21, kernel_d);
+    pd.set(2, dilation_w);
+    pd.set(12, dilation_h);
+    pd.set(22, dilation_d);
+    pd.set(3, stride_w);
+    pd.set(13, stride_h);
+    pd.set(23, stride_d);
+    pd.set(4, pad_l);
+    pd.set(15, pad_r);
+    pd.set(14, pad_t);
+    pd.set(16, pad_b);
+    pd.set(24, pad_f);
+    pd.set(17, pad_bh);
+    pd.set(18, pad_value);
+    pd.set(5, bias);
+    pd.set(6, outch * c * kernel_w * kernel_h * kernel_d);
+
+    ncnn::Mat activation_params(2);
+    activation_params[0] = param0;
+    activation_params[1] = param1;
+    pd.set(9, activation_type);
+    pd.set(10, activation_params);
+
+    std::vector<ncnn::Mat> weights(bias ? 2 : 1);
+    weights[0] = RandomMat(outch * c * kernel_w * kernel_h * kernel_d);
+    if (bias)
+        weights[1] = RandomMat(outch);
+
+    int ret = test_layer("Convolution3D", pd, weights, a);
+    if (ret != 0)
+    {
+        fprintf(stderr, "test_convolution3d_axis failed w=%d h=%d d=%d c=%d outch=%d kernel=%dx%dx%d dilation=%dx%dx%d stride=%dx%dx%d pads=[%d,%d,%d,%d,%d,%d] pad_value=%f bias=%d act=%d actparams=[%f,%f]\n",
+                w, h, d, c, outch,
+                kernel_w, kernel_h, kernel_d,
+                dilation_w, dilation_h, dilation_d,
+                stride_w, stride_h, stride_d,
+                pad_l, pad_r, pad_t, pad_b, pad_f, pad_bh,
+                pad_value, bias, activation_type, param0, param1);
+    }
+
+    return ret;
+}
+
 static int test_convolution3d_0()
 {
     static const int kdsp[7][4] = {
@@ -372,6 +428,52 @@ static int test_convolution3d_boundary()
     return ret;
 }
 
+static int test_convolution3d_general_regression()
+{
+    int ret = 0;
+
+    // Non-H3 regression for independently varying kernel, dilation, stride and padding axes.
+    ret |= test_convolution3d_axis(13, 11, 9, 5, 7,
+                                   2, 3, 2, 1, 2, 1, 2, 1, 1,
+                                   1, 1, 1, 1, 0, 1,
+                                   0.25f, 1, 0, 0.f, 0.f);
+    ret |= test_convolution3d_axis(17, 15, 7, 5, 9,
+                                   3, 2, 1, 1, 2, 3, 2, 3, 1,
+                                   0, 1, 1, 0, 2, 0,
+                                   -0.5f, 0, 1, 0.f, 0.f);
+    ret |= test_convolution3d_axis(13, 12, 11, 5, 7,
+                                   3, 3, 3, 1, 1, 1, 1, 1, 1,
+                                   -1, -1, -1, -1, -1, -1,
+                                   0.f, 1, 0, 0.f, 0.f);
+
+    // H3 spatial VAE encoder parameter family: 3x3x1 convolution with stride 2x2x1.
+    ret |= test_convolution3d_axis(17, 15, 1, 4, 8,
+                                   3, 3, 1, 1, 1, 1, 2, 2, 1,
+                                   0, 0, 0, 0, 0, 0,
+                                   0.f, 1, 0, 0.f, 0.f);
+
+    // H3 temporal VAE encoder parameter families: 3x3x3 with stride 2x2x2 and 2x2x1.
+    ret |= test_convolution3d_axis(15, 13, 7, 8, 16,
+                                   3, 3, 3, 1, 1, 1, 2, 2, 2,
+                                   0, 0, 0, 0, 0, 0,
+                                   0.f, 1, 0, 0.f, 0.f);
+    ret |= test_convolution3d_axis(15, 13, 7, 8, 16,
+                                   3, 3, 3, 1, 1, 1, 2, 2, 1,
+                                   0, 0, 0, 0, 0, 0,
+                                   0.f, 1, 0, 0.f, 0.f);
+
+    // Deterministic coverage for every fused activation accepted by Convolution3D.
+    for (int activation_type = 0; activation_type <= 6; activation_type++)
+    {
+        ret |= test_convolution3d_axis(7, 6, 5, 5, 7,
+                                       3, 3, 3, 1, 1, 1, 1, 1, 1,
+                                       1, 1, 1, 1, 1, 1,
+                                       0.f, activation_type & 1, activation_type, -0.25f, 0.75f);
+    }
+
+    return ret;
+}
+
 int main()
 {
     SRAND(7767517);
@@ -381,6 +483,7 @@ int main()
            || test_convolution3d_1()
            || test_convolution3d_2()
            || test_convolution3d_boundary()
+           || test_convolution3d_general_regression()
            || test_convolution3d_activation_params_text()
 #if NCNN_VALIDATION
            || test_convolution3d_load_param()
