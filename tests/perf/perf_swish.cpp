@@ -1,7 +1,5 @@
-// Copyright 2026 Tencent
+// Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
-//
-// CUDA implementation by GIBEREZ.
 
 #include "perfutil.h"
 
