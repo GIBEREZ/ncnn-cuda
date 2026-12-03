@@ -19,7 +19,7 @@ void* convolution3d_cuda_create_cublas_handle()
     cublasHandle_t handle = 0;
     if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
         return 0;
-    if (cublasSetStream(handle, 0) != CUBLAS_STATUS_SUCCESS)
+    if (cublasSetStream(handle, cudaStreamLegacy) != CUBLAS_STATUS_SUCCESS)
     {
         cublasDestroy(handle);
         return 0;
@@ -73,6 +73,18 @@ static __device__ __forceinline__ float convolution3d_cuda_activation(float v, i
 #define CONVOLUTION3D_CUDA_WINOGRAD_TILE 2
 #define CONVOLUTION3D_CUDA_WINOGRAD_SIZE 4
 #define CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM 64
+
+// Sizes here are FP32 element counts, including transformed weights and both activations.
+static constexpr size_t winograd_element_limit = (512u * 1024u * 1024u) / sizeof(float);
+static constexpr bool winograd_fits(size_t weights, size_t input, size_t output)
+{
+    return weights <= winograd_element_limit &&
+           input <= winograd_element_limit - weights &&
+           output <= winograd_element_limit - weights - input;
+}
+
+static_assert(winograd_fits(64, winograd_element_limit - 128, 64), "Winograd budget boundary");
+static_assert(!winograd_fits(64, winograd_element_limit - 128, 65), "Winograd budget overflow");
 
 static __device__ __forceinline__ void convolution3d_cuda_winograd_input_1d(const float* d, float* out)
 {
@@ -539,6 +551,77 @@ __global__ void convolution3d_cuda_bias_activation_kernel(
     *p = convolution3d_cuda_activation(v, activation_type, param0, param1);
 }
 
+// Small reductions do not amortize im2col and a separate GEMM launch.
+__global__ void convolution3d_cuda_small_kernel(
+    const float* input, const float* weight, const float* bias, float* output,
+    int inw, int inh, int ind, int inch, int in_cstep,
+    int outw, int outh, int outsize, int out_cstep,
+    int kw, int kh, int kd, int sw, int sh, int sd, int dw, int dh, int dd,
+    int left, int top, int front, float pad, int activation_type, float param0, float param1)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= outsize)
+        return;
+    const int oc = blockIdx.y;
+    const int row = n / outw;
+    const int z0 = (row / outh) * sd - front;
+    const int y0 = (row % outh) * sh - top;
+    const int x0 = (n % outw) * sw - left;
+    const int maxk = kw * kh * kd;
+    const float* filter = weight + (size_t)oc * inch * maxk;
+    float sum = bias ? bias[oc] : 0.f;
+    for (int kz = 0; kz < kd; kz++)
+    {
+        const int iz = z0 + kz * dd;
+        for (int ky = 0; ky < kh; ky++)
+        {
+            const int iy = y0 + ky * dh;
+            for (int kx = 0; kx < kw; kx++)
+            {
+                const int ix = x0 + kx * dw;
+                const bool inside = (unsigned)ix < (unsigned)inw && (unsigned)iy < (unsigned)inh &&
+                                    (unsigned)iz < (unsigned)ind;
+                const size_t pos = inside ? ((size_t)iz * inh + iy) * inw + ix : 0;
+                const int k = (kz * kh + ky) * kw + kx;
+                for (int q = 0; q < inch; q++)
+                    sum += (inside ? input[(size_t)q * in_cstep + pos] : pad) * filter[q * maxk + k];
+            }
+        }
+    }
+    output[(size_t)oc * out_cstep + n] = convolution3d_cuda_activation(sum, activation_type, param0, param1);
+}
+
+// A shallow spatial convolution can fuse patch gathering, bias and activation.
+__global__ void convolution3d_cuda_planar_kernel(
+    const float* input, const float* weight, const float* bias, float* output,
+    int inw, int inch, int in_cstep, int outw, int outsize, int out_cstep,
+    int activation_type, float param0, float param1)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= outsize)
+        return;
+
+    const int oc = blockIdx.y;
+    const int y = n / outw;
+    const int x = n - y * outw;
+    const float* pixel = input + (size_t)(2 * y) * inw + 2 * x;
+    const float* filter = weight + (size_t)oc * inch * 9;
+    float sum = bias ? bias[oc] : 0.f;
+    for (int q = 0; q < inch; q++)
+    {
+#pragma unroll
+        for (int ky = 0; ky < 3; ky++)
+        {
+#pragma unroll
+            for (int kx = 0; kx < 3; kx++)
+                sum += pixel[ky * inw + kx] * filter[ky * 3 + kx];
+        }
+        pixel += in_cstep;
+        filter += 9;
+    }
+    output[(size_t)oc * out_cstep + n] = convolution3d_cuda_activation(sum, activation_type, param0, param1);
+}
+
 #define CONVOLUTION3D_CUDA_DIRECT_TILE 4
 #define CONVOLUTION3D_CUDA_DIRECT_PATCH 6
 #define CONVOLUTION3D_CUDA_DIRECT_OUTCH 4
@@ -760,9 +843,7 @@ int convolution3d_cuda_forward(
     const Mat& activation_params,
     CudaMat& top_blob,
     CudaMat& workspace_blob,
-    CudaMat& weight_winograd_blob,
-    CudaMat& winograd_input_blob,
-    CudaMat& winograd_output_blob)
+    CudaMat& weight_winograd_blob)
 {
     if (bottom_blob.empty() || bottom_blob.dims != 4 || bottom_blob.elemsize != sizeof(float))
         return -100;
@@ -808,12 +889,12 @@ int convolution3d_cuda_forward(
         return ret;
 
     const int outsize = outw * outh * outd;
-    if (top_blob.empty() || top_blob.dims != 4 || top_blob.w != outw || top_blob.h != outh || top_blob.d != outd ||
+    if (!top_blob.gpu_data || top_blob.dims != 4 || top_blob.w != outw || top_blob.h != outh || top_blob.d != outd ||
             top_blob.c != num_output || top_blob.elemsize != sizeof(float))
     {
         top_blob.create(outw, outh, outd, num_output, sizeof(float));
     }
-    if (top_blob.empty())
+    if (!top_blob.gpu_data)
         return -100;
 
     if (activation_type == 2 && activation_params.w < 1)
@@ -845,6 +926,36 @@ int convolution3d_cuda_forward(
     const bool no_padding = effective_pad_left == 0 && effective_pad_top == 0 && effective_pad_front == 0 &&
                             pad_right == 0 && pad_bottom == 0 && pad_behind == 0;
 
+    if (ind == 1 && outd == 1 && kernel_w == 3 && kernel_h == 3 && kernel_d == 1 &&
+            stride_w == 2 && stride_h == 2 && dilation_w == 1 && dilation_h == 1 &&
+            inw >= 3 && inh >= 3 && no_padding && inch <= 32 && num_output <= 65535 && outsize <= 256)
+    {
+        const dim3 grid((outsize + 31) / 32, num_output);
+        convolution3d_cuda_planar_kernel<<<grid, 32, 0, cudaStreamLegacy>>>(
+            input, static_cast<const float*>(weight_blob.gpu_data),
+            bias_term ? static_cast<const float*>(bias.gpu_data) : 0, output,
+            inw, inch, in_cstep, outw, outsize, out_cstep, activation_type, param0, param1);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
+    if (!is_1x1x1s1d1 && !is_3x3x3s1d1 && K <= 128 && outsize <= 1024 && num_output <= 16)
+    {
+        const dim3 grid((outsize + 31) / 32, num_output);
+        convolution3d_cuda_small_kernel<<<grid, 32, 0, cudaStreamLegacy>>>(
+            input, static_cast<const float*>(weight_blob.gpu_data),
+            bias_term ? static_cast<const float*>(bias.gpu_data) : 0, output,
+            inw, inh, ind, inch, in_cstep, outw, outh, outsize, out_cstep,
+            kernel_w, kernel_h, kernel_d, stride_w, stride_h, stride_d, dilation_w, dilation_h, dilation_d,
+            input_pad_left, input_pad_top, input_pad_front, pad_value, activation_type, param0, param1);
+        const cudaError_t launch_status = cudaGetLastError();
+        if (launch_status != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Convolution3D forward small kernel failed: %s", cudaGetErrorString(launch_status));
+            return -1;
+        }
+        return 0;
+    }
+
     if (is_3x3x3s1d1 && inch >= 16 && num_output >= 16)
     {
         const int block_w = (outw + CONVOLUTION3D_CUDA_WINOGRAD_TILE - 1) / CONVOLUTION3D_CUDA_WINOGRAD_TILE;
@@ -854,47 +965,43 @@ int convolution3d_cuda_forward(
         const size_t input_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * inch * block_count;
         const size_t output_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * num_output * block_count;
         const size_t weight_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * num_output * inch;
-        const size_t winograd_workspace_limit = 512u * 1024u * 1024u;
-
-        if (input_transform_size <= INT_MAX && output_transform_size <= INT_MAX && weight_transform_size <= INT_MAX &&
-                input_transform_size <= winograd_workspace_limit && output_transform_size <= winograd_workspace_limit &&
-                weight_transform_size <= winograd_workspace_limit)
+        if (winograd_fits(weight_transform_size, input_transform_size, output_transform_size))
         {
-            if (weight_winograd_blob.empty() || weight_winograd_blob.total() < (int)weight_transform_size)
+            if (!weight_winograd_blob.gpu_data || weight_winograd_blob.total() < (int)weight_transform_size)
             {
                 weight_winograd_blob.release();
                 weight_winograd_blob.create((int)weight_transform_size, sizeof(float));
-                if (!weight_winograd_blob.empty())
+                if (weight_winograd_blob.gpu_data)
                 {
                     const int total = num_output * inch;
                     const int threads = 256;
-                    convolution3d_cuda_winograd_weight_kernel<<<(total + threads - 1) / threads, threads>>>(
+                    convolution3d_cuda_winograd_weight_kernel<<<(total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
                         static_cast<const float*>(weight_blob.gpu_data),
                         static_cast<float*>(weight_winograd_blob.gpu_data),
                         inch, num_output);
                     if (cudaGetLastError() != cudaSuccess)
+                    {
+                        weight_winograd_blob.release();
                         return -1;
+                    }
                 }
             }
 
-            if (winograd_input_blob.empty() || winograd_input_blob.total() < (int)input_transform_size)
+            const int scratch_size = (int)(input_transform_size + output_transform_size);
+            if (!workspace_blob.gpu_data || workspace_blob.total() < scratch_size)
             {
-                winograd_input_blob.release();
-                winograd_input_blob.create((int)input_transform_size, sizeof(float));
+                workspace_blob.release();
+                workspace_blob.create(scratch_size, sizeof(float));
             }
-            if (winograd_output_blob.empty() || winograd_output_blob.total() < (int)output_transform_size)
+            if (weight_winograd_blob.gpu_data && workspace_blob.gpu_data)
             {
-                winograd_output_blob.release();
-                winograd_output_blob.create((int)output_transform_size, sizeof(float));
-            }
-
-            if (!weight_winograd_blob.empty() && !winograd_input_blob.empty() && !winograd_output_blob.empty())
-            {
+                float* transformed_input = static_cast<float*>(workspace_blob.gpu_data);
+                float* transformed_output = transformed_input + input_transform_size;
                 const int total = inch * block_count;
                 const int threads = 256;
-                convolution3d_cuda_winograd_input_kernel<<<(total + threads - 1) / threads, threads>>>(
+                convolution3d_cuda_winograd_input_kernel<<<(total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
                     input,
-                    static_cast<float*>(winograd_input_blob.gpu_data),
+                    transformed_input,
                     inw, inh, ind, inch, in_cstep,
                     block_w, block_h, block_d, block_count,
                     input_pad_left, input_pad_top, input_pad_front,
@@ -907,14 +1014,14 @@ int convolution3d_cuda_forward(
                                                   CUBLAS_OP_N, CUBLAS_OP_N,
                                                   block_count, num_output, inch,
                                                   &alpha,
-                                                  static_cast<const float*>(winograd_input_blob.gpu_data),
+                                                  transformed_input,
                                                   block_count,
                                                   (long long)block_count * inch,
                                                   static_cast<const float*>(weight_winograd_blob.gpu_data),
                                                   inch,
                                                   (long long)inch * num_output,
                                                   &beta,
-                                                  static_cast<float*>(winograd_output_blob.gpu_data),
+                                                  transformed_output,
                                                   block_count,
                                                   (long long)block_count * num_output,
                                                   CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM);
@@ -922,8 +1029,8 @@ int convolution3d_cuda_forward(
                     return -233;
 
                 const int output_total = num_output * block_count;
-                convolution3d_cuda_winograd_output_kernel<<<(output_total + threads - 1) / threads, threads>>>(
-                    static_cast<const float*>(winograd_output_blob.gpu_data),
+                convolution3d_cuda_winograd_output_kernel<<<(output_total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
+                    transformed_output,
                     bias_term ? static_cast<const float*>(bias.gpu_data) : 0,
                     output,
                     outw, outh, outd, num_output, out_cstep,
@@ -951,7 +1058,10 @@ int convolution3d_cuda_forward(
         if (status != CUBLAS_STATUS_SUCCESS)
             return -233;
     }
-    else if (is_3x3x3s1d1 && K <= 512)
+    else if (is_3x3x3s1d1 && K <= 512 &&
+             (outd - 1) / CONVOLUTION3D_CUDA_DIRECT_TILE < 65535 &&
+             ((outh - 1) / CONVOLUTION3D_CUDA_DIRECT_TILE + 1) <=
+                 65535 / ((num_output - 1) / CONVOLUTION3D_CUDA_DIRECT_OUTCH + 1))
     {
         const int width_tiles = (outw + CONVOLUTION3D_CUDA_DIRECT_TILE - 1) / CONVOLUTION3D_CUDA_DIRECT_TILE;
         const int height_tiles = (outh + CONVOLUTION3D_CUDA_DIRECT_TILE - 1) / CONVOLUTION3D_CUDA_DIRECT_TILE;
@@ -961,7 +1071,7 @@ int convolution3d_cuda_forward(
             width_tiles,
             height_tiles * outch_blocks,
             depth_tiles);
-        convolution3d_cuda_direct_3x3x3_kernel<<<direct_grid, 256>>>(
+        convolution3d_cuda_direct_3x3x3_kernel<<<direct_grid, 256, 0, cudaStreamLegacy>>>(
             input,
             static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias.gpu_data) : 0,
@@ -986,12 +1096,12 @@ int convolution3d_cuda_forward(
             max_tile_size = outsize;
 
         const size_t workspace_size = (size_t)K * max_tile_size;
-        if (workspace_blob.empty() || workspace_blob.elemsize != sizeof(float) || workspace_blob.total() < (int)workspace_size)
+        if (!workspace_blob.gpu_data || workspace_blob.elemsize != sizeof(float) || workspace_blob.total() < (int)workspace_size)
         {
             workspace_blob.release();
             workspace_blob.create((int)workspace_size, sizeof(float));
         }
-        if (workspace_blob.empty())
+        if (!workspace_blob.gpu_data)
             return -100;
 
         float* col = static_cast<float*>(workspace_blob.gpu_data);
@@ -1005,7 +1115,7 @@ int convolution3d_cuda_forward(
             {
                 const int im2col_n = (ntile + 7) / 8;
                 const dim3 im2col_grid((im2col_n + threads - 1) / threads, K, 1);
-                convolution3d_cuda_im2col_3x3x3_kernel<<<im2col_grid, threads>>>(
+                convolution3d_cuda_im2col_3x3x3_kernel<<<im2col_grid, threads, 0, cudaStreamLegacy>>>(
                     input,
                     col,
                     inw, inh, ind, inch, in_cstep,
@@ -1016,7 +1126,7 @@ int convolution3d_cuda_forward(
             }
             else
             {
-                convolution3d_cuda_im2col_kernel<<<(total + threads - 1) / threads, threads>>>(
+                convolution3d_cuda_im2col_kernel<<<(total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
                     input,
                     col,
                     inw, inh, ind, inch, in_cstep,
@@ -1049,7 +1159,7 @@ int convolution3d_cuda_forward(
     {
         const int total = num_output * outsize;
         const int threads = 256;
-        convolution3d_cuda_bias_activation_kernel<<<(total + threads - 1) / threads, threads>>>(
+        convolution3d_cuda_bias_activation_kernel<<<(total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
             output,
             bias_term ? static_cast<const float*>(bias.gpu_data) : 0,
             num_output,

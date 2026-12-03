@@ -7,6 +7,12 @@
 
 #include <limits.h>
 
+#if NCNN_CUDA
+#include <atomic>
+#include <memory>
+#include <thread>
+#endif
+
 static int test_convolution3d(int w, int h, int d, int c, int outch, int kernel, int dilation, int stride, int pad, int bias)
 {
     ncnn::Mat a = RandomMat(w, h, d, c);
@@ -474,6 +480,64 @@ static int test_convolution3d_general_regression()
     return ret;
 }
 
+#if NCNN_CUDA
+// Exercise simultaneous forwards on one layer with separate inputs and outputs.
+static int test_convolution3d_shared_layer(int stride)
+{
+    const int type = ncnn::LayerType::Convolution3D;
+    const int channels = 16;
+    const int weight_count = channels * channels * 27;
+    const std::vector<ncnn::Mat> weights(1, RandomMat(weight_count));
+    ncnn::ParamDict pd;
+    pd.set(0, channels);
+    pd.set(1, 3);
+    pd.set(3, stride);
+    pd.set(4, 1);
+    pd.set(6, weight_count);
+    std::unique_ptr<ncnn::Layer> layer(ncnn::create_layer_cuda(type));
+    ncnn::ModelBinFromMatArray model(weights.data());
+    if (!layer || layer->load_param(pd) || layer->load_model(model))
+        return -1;
+
+    ncnn::Mat inputs[] = {RandomMat(9, 11, 7, channels), RandomMat(17, 13, 5, channels)};
+    ncnn::Mat expected[2];
+    for (int i = 0; i < 2; i++)
+        if (test_layer_naive(type, pd, weights, inputs[i], expected[i], 0))
+            return -1;
+
+    std::atomic<int> ready(0);
+    int errors[2] = {0, 0};
+    auto run = [&](int i) {
+        ncnn::Option opt;
+        ncnn::CudaMat input(inputs[i]), output;
+        ready.fetch_add(1);
+        while (ready.load() != 2)
+            std::this_thread::yield();
+        for (int n = 0; n < 12; n++)
+        {
+            if (layer->forward(input, output, opt) || !output.gpu_data)
+            {
+                errors[i] = -1;
+                break;
+            }
+            ncnn::Mat actual(output.w, output.h, output.d, output.c);
+            if (ncnn::cudaMemcpy(actual.data, output.gpu_data, actual.total() * sizeof(float),
+                                 ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess ||
+                    CompareMat(expected[i], actual))
+            {
+                errors[i] = -1;
+                break;
+            }
+        }
+    };
+    std::thread first(run, 0);
+    std::thread second(run, 1);
+    first.join();
+    second.join();
+    return errors[0] || errors[1];
+}
+#endif
+
 int main()
 {
     SRAND(7767517);
@@ -484,6 +548,13 @@ int main()
            || test_convolution3d_2()
            || test_convolution3d_boundary()
            || test_convolution3d_general_regression()
+#if NCNN_CUDA
+           || test_convolution3d_shared_layer(1)
+           || test_convolution3d_shared_layer(2)
+           || test_convolution3d_axis(1, 1, 262141, 1, 1,
+                                      3, 3, 3, 1, 1, 1, 1, 1, 1,
+                                      1, 1, 1, 1, 1, 1, 0.f, 0, 0, 0.f, 0.f)
+#endif
            || test_convolution3d_activation_params_text()
 #if NCNN_VALIDATION
            || test_convolution3d_load_param()

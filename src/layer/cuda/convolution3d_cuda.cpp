@@ -56,7 +56,7 @@ int Convolution3D_cuda::load_model(const ModelBin& mb)
     }
 
     weight_blob = CudaMat(weight_data);
-    if (weight_blob.empty())
+    if (!weight_blob.gpu_data)
     {
         NCNN_LOGE("  *  CUDA Convolution3D forward failed: weight upload returned empty");
         return -100;
@@ -65,14 +65,16 @@ int Convolution3D_cuda::load_model(const ModelBin& mb)
     if (bias_term)
     {
         bias_blob = CudaMat(bias_data);
-        if (bias_blob.empty())
+        if (!bias_blob.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Convolution3D forward failed: bias upload returned empty");
             return -100;
         }
     }
 
-    cublas_handle = convolution3d_cuda_create_cublas_handle();
+    weight_winograd_blob.release();
+    if (!cublas_handle)
+        cublas_handle = convolution3d_cuda_create_cublas_handle();
     if (!cublas_handle)
     {
         NCNN_LOGE("  *  CUDA Convolution3D forward failed: cannot create cuBLAS handle");
@@ -104,6 +106,8 @@ int Convolution3D_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, c
             bias_term, activation_type);
     }
 
+    // Keep each scratch-buffer producer and consumer together on the legacy stream.
+    std::lock_guard<std::mutex> lock(submission_mutex);
     const int ret = convolution3d_cuda_forward(
                           bottom_blob,
                           weight_blob,
@@ -131,9 +135,7 @@ int Convolution3D_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, c
                           activation_params,
                           top_blob,
                           workspace_blob,
-                          weight_winograd_blob,
-                          winograd_input_blob,
-                          winograd_output_blob);
+                          weight_winograd_blob);
 
     if (ret != 0)
     {

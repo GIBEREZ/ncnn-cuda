@@ -8,6 +8,8 @@
 
 #if NCNN_CUDA
 
+#include <mutex>
+
 namespace ncnn {
 
 void* convolution3d_cuda_create_cublas_handle();
@@ -40,9 +42,7 @@ int convolution3d_cuda_forward(
     const Mat& activation_params,
     CudaMat& top_blob,
     CudaMat& workspace_blob,
-    CudaMat& weight_winograd_blob,
-    CudaMat& winograd_input_blob,
-    CudaMat& winograd_output_blob);
+    CudaMat& weight_winograd_blob);
 
 class Convolution3D_cuda : public Convolution3D
 {
@@ -62,8 +62,7 @@ private:
     CudaMat bias_blob;
     mutable CudaMat workspace_blob;
     mutable CudaMat weight_winograd_blob;
-    mutable CudaMat winograd_input_blob;
-    mutable CudaMat winograd_output_blob;
+    mutable std::mutex submission_mutex;
     void* cublas_handle;
 };
 
