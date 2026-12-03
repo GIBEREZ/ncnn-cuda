@@ -2,486 +2,326 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "binaryop_cuda.h"
-#include <cuda_fp16.h>
+
+#if NCNN_CUDA
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <climits>
 
 namespace ncnn {
-    struct Operation_add
+
+struct BinaryOpShape
+{
+    int dims;
+    int w;
+    int h;
+    int d;
+    int c;
+};
+
+static void binaryop_expand_shape(const CudaMat& source, const CudaMat& other, int outdims, BinaryOpShape& shape)
+{
+    shape.dims = outdims;
+    shape.w = source.w;
+    shape.h = source.h;
+    shape.d = source.d;
+    shape.c = source.c;
+
+    if (source.dims < outdims)
     {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return x + y;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return x + y;
-        }
-
-    };
-
-    struct Operation_sub
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return x - y;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return x - y;
-        }
-    };
-
-    struct Operation_mul
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return x * y;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return x * y;
-        }
-    };
-
-    struct Operation_div
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return x / y;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return x / y;
-        }
-    };
-
-    struct Operation_max
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return fmaxf(x, y);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return __hmax(x, y);
-        }
-    };
-
-    struct Operation_min
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return fminf(x, y);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return __hmin(x, y);
-        }
-    };
-
-    struct Operation_pow
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return powf(x, y);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            float xf = __half2float(x);
-            float yf = __half2float(y);
-            float result = powf(xf, yf);
-            return __float2half(result);
-        }
-    };
-
-    struct Operation_rsub
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return y - x;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return y - x;
-        }
-    };
-
-    struct Operation_rdiv
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return y / x;
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            return y / x;
-        }
-    };
-
-    struct Operation_rpow
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return powf(y, x);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            float xf = __half2float(x);
-            float yf = __half2float(y);
-            float result = powf(yf, xf);
-            return __float2half(result);
-        }
-    };
-
-    struct Operation_atan2
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return atan2f(x,y);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            float xf = __half2float(x);
-            float yf = __half2float(y);
-            float result = atan2f(xf, yf);
-            return __float2half(result);
-        }
-    };
-
-    struct Operation_ratan2
-    {
-        __host__ __device__ float operator() (const float& x, const float& y) const
-        {
-            return atan2f(y,x);
-        }
-
-        __host__ __device__ half operator() (const half& x, const half& y) const
-        {
-            float xf = __half2float(x);
-            float yf = __half2float(y);
-            float result = atan2f(yf, xf);
-            return __float2half(result);
-        }
-    };
-
-    template<typename Op>
-    __global__ void binaryop_kernel_FP32(float* A, float* B, float* C, int A_number)
-    {
-        const Op op;
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 <= A_number)
-        {
-            C[idxElement] = op(A[idxElement], B[idxElement]);
-            C[idxElement+1] = op(A[idxElement+1], B[idxElement+1]);
-            C[idxElement+2] = op(A[idxElement+2], B[idxElement+2]);
-            C[idxElement+3] = op(A[idxElement+3], B[idxElement+3]);
-        }
-    }
-
-    template<typename Op>
-    __global__ void binaryop_kernel_FP16(half* A, half* B, half* C, int A_number)
-    {
-        const Op op;
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 <= A_number)
-        {
-            C[idxElement] = op(A[idxElement], B[idxElement]);
-            C[idxElement+1] = op(A[idxElement+1], B[idxElement+1]);
-            C[idxElement+2] = op(A[idxElement+2], B[idxElement+2]);
-            C[idxElement+3] = op(A[idxElement+3], B[idxElement+3]);
-        }
-    }
-
-
-    int BinaryOp_cuda::binary_op_broadcast(const CudaMat& input_blob, void* B, void* C, int A_number) const
-    {
-        int threads = 256;
-        int blocks = (A_number + input_blob.elemsize * threads - 1) / (input_blob.elemsize * threads);
-        switch(op_type)
-        {
-            case Operation_ADD:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_add><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_add><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_SUB:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_sub><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_sub><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_MUL:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_mul><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_mul><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_DIV:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_div><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_div><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_MAX:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_max><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_max><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_MIN:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_min><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_min><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_POW:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_pow><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_pow><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_RSUB:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_rsub><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_rsub><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_RDIV:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_rdiv><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_rdiv><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_RPOW:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_rpow><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_rpow><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_ATAN2:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_atan2><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_atan2><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            case Operation_RATAN2:
-                if (input_blob.elemsize == 4)
-                {
-                    binaryop_kernel_FP32<Operation_ratan2><<<blocks, threads>>>(
-                        static_cast<float*>(input_blob.gpu_data),static_cast<float*>(B),static_cast<float*>(C),A_number);
-                }
-                else if (input_blob.elemsize == 2)
-                {
-                    binaryop_kernel_FP16<Operation_ratan2><<<blocks, threads>>>(
-                        static_cast<half*>(input_blob.gpu_data),static_cast<half*>(B),static_cast<half*>(C),A_number);
-                }
-                break;
-
-            default:
-                return -233;
-        }
-
-        cudaError_t err = cudaDeviceSynchronize();
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("CUDA kernel failed: %s", cudaGetErrorString(err));
-            return -1;
-        }
-
-        return 0;
-    }
-
-    int BinaryOp_cuda::binary_op_broadcast_inplace(CudaMat& input_blob, void* B, int A_number)
-    {
-        return 0;
-    }
-
-    int BinaryOp_cuda::binaryop_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs) const
-    {
-        const CudaMat& A = bottom_blobs[0];
-        const CudaMat& B = bottom_blobs[1];
-        const int outdims = std::max(A.dims, B.dims);
-
-        CudaMat A2 = A;
-        CudaMat B2 = B;
-
-        if (A.dims < outdims)
-        {
-            // expand inner axes
-            if (outdims == 2)
-            {
-                if (A.w == B.h)
-                    A2 = A.reshape(1, A.w);
-                else // if (A.w == B.w)
-                    A2 = A.reshape(A.w, 1);
-            }
-            if (outdims == 3 && A.dims == 1)
-            {
-                if (A.w == B.c)
-                    A2 = A.reshape(1, 1, A.w);
-                else // if (A.w == B.w)
-                    A2 = A.reshape(A.w, 1, 1);
-            }
-            if (outdims == 3 && A.dims == 2)
-                A2 = A.reshape(1, A.w, A.h);
-            if (outdims == 4 && A.dims == 1)
-            {
-                if (A.w == B.c)
-                    A2 = A.reshape(1, 1, 1, A.w);
-                else // if (A.w == B.w)
-                    A2 = A.reshape(A.w, 1, 1, 1);
-            }
-            if (outdims == 4 && A.dims == 2)
-                A2 = A.reshape(1, 1, A.w, A.h);
-            if (outdims == 4 && A.dims == 3)
-                A2 = A.reshape(1, A.w, A.h, A.c);
-        }
-        if (B.dims < outdims)
-        {
-            // expand inner axes
-            if (outdims == 2)
-            {
-                if (B.w == A.h)
-                    B2 = B.reshape(1, B.w);
-                else // if (B.w == A.w)
-                    B2 = B.reshape(B.w, 1);
-            }
-            if (outdims == 3 && B.dims == 1)
-            {
-                if (B.w == A.c)
-                    B2 = B.reshape(1, 1, B.w);
-                else // if (B.w == A.w)
-                    B2 = B.reshape(B.w, 1, 1);
-            }
-            if (outdims == 3 && B.dims == 2)
-                B2 = B.reshape(1, B.w, B.h);
-            if (outdims == 4 && B.dims == 1)
-            {
-                if (B.w == A.c)
-                    B2 = B.reshape(1, 1, 1, B.w);
-                else // if (B.w == A.w)
-                    B2 = B.reshape(B.w, 1, 1, 1);
-            }
-            if (outdims == 4 && B.dims == 2)
-                B2 = B.reshape(1, 1, B.w, B.h);
-            if (outdims == 4 && B.dims == 3)
-                B2 = B.reshape(1, B.w, B.h, B.c);
-        }
-
-        const int outw = std::max(A2.w, B2.w);
-        const int outh = std::max(A2.h, B2.h);
-        const int outd = std::max(A2.d, B2.d);
-        const int outc = std::max(A2.c, B2.c);
-
-        CudaMat& top_blob = top_blobs[0];
-        if (outdims == 1)
-        {
-            top_blob.create(outw, size_t(4));
-        }
         if (outdims == 2)
         {
-            top_blob.create(outw, outh, size_t(4));
+            if (source.w == other.h)
+            {
+                shape.w = 1;
+                shape.h = source.w;
+            }
+            else
+            {
+                shape.w = source.w;
+                shape.h = 1;
+            }
         }
-        if (outdims == 3)
+        if (outdims == 3 && source.dims == 1)
         {
-            top_blob.create(outw, outh, outc, size_t(4));
+            if (source.w == other.c)
+            {
+                shape.w = 1;
+                shape.h = 1;
+                shape.c = source.w;
+            }
+            else
+            {
+                shape.w = source.w;
+                shape.h = 1;
+                shape.c = 1;
+            }
         }
-        if (outdims == 4)
+        if (outdims == 3 && source.dims == 2)
         {
-            top_blob.create(outw, outh, outd, outc, 4u);
+            shape.w = 1;
+            shape.h = source.w;
+            shape.c = source.h;
         }
-        if (top_blob.empty())
-            return -100;
-        return 0;
+        if (outdims == 4 && source.dims == 1)
+        {
+            if (source.w == other.c)
+            {
+                shape.w = 1;
+                shape.h = 1;
+                shape.d = 1;
+                shape.c = source.w;
+            }
+            else
+            {
+                shape.w = source.w;
+                shape.h = 1;
+                shape.d = 1;
+                shape.c = 1;
+            }
+        }
+        if (outdims == 4 && source.dims == 2)
+        {
+            shape.w = 1;
+            shape.h = 1;
+            shape.d = source.w;
+            shape.c = source.h;
+        }
+        if (outdims == 4 && source.dims == 3)
+        {
+            shape.w = 1;
+            shape.h = source.w;
+            shape.d = source.h;
+            shape.c = source.c;
+        }
     }
 }
+
+static bool binaryop_output_shape_matches(const CudaMat& top_blob, int outdims, int outw, int outh, int outd, int outc)
+{
+    return !top_blob.empty()
+           && top_blob.dims == outdims
+           && top_blob.w == outw
+           && top_blob.h == outh
+           && top_blob.d == outd
+           && top_blob.c == outc
+           && top_blob.elemsize == sizeof(float);
+}
+
+static bool binaryop_is_same_shape(const CudaMat& a, const CudaMat& b)
+{
+    return a.dims == b.dims
+           && a.w == b.w
+           && a.h == b.h
+           && a.d == b.d
+           && a.c == b.c
+           && a.cstep == b.cstep;
+}
+
+__global__ void binaryop_add_same_shape_fp32(const float* a, const float* b, float* out, int size)
+{
+    const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (index + 3 < size)
+    {
+        const float4 va = *reinterpret_cast<const float4*>(a + index);
+        const float4 vb = *reinterpret_cast<const float4*>(b + index);
+        float4 vc;
+        vc.x = va.x + vb.x;
+        vc.y = va.y + vb.y;
+        vc.z = va.z + vb.z;
+        vc.w = va.w + vb.w;
+        *reinterpret_cast<float4*>(out + index) = vc;
+    }
+    else
+    {
+        for (int i = index; i < size; i++)
+        {
+            out[i] = a[i] + b[i];
+        }
+    }
+}
+
+__global__ void binaryop_add_scalar_fp32(float* data, float b, int size)
+{
+    const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (index + 3 < size)
+    {
+        const float4 v = *reinterpret_cast<const float4*>(data + index);
+        float4 result;
+        result.x = v.x + b;
+        result.y = v.y + b;
+        result.z = v.z + b;
+        result.w = v.w + b;
+        *reinterpret_cast<float4*>(data + index) = result;
+    }
+    else
+    {
+        for (int i = index; i < size; i++)
+        {
+            data[i] += b;
+        }
+    }
+}
+
+static __device__ __forceinline__ int binaryop_source_index(
+    int x, int y, int z, int q,
+    int src_w, int src_h, int src_d, int src_c,
+    int src_dims, int src_plane, size_t src_cstep)
+{
+    x = min(x, src_w - 1);
+    y = min(y, src_h - 1);
+    z = min(z, src_d - 1);
+    q = min(q, src_c - 1);
+
+    const int flat = ((q * src_d + z) * src_h + y) * src_w + x;
+    if (src_dims < 3)
+        return flat;
+
+    const int channel = flat / src_plane;
+    return (int)((size_t)channel * src_cstep + flat - channel * src_plane);
+}
+
+__global__ void binaryop_add_broadcast_fp32(
+    const float* a,
+    const float* b,
+    float* out,
+    int outw,
+    int outh,
+    int outd,
+    int outc,
+    size_t outcstep,
+    int aw,
+    int ah,
+    int ad,
+    int ac,
+    int adims,
+    int aplane,
+    size_t acstep,
+    int bw,
+    int bh,
+    int bd,
+    int bc,
+    int bdims,
+    int bplane,
+    size_t bcstep,
+    int output_size)
+{
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= output_size)
+        return;
+
+    int remaining = index;
+    const int x = remaining % outw;
+    remaining /= outw;
+    const int y = remaining % outh;
+    remaining /= outh;
+    const int z = remaining % outd;
+    const int q = remaining / outd;
+
+    const int ai = binaryop_source_index(x, y, z, q, aw, ah, ad, ac, adims, aplane, acstep);
+    const int bi = binaryop_source_index(x, y, z, q, bw, bh, bd, bc, bdims, bplane, bcstep);
+    const size_t oi = (size_t)q * outcstep + (size_t)z * outw * outh + (size_t)y * outw + x;
+
+    out[oi] = a[ai] + b[bi];
+}
+
+static int binaryop_launch_threads(int work_items)
+{
+    const int threads = 256;
+    return (work_items + threads - 1) / threads;
+}
+
+int BinaryOp_cuda::binaryop_add_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob) const
+{
+    if (a.empty() || b.empty() || a.elemsize != sizeof(float) || b.elemsize != sizeof(float))
+        return -100;
+
+    const int outdims = std::max(a.dims, b.dims);
+    if (outdims < 1 || outdims > 4)
+        return -100;
+
+    BinaryOpShape ashape;
+    BinaryOpShape bshape;
+    binaryop_expand_shape(a, b, outdims, ashape);
+    binaryop_expand_shape(b, a, outdims, bshape);
+
+    const int outw = std::max(ashape.w, bshape.w);
+    const int outh = std::max(ashape.h, bshape.h);
+    const int outd = std::max(ashape.d, bshape.d);
+    const int outc = std::max(ashape.c, bshape.c);
+
+    if (!binaryop_output_shape_matches(top_blob, outdims, outw, outh, outd, outc) || top_blob.gpu_data == a.gpu_data || top_blob.gpu_data == b.gpu_data)
+    {
+        CudaMat output;
+        if (outdims == 1)
+            output.create(outw, sizeof(float));
+        if (outdims == 2)
+            output.create(outw, outh, sizeof(float));
+        if (outdims == 3)
+            output.create(outw, outh, outc, sizeof(float));
+        if (outdims == 4)
+            output.create(outw, outh, outd, outc, sizeof(float));
+
+        if (output.empty())
+            return -100;
+
+        top_blob = output;
+    }
+
+    cudaGetLastError();
+
+    if (binaryop_is_same_shape(a, b) && top_blob.cstep == a.cstep && top_blob.total() == a.total())
+    {
+        const int size = a.total();
+        const int blocks = binaryop_launch_threads((size + 3) / 4);
+        binaryop_add_same_shape_fp32<<<blocks, 256>>>(
+            static_cast<const float*>(a.gpu_data),
+            static_cast<const float*>(b.gpu_data),
+            static_cast<float*>(top_blob.gpu_data),
+            size);
+    }
+    else
+    {
+        const long long output_size64 = (long long)outw * outh * outd * outc;
+        if (output_size64 <= 0 || output_size64 > INT_MAX)
+            return -100;
+
+        const int output_size = (int)output_size64;
+        const int blocks = binaryop_launch_threads(output_size);
+        const int aplane = a.w * a.h * a.d;
+        const int bplane = b.w * b.h * b.d;
+
+        binaryop_add_broadcast_fp32<<<blocks, 256>>>(
+            static_cast<const float*>(a.gpu_data),
+            static_cast<const float*>(b.gpu_data),
+            static_cast<float*>(top_blob.gpu_data),
+            outw, outh, outd, outc, top_blob.cstep,
+            ashape.w, ashape.h, ashape.d, ashape.c, a.dims, aplane, a.cstep,
+            bshape.w, bshape.h, bshape.d, bshape.c, b.dims, bplane, b.cstep,
+            output_size);
+    }
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int BinaryOp_cuda::binaryop_add_scalar_cuda(CudaMat& bottom_top_blob, float b) const
+{
+    if (bottom_top_blob.empty() || bottom_top_blob.elemsize != sizeof(float))
+        return -100;
+
+    const int size = bottom_top_blob.total();
+    if (size == 0)
+        return 0;
+
+    cudaGetLastError();
+    const int blocks = binaryop_launch_threads((size + 3) / 4);
+    binaryop_add_scalar_fp32<<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+} // namespace ncnn
+
+#endif // NCNN_CUDA
