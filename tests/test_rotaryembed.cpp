@@ -53,6 +53,8 @@ static int test_rotaryembed_3d()
            || test_rotaryembed_cache_widths(RandomMat(28, 17, 15), 1)
            || test_rotaryembed_cache_widths(RandomMat(128, 1, 16), 0)
            || test_rotaryembed_cache_widths(RandomMat(128, 1, 16), 1)
+           || test_rotaryembed(RandomMat(64, 127, 80), RandomMat(64, 127, 1), 0)
+           || test_rotaryembed(RandomMat(64, 129, 80), RandomMat(64, 129), 0)
            || test_rotaryembed_cache_widths(RandomMat(196, 5, 3), 0)
            || test_rotaryembed_cache_widths(RandomMat(196, 5, 3), 1)
            || test_rotaryembed_cache_widths(RandomMat(62, 8, 3), 0)
@@ -124,6 +126,21 @@ static int test_rotaryembed_longer_cache()
            || test_rotaryembed(RandomMat(64, 5, 4), RandomMat(64, 8), 0);
 }
 
+static int test_rotaryembed_general_layouts()
+{
+    return 0
+           || test_rotaryembed(RandomMat(6), RandomMat(3, 1), 0)
+           || test_rotaryembed(RandomMat(6), RandomMat(6, 1), 1)
+           || test_rotaryembed(RandomMat(10, 7), RandomMat(5, 7, 1), 0)
+           || test_rotaryembed(RandomMat(10, 7), RandomMat(10, 7), 1)
+           || test_rotaryembed(RandomMat(12, 9, 3), RandomMat(6, 9, 1), 0)
+           || test_rotaryembed(RandomMat(12, 9, 3), RandomMat(12, 9), 1)
+           || test_rotaryembed(RandomMat(12, 9, 3), RandomMat(6, 13), 1)
+           || test_rotaryembed(RandomMat(16, 5, 3), RandomMat(10, 5), 0)
+           || test_rotaryembed(RandomMat(12, 7, 1, 3), RandomMat(6, 7, 1), 0)
+           || test_rotaryembed(RandomMat(12, 7, 1, 3), RandomMat(12, 7), 1);
+}
+
 int main()
 {
     SRAND(7767517);
@@ -133,5 +150,6 @@ int main()
            || test_rotaryembed_2d()
            || test_rotaryembed_1d()
            || test_rotaryembed_1d_cache()
-           || test_rotaryembed_longer_cache();
+           || test_rotaryembed_longer_cache()
+           || test_rotaryembed_general_layouts();
 }
