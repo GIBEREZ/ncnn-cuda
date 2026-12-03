@@ -57,6 +57,7 @@ ncnn_add_layer_perf(LayerNorm)
 ncnn_add_layer_perf(Normalize)
 ncnn_add_layer_perf(Permute)
 ncnn_add_layer_perf(Reshape)
+ncnn_add_layer_perf(Slice)
 
 # SDPA perf tests (decode and prefill phases)
 if(WITH_LAYER_sdpa)
