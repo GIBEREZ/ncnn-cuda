@@ -24,6 +24,7 @@ static void perf_convolution(int w, int h, int c, int outch, int kernel, int dil
 
 int main()
 {
+    // Generic convolution geometries retained from the original suite.
     perf_convolution(224, 224, 3, 64, 7, 1, 2, 3);
     perf_convolution(56, 56, 64, 64, 3, 1, 1, 1);
     perf_convolution(28, 28, 128, 128, 3, 1, 1, 1);
@@ -31,6 +32,22 @@ int main()
     perf_convolution(7, 7, 512, 512, 3, 1, 1, 1);
     perf_convolution(56, 56, 64, 128, 3, 1, 2, 1);
     perf_convolution(56, 56, 64, 256, 1, 1, 1, 0);
+
+    // YOLOv8n FP32 batch=1 paths, from the 640 input down to the detection heads.
+    perf_convolution(640, 640, 3, 16, 3, 1, 2, 1);
+    perf_convolution(320, 320, 16, 32, 3, 1, 2, 1);
+    perf_convolution(160, 160, 32, 64, 3, 1, 2, 1);
+    perf_convolution(80, 80, 64, 128, 3, 1, 2, 1);
+    perf_convolution(40, 40, 128, 256, 3, 1, 2, 1);
+
+    perf_convolution(160, 160, 64, 64, 3, 1, 1, 1);
+    perf_convolution(80, 80, 64, 64, 3, 1, 1, 1);
+    perf_convolution(40, 40, 128, 64, 3, 1, 1, 1);
+    perf_convolution(20, 20, 256, 64, 3, 1, 1, 1);
+
+    perf_convolution(80, 80, 64, 64, 1, 1, 1, 0);
+    perf_convolution(40, 40, 128, 64, 1, 1, 1, 0);
+    perf_convolution(20, 20, 256, 64, 1, 1, 1, 0);
 
     return 0;
 }

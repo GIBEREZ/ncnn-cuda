@@ -8,10 +8,14 @@
 
 namespace ncnn {
 
+void* convolution_cuda_create_cublas_handle();
+void convolution_cuda_destroy_cublas_handle(void* handle);
+
 class Convolution_cuda : public Layer
 {
 public:
     Convolution_cuda();
+    ~Convolution_cuda() override;
     int load_param(const ParamDict& pd) override;
     int load_model(const ModelBin& mb) override;
     int upload_model(const Option& opt) override;
@@ -31,6 +35,7 @@ public:
     int pad_right;
     int pad_top;
     int pad_bottom;
+    float pad_value;
     int dilation_w;
     int dilation_h;
     int stride_w;
@@ -40,6 +45,11 @@ public:
     int bias_term;
     int activation_type;
     Mat activation_params;
+
+    mutable CudaMat workspace_blob;
+    mutable CudaMat winograd_weight_blob;
+    mutable CudaMat winograd_output_blob;
+    mutable void* cublas_handle;
 };
 
 } // namespace ncnn

@@ -681,6 +681,37 @@ static int test_convolution_vector_packing_boundaries()
            || test_convolution_direct(8, 6, 3, 3, 2, 1, 1, 1, 0, 0, false);
 }
 
+#if NCNN_CUDA
+static int test_convolution_cuda_winograd23_large()
+{
+    // The CUDA Winograd23 path covers full and odd output tiles.
+    return test_convolution(40, 40, 64, 64, 3, 1, 1, 1, 1, 0)
+           || test_convolution(41, 37, 64, 64, 3, 1, 1, 1, 0, 1);
+}
+
+static int test_convolution_cuda_pad_value()
+{
+    ncnn::Mat a = RandomMat(5, 4, 2);
+
+    ncnn::ParamDict pd;
+    pd.set(0, 3);
+    pd.set(1, 3);
+    pd.set(4, 0);
+    pd.set(14, 1);
+    pd.set(15, 2);
+    pd.set(16, 0);
+    pd.set(5, 1);
+    pd.set(6, 3 * 2 * 3 * 3);
+    pd.set(18, 0.25f);
+
+    std::vector<ncnn::Mat> weights(2);
+    weights[0] = RandomMat(3 * 2 * 3 * 3);
+    weights[1] = RandomMat(3);
+
+    return test_layer("Convolution", pd, weights, a);
+}
+#endif // NCNN_CUDA
+
 static int test_convolution_fp16_generic_packing()
 {
     // direct fp16 packing retains generic kernel, dilation and stride paths
@@ -907,6 +938,10 @@ int main()
            || test_convolution_bf16_sgemm_activation_boundaries()
            || test_convolution_im2col_odd_k()
            || test_convolution_vector_packing_boundaries()
+#if NCNN_CUDA
+           || test_convolution_cuda_winograd23_large()
+           || test_convolution_cuda_pad_value()
+#endif // NCNN_CUDA
            || test_convolution_fp16_generic_packing()
            || test_convolution_activation_params_text()
            || test_convolution_hardswish_boundaries()
