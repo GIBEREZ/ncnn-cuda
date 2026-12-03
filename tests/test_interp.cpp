@@ -637,6 +637,19 @@ static int test_interp_11()
            || test_interp_ref(b, 1, 5, 5);
 }
 
+// YOLOv8n nearest-neighbor FPN/PAN upsampling, batch=1 FP32
+static int test_interp_yolov8_nearest_2x()
+{
+    ncnn::Mat p5 = RandomMat(20, 20, 256);
+    ncnn::Mat p4 = RandomMat(40, 40, 128);
+    ncnn::Mat p3 = RandomMat(80, 80, 64);
+
+    return 0
+           || test_interp(p5, 1, 2.f, 2.f, 0, 0)
+           || test_interp(p4, 1, 2.f, 2.f, 0, 0)
+           || test_interp(p3, 1, 2.f, 2.f, 0, 0);
+}
+
 #if NCNN_VALIDATION
 static int test_interp_load_param()
 {
@@ -664,6 +677,7 @@ int main()
            || test_interp_9()
            || test_interp_10()
            || test_interp_11()
+           || test_interp_yolov8_nearest_2x()
 #if NCNN_VALIDATION
            || test_interp_load_param()
 #endif // NCNN_VALIDATION
