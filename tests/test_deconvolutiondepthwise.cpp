@@ -351,6 +351,202 @@ static int test_deconvolutiondepthwise_group_pack_bias()
            || test_deconvolutiondepthwise(1, 1, 8, 6, 1, 1, 1, 0, 0, 2, 0, 0, 0, 0, 3);
 }
 
+static int test_deconvolutiondepthwise_cuda_direct(const ncnn::ParamDict& pd, const std::vector<ncnn::Mat>& weights, const ncnn::Mat& a)
+{
+#if NCNN_CUDA
+    ncnn::Layer* cpu = ncnn::create_layer_naive("DeconvolutionDepthWise");
+    ncnn::Layer* cuda = ncnn::create_layer_cuda("DeconvolutionDepthWise");
+    if (!cpu || !cuda)
+    {
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed to create layers cpu=%p cuda=%p\n", (void*)cpu, (void*)cuda);
+        delete cpu;
+        delete cuda;
+        return -1;
+    }
+
+    ncnn::Option opt;
+    opt.num_threads = 1;
+    opt.use_packing_layout = false;
+
+    ncnn::ModelBinFromMatArray cpu_model(weights.data());
+    if (cpu->load_param(pd) != 0 || cpu->load_model(cpu_model) != 0)
+    {
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed to load cpu model\n");
+        delete cpu;
+        delete cuda;
+        return -1;
+    }
+
+    ncnn::Mat reference;
+    if (cpu->forward(a, reference, opt) != 0)
+    {
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed cpu forward\n");
+        delete cpu;
+        delete cuda;
+        return -1;
+    }
+
+    ncnn::ModelBinFromMatArray cuda_model(weights.data());
+    if (cuda->load_param(pd) != 0 || cuda->load_model(cuda_model) != 0 || !cuda->support_cuda)
+    {
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed to load cuda model support=%d\n", cuda->support_cuda);
+        delete cpu;
+        delete cuda;
+        return -1;
+    }
+
+    ncnn::CudaMat input(a);
+    ncnn::CudaMat output;
+    opt.use_cuda = true;
+    int ret = cuda->forward(input, output, opt);
+    if (ret != 0 || output.empty() || output.dims != 3)
+    {
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed cuda forward ret=%d dims=%d empty=%d\n", ret, output.dims, output.empty());
+        delete cpu;
+        delete cuda;
+        return -1;
+    }
+
+    ncnn::Mat downloaded(output.w, output.h, output.c, output.elemsize);
+    ncnn::cudaMemcpy(downloaded.data, output.gpu_data, downloaded.total() * downloaded.elemsize, ncnn::cudaMemcpyDeviceToHost);
+    ncnn::cudaDeviceSynchronize();
+    ret = CompareMat(reference, downloaded, 0.001);
+    if (ret != 0)
+        fprintf(stderr, "test_deconvolutiondepthwise_cuda_direct failed comparison reference=%d,%d,%d output=%d,%d,%d\n", reference.w, reference.h, reference.c, downloaded.w, downloaded.h, downloaded.c);
+
+    delete cpu;
+    delete cuda;
+    return ret;
+#else
+    (void)pd;
+    (void)weights;
+    (void)a;
+    return 0;
+#endif
+}
+
+static int test_deconvolutiondepthwise_h3_audio_decoder()
+{
+    // Real H3 audio VAE parameters: 12x1 depthwise, stride 2, and a 15-pixel crop.
+    const int lengths[] = {104, 207};
+    for (int i = 0; i < 2; i++)
+    {
+        ncnn::Mat a(lengths[i], 1, 32);
+        a.fill(0.01f);
+
+        ncnn::ParamDict pd;
+        pd.set(0, 32);
+        pd.set(1, 12);
+        pd.set(11, 1);
+        pd.set(2, 1);
+        pd.set(12, 1);
+        pd.set(3, 2);
+        pd.set(13, 1);
+        pd.set(4, 15);
+        pd.set(15, 15);
+        pd.set(14, 0);
+        pd.set(16, 0);
+        pd.set(18, 0);
+        pd.set(19, 0);
+        pd.set(5, 0);
+        pd.set(6, 32 * 12);
+        pd.set(7, 32);
+
+        std::vector<ncnn::Mat> weights(1);
+        weights[0] = RandomMat(32 * 12);
+
+        int ret = test_layer("DeconvolutionDepthWise", pd, weights, a, 0.001);
+        if (ret == 0)
+            ret = test_deconvolutiondepthwise_cuda_direct(pd, weights, a);
+        if (ret != 0)
+        {
+            fprintf(stderr, "test_deconvolutiondepthwise_h3_audio_decoder failed length=%d\n", lengths[i]);
+            return ret;
+        }
+    }
+    return 0;
+}
+
+static int test_deconvolutiondepthwise_rectangular_output_padding()
+{
+    // Non-H3 grouped path with asymmetric geometry, bias, and output padding.
+    ncnn::Mat a(9, 5, 6);
+    a.fill(0.01f);
+
+    ncnn::ParamDict pd;
+    pd.set(0, 9);
+    pd.set(1, 3);
+    pd.set(11, 2);
+    pd.set(2, 1);
+    pd.set(12, 1);
+    pd.set(3, 2);
+    pd.set(13, 1);
+    pd.set(4, 1);
+    pd.set(15, 0);
+    pd.set(14, 0);
+    pd.set(16, 1);
+    pd.set(18, 2);
+    pd.set(19, 1);
+    pd.set(5, 1);
+    pd.set(6, 2 * 3 * 3 * 2 * 3);
+    pd.set(7, 3);
+    pd.set(9, 3);
+    ncnn::Mat activation_params(2);
+    activation_params[0] = -0.5f;
+    activation_params[1] = 0.25f;
+    pd.set(10, activation_params);
+
+    std::vector<ncnn::Mat> weights(2);
+    weights[0] = RandomMat(2 * 3 * 3 * 2 * 3);
+    weights[1] = RandomMat(9);
+
+    int ret = test_layer("DeconvolutionDepthWise", pd, weights, a, 0.001);
+    if (ret == 0)
+        ret = test_deconvolutiondepthwise_cuda_direct(pd, weights, a);
+    if (ret != 0)
+        fprintf(stderr, "test_deconvolutiondepthwise_rectangular_output_padding failed\n");
+    return ret;
+}
+
+static int test_deconvolutiondepthwise_activation_tail()
+{
+    // Exercise the Mish and HardSwish activation branches omitted by the main sweep.
+    const int activation_types[] = {5, 6};
+    for (int i = 0; i < 2; i++)
+    {
+        ncnn::Mat a(7, 5, 4);
+        a.fill(0.01f);
+
+        ncnn::ParamDict pd;
+        pd.set(0, 4);
+        pd.set(1, 3);
+        pd.set(2, 1);
+        pd.set(3, 2);
+        pd.set(4, 1);
+        pd.set(5, 0);
+        pd.set(6, 36);
+        pd.set(7, 4);
+        pd.set(9, activation_types[i]);
+        ncnn::Mat activation_params(2);
+        activation_params[0] = 0.2f;
+        activation_params[1] = 0.5f;
+        pd.set(10, activation_params);
+
+        std::vector<ncnn::Mat> weights(1);
+        weights[0] = RandomMat(36);
+
+        int ret = test_layer("DeconvolutionDepthWise", pd, weights, a, 0.001);
+        if (ret == 0)
+            ret = test_deconvolutiondepthwise_cuda_direct(pd, weights, a);
+        if (ret != 0)
+        {
+            fprintf(stderr, "test_deconvolutiondepthwise_activation_tail failed activation=%d\n", activation_types[i]);
+            return ret;
+        }
+    }
+    return 0;
+}
+
 int main()
 {
     SRAND(7767517);
@@ -372,5 +568,8 @@ int main()
            || test_deconvolutiondepthwise(7, 5, 8, 6, 3, 1, 2, 1, 1, 2, 1, 0, 0, 0, 3)
            // same lower explicitly crops an odd border in both axes
            || test_deconvolutiondepthwise(2, 2, 1, 1, 4, 1, 2, -234, 0, 1, 0, 0, 3, 3, 0)
-           || test_deconvolutiondepthwise_group_pack_bias();
+           || test_deconvolutiondepthwise_group_pack_bias()
+           || test_deconvolutiondepthwise_h3_audio_decoder()
+           || test_deconvolutiondepthwise_rectangular_output_padding()
+           || test_deconvolutiondepthwise_activation_tail();
 }

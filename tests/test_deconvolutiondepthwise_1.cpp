@@ -44,6 +44,59 @@ static int test_deconvolutiondepthwise_dynamic(int w, int h, int c, int outch, i
     std::vector<ncnn::Mat> weights(0);
 
     int ret = test_layer("DeconvolutionDepthWise", pd, weights, as);
+#if NCNN_CUDA
+    if (ret == 0)
+    {
+        ncnn::Layer* cpu = ncnn::create_layer_naive("DeconvolutionDepthWise");
+        ncnn::Layer* cuda = ncnn::create_layer_cuda("DeconvolutionDepthWise");
+        if (!cpu || !cuda)
+        {
+            fprintf(stderr, "test_deconvolutiondepthwise_dynamic cuda failed to create layers cpu=%p cuda=%p\n", (void*)cpu, (void*)cuda);
+            delete cpu;
+            delete cuda;
+            return -1;
+        }
+
+        ncnn::Option opt;
+        opt.num_threads = 1;
+        opt.use_cuda = true;
+
+        std::vector<ncnn::Mat> reference(1);
+        ncnn::ModelBinFromMatArray model(weights.data());
+        if (cpu->load_param(pd) != 0 || cpu->forward(as, reference, opt) != 0
+                || cuda->load_param(pd) != 0 || cuda->load_model(model) != 0 || !cuda->support_cuda)
+        {
+            fprintf(stderr, "test_deconvolutiondepthwise_dynamic cuda failed to prepare layers\n");
+            delete cpu;
+            delete cuda;
+            return -1;
+        }
+
+        std::vector<ncnn::CudaMat> cuda_inputs(as.size());
+        for (size_t i = 0; i < as.size(); i++)
+            cuda_inputs[i] = ncnn::CudaMat(as[i]);
+
+        std::vector<ncnn::CudaMat> cuda_outputs(1);
+        ret = cuda->forward(cuda_inputs, cuda_outputs, opt);
+        if (ret != 0 || cuda_outputs[0].empty() || cuda_outputs[0].dims != 3)
+        {
+            fprintf(stderr, "test_deconvolutiondepthwise_dynamic cuda failed forward ret=%d dims=%d empty=%d\n", ret, cuda_outputs[0].dims, cuda_outputs[0].empty());
+            delete cpu;
+            delete cuda;
+            return -1;
+        }
+
+        ncnn::Mat output(cuda_outputs[0].w, cuda_outputs[0].h, cuda_outputs[0].c, cuda_outputs[0].elemsize);
+        ncnn::cudaMemcpy(output.data, cuda_outputs[0].gpu_data, output.total() * output.elemsize, ncnn::cudaMemcpyDeviceToHost);
+        ncnn::cudaDeviceSynchronize();
+        ret = CompareMat(reference[0], output, 0.001);
+        if (ret != 0)
+            fprintf(stderr, "test_deconvolutiondepthwise_dynamic cuda failed comparison\n");
+
+        delete cpu;
+        delete cuda;
+    }
+#endif
     if (ret != 0)
     {
         fprintf(stderr, "test_deconvolutiondepthwise_dynamic failed w=%d h=%d c=%d outch=%d kernel=%d dilation=%d stride=%d pad=%d bias=%d group=%d act=%d actparams=[%f,%f] output_pad_right=%d output_pad_bottom=%d output_w=%d output_h=%d\n", w, h, c, outch, kernel, dilation, stride, pad, bias, group, activation_type, activation_params[0], activation_params[1], output_pad_right, output_pad_bottom, output_w, output_h);
