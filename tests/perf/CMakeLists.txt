@@ -67,6 +67,7 @@ ncnn_add_layer_perf(Reshape)
 ncnn_add_layer_perf(Slice)
 ncnn_add_layer_perf(Interp)
 ncnn_add_layer_perf(UnaryOp)
+ncnn_add_layer_perf(Eltwise)
 
 # SDPA perf tests (decode and prefill phases)
 ncnn_add_layer_perf(SDPA)
