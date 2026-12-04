@@ -97,6 +97,7 @@ static int test_unaryop(const ncnn::Mat& _a, int flag = 0)
 static int test_unaryop_0()
 {
     return 0
+           || test_unaryop(RandomMat(1, 1, 1, 1))
            || test_unaryop(RandomMat(11, 3, 2, 16), TEST_LAYER_DISABLE_GPU_TESTING)
            || test_unaryop(RandomMat(10, 2, 2, 12))
            || test_unaryop(RandomMat(6, 1, 5, 13));
@@ -105,6 +106,7 @@ static int test_unaryop_0()
 static int test_unaryop_1()
 {
     return 0
+           || test_unaryop(RandomMat(1, 1, 1))
            || test_unaryop(RandomMat(11, 7, 16), TEST_LAYER_DISABLE_GPU_TESTING)
            || test_unaryop(RandomMat(10, 4, 12))
            || test_unaryop(RandomMat(6, 5, 13));
@@ -113,6 +115,7 @@ static int test_unaryop_1()
 static int test_unaryop_2()
 {
     return 0
+           || test_unaryop(RandomMat(1, 1))
            || test_unaryop(RandomMat(12, 16), TEST_LAYER_DISABLE_GPU_TESTING)
            || test_unaryop(RandomMat(10, 12))
            || test_unaryop(RandomMat(14, 15));
@@ -121,10 +124,66 @@ static int test_unaryop_2()
 static int test_unaryop_3()
 {
     return 0
+           || test_unaryop(RandomMat(1))
            || test_unaryop(RandomMat(128))
            || test_unaryop(RandomMat(12))
            || test_unaryop(RandomMat(15));
 }
+
+#if NCNN_CUDA
+static int test_unaryop_cuda_forward(const ncnn::Mat& a)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, 0); // Operation_ABS
+
+    ncnn::Option opt;
+    opt.num_threads = 1;
+    opt.use_packing_layout = false;
+    opt.use_cuda = true;
+
+    ncnn::Layer* cuda_op = ncnn::create_layer_cuda(ncnn::LayerType::UnaryOp);
+    if (!cuda_op || cuda_op->load_param(pd) != 0)
+    {
+        delete cuda_op;
+        return -1;
+    }
+
+    ncnn::CudaMat cuda_input(a);
+    ncnn::CudaMat cuda_output;
+    int ret = cuda_op->forward(cuda_input, cuda_output, opt);
+    delete cuda_op;
+    if (ret != 0 || cuda_output.empty())
+        return -1;
+
+    ncnn::Mat cuda_output_host;
+    cuda_output_host.create_like(cuda_output);
+    if (ncnn::cudaMemcpy(cuda_output_host.data, cuda_output.gpu_data, cuda_output.total() * cuda_output.elemsize, ncnn::cudaMemcpyDeviceToHost) != 0)
+        return -1;
+
+    ncnn::Layer* cpu_op = ncnn::create_layer_cpu(ncnn::LayerType::UnaryOp);
+    if (!cpu_op || cpu_op->load_param(pd) != 0)
+    {
+        delete cpu_op;
+        return -1;
+    }
+
+    ncnn::Mat cpu_output = a.clone();
+    ret = cpu_op->forward_inplace(cpu_output, opt);
+    delete cpu_op;
+    if (ret != 0)
+        return -1;
+
+    return CompareMat(cpu_output, cuda_output_host, 0.001f);
+}
+
+static int test_unaryop_cuda_forward()
+{
+    return 0
+           || test_unaryop_cuda_forward(RandomMat(1))
+           || test_unaryop_cuda_forward(RandomMat(12, 15))
+           || test_unaryop_cuda_forward(RandomMat(3, 5, 2, 7));
+}
+#endif // NCNN_CUDA
 
 #if NCNN_VALIDATION
 static int test_unaryop_load_param()
@@ -167,6 +226,9 @@ int main()
     }
 
     return 0
+#if NCNN_CUDA
+           || test_unaryop_cuda_forward()
+#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_unaryop_load_param()
 #endif // NCNN_VALIDATION
