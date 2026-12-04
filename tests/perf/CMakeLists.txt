@@ -72,6 +72,7 @@ ncnn_add_layer_perf(Eltwise)
 ncnn_add_layer_perf(Flatten)
 ncnn_add_layer_perf(SwiGLU)
 ncnn_add_layer_perf(PixelShuffle)
+ncnn_add_layer_perf(ShuffleChannel)
 
 # SDPA perf tests (decode and prefill phases)
 ncnn_add_layer_perf(SDPA)
