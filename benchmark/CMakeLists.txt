@@ -57,9 +57,6 @@ configure_file(benchncnn_param_data.h.in ${CMAKE_CURRENT_BINARY_DIR}/benchncnn_p
 
 add_executable(benchncnn benchncnn.cpp)
 target_link_libraries(benchncnn PRIVATE ncnn)
-if(WIN32 AND NOT NCNN_SIMPLESTL)
-    target_compile_features(benchncnn PRIVATE cxx_std_17)
-endif()
 
 target_include_directories(benchncnn PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 

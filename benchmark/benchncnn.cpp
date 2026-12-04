@@ -9,19 +9,10 @@
 #include <emscripten.h>
 #endif
 
-#include "platform.h"
-#if NCNN_CUDA
-#include <cuda_runtime_api.h>
-#endif
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-#include "benchncnn_compare.h"
-#endif
-
 #include "benchmark.h"
 #include "cpu.h"
 #include "datareader.h"
 #include "net.h"
-#include "layer.h"
 #include "gpu.h"
 
 #include "benchncnn_param_data.h"
@@ -47,13 +38,6 @@ public:
 static int g_warmup_loop_count = 8;
 static int g_loop_count = 4;
 static bool g_enable_cooling_down = true;
-static const char* g_backend = 0;
-static const char* g_model = 0;
-static bool g_reported = false;
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-static bool g_compare = false;
-static bool g_compare_failed = false;
-#endif
 
 static ncnn::UnlockedPoolAllocator g_blob_pool_allocator;
 static ncnn::PoolAllocator g_workspace_pool_allocator;
@@ -66,28 +50,6 @@ static ncnn::VkAllocator* g_staging_vkallocator = 0;
 
 void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncnn::Option& opt, const char* model_param_data = NULL)
 {
-    if (g_model && strcmp(g_model, comment) != 0)
-        return;
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-    if (g_compare)
-    {
-        g_reported = true;
-        if (!compare_model(comment, g_loop_count, opt.num_threads))
-            g_compare_failed = true;
-        return;
-    }
-#endif
-    if (g_backend && strstr(comment, "_int8"))
-        return;
-
-    // Skip if int8 model name and using GPU
-    if (opt.use_vulkan_compute && strstr(comment, "int8") != NULL)
-    {
-        if (!model_param_data)
-            fprintf(stderr, "%20s  skipped (int8+GPU not supported)\n", comment);
-        return;
-    }
-
     g_blob_pool_allocator.clear();
     g_workspace_pool_allocator.clear();
 
@@ -110,36 +72,17 @@ void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncn
     }
 #endif // NCNN_VULKAN
 
-    int ret = model_param_data ? net.load_param_mem(model_param_data) : net.load_param(comment);
-    if (ret != 0)
-        return;
-
-    if (g_backend)
+    if (model_param_data)
     {
-#if NCNN_VULKAN
-        if (opt.use_vulkan_compute && !net.opt.use_vulkan_compute)
-            return;
-#endif
-        for (size_t i = 0; i < net.layers().size(); i++)
-        {
-            const ncnn::Layer* layer = net.layers()[i];
-            if (layer->type == "Input")
-                continue;
-#if NCNN_CUDA
-            // The registered BinaryOp CUDA layer has an unfinished broadcast path.
-            if (opt.use_cuda && (!layer->support_cuda || layer->type == "BinaryOp"))
-                return;
-#endif
-#if NCNN_VULKAN
-            if (opt.use_vulkan_compute && !layer->support_vulkan)
-                return;
-#endif
-        }
+        net.load_param_mem(model_param_data);
+    }
+    else
+    {
+        net.load_param(comment);
     }
 
     DataReaderFromEmpty dr;
-    if (net.load_model(dr) != 0)
-        return;
+    net.load_model(dr);
 
     const std::vector<const char*>& input_names = net.input_names();
     const std::vector<const char*>& output_names = net.output_names();
@@ -163,34 +106,47 @@ void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncn
         in.fill(0.01f);
     }
 
+    // warm up
+    for (int i = 0; i < g_warmup_loop_count; i++)
+    {
+        ncnn::Extractor ex = net.create_extractor();
+        for (size_t j = 0; j < input_names.size(); ++j)
+        {
+            ncnn::Mat in = _in[j];
+            ex.input(input_names[j], in);
+        }
+
+        for (size_t j = 0; j < output_names.size(); ++j)
+        {
+            ncnn::Mat out;
+            ex.extract(output_names[j], out);
+        }
+    }
+
     double time_min = DBL_MAX;
     double time_max = -DBL_MAX;
     double time_avg = 0;
 
-    for (int i = -g_warmup_loop_count; i < g_loop_count; i++)
+    for (int i = 0; i < g_loop_count; i++)
     {
         double start = ncnn::get_current_time();
         {
             ncnn::Extractor ex = net.create_extractor();
             for (size_t j = 0; j < input_names.size(); ++j)
             {
-                if (ex.input(input_names[j], _in[j]) != 0)
-                    return;
+                ncnn::Mat in = _in[j];
+                ex.input(input_names[j], in);
             }
+
             for (size_t j = 0; j < output_names.size(); ++j)
             {
                 ncnn::Mat out;
-                if (ex.extract(output_names[j], out) != 0 || out.empty())
-                    return;
+                ex.extract(output_names[j], out);
             }
         }
-#if NCNN_CUDA
-        if (opt.use_cuda && cudaDeviceSynchronize() != cudaSuccess)
-            return;
-#endif
-        if (i < 0)
-            continue;
+
         double end = ncnn::get_current_time();
+
         double time = end - start;
 
         time_min = std::min(time_min, time);
@@ -199,14 +155,7 @@ void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncn
     }
 
     time_avg /= g_loop_count;
-    if (g_backend)
-    {
-        printf("NCNN_BENCH_RESULT\t%s\t%.8f\t%.8f\t%.8f\n", g_backend, time_min, time_max, time_avg);
-        g_reported = true;
-        return;
-    }
 
-    g_reported = true;
     fprintf(stderr, "%20s  min = %7.2f  max = %7.2f  avg = %7.2f\n", comment, time_min, time_max, time_avg);
 }
 
@@ -220,8 +169,6 @@ void benchmark(const char* comment, const ncnn::Mat& _in, const ncnn::Option& op
 void show_usage()
 {
     fprintf(stderr, "Usage: benchncnn [loop count] [num threads] [powersave] [gpu device] [cooling down] [(key=value)...]\n");
-    fprintf(stderr, "  compare=1 model=builtin-name (Windows three-backend comparison)\n");
-    fprintf(stderr, "  backend=cpu|cuda|vulkan model=builtin-name (FP32)\n");
     fprintf(stderr, "  param=model.param\n");
     fprintf(stderr, "  shape=[227,227,3],...\n");
 }
@@ -351,14 +298,6 @@ int main(int argc, char** argv)
         const char* key = kv;
         char* value = eqs + 1;
 
-        if (strcmp(key, "backend") == 0)
-            g_backend = value;
-        if (strcmp(key, "model") == 0)
-            g_model = value;
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-        if (strcmp(key, "compare") == 0)
-            g_compare = atoi(value) != 0;
-#endif
         if (strcmp(key, "param") == 0)
             model = value;
         if (strcmp(key, "shape") == 0)
@@ -379,33 +318,6 @@ int main(int argc, char** argv)
 
     bool use_vulkan_compute = gpu_device != -1;
 
-    if (loop_count <= 0 || num_threads <= 0)
-        return 2;
-
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-    if (g_compare)
-    {
-        if (model || g_backend)
-            return 2;
-        use_vulkan_compute = false;
-        printf("%24s %12s %12s %12s %12s %12s\n", "model (ms)", "CUDA min", "CUDA max", "CUDA avg", "CPU avg", "Vulkan avg");
-    }
-#endif
-    if (g_backend)
-    {
-        bool available = strcmp(g_backend, "cpu") == 0;
-        use_vulkan_compute = strcmp(g_backend, "vulkan") == 0;
-#if NCNN_VULKAN
-        available |= use_vulkan_compute && gpu_device >= 0 && gpu_device < ncnn::get_gpu_count();
-#endif
-#if NCNN_CUDA
-        available |= strcmp(g_backend, "cuda") == 0 && gpu_device == 0 && cudaSetDevice(0) == cudaSuccess;
-#endif
-        if (!available)
-            return 1;
-        g_warmup_loop_count = 10;
-    }
-
     g_enable_cooling_down = cooling_down != 0;
 
     g_loop_count = loop_count;
@@ -419,8 +331,6 @@ int main(int argc, char** argv)
         g_warmup_loop_count = 10;
 
         g_vkdev = ncnn::get_gpu_device(gpu_device);
-        if (!g_vkdev)
-            return 1;
 
         g_blob_vkallocator = new ncnn::VkBlobAllocator(g_vkdev);
         g_staging_vkallocator = new ncnn::VkStagingAllocator(g_vkdev);
@@ -454,17 +364,6 @@ int main(int argc, char** argv)
     opt.use_int8_arithmetic = true;
     opt.use_packing_layout = true;
 
-    if (g_backend)
-    {
-#if NCNN_CUDA
-        opt.use_cuda = strcmp(g_backend, "cuda") == 0;
-#endif
-        opt.use_fp16_packed = opt.use_fp16_storage = opt.use_fp16_arithmetic = false;
-        opt.use_bf16_packed = opt.use_bf16_storage = false;
-        opt.use_int8_packed = opt.use_int8_storage = opt.use_int8_arithmetic = false;
-        opt.use_int8_inference = opt.use_fp16_uniform = opt.use_int8_uniform = false;
-    }
-
     fprintf(stderr, "loop_count = %d\n", g_loop_count);
     fprintf(stderr, "num_threads = %d\n", num_threads);
     fprintf(stderr, "powersave = %d\n", ncnn::get_cpu_powersave());
@@ -475,10 +374,6 @@ int main(int argc, char** argv)
     {
         // run user defined benchmark
         benchmark(model, inputs, opt);
-    }
-    else if (g_model && strcmp(g_model, "relu") == 0)
-    {
-        benchmark("relu", ncnn::Mat(64, 64, 16), opt, "7767517\n2 2\nInput input 0 1 in\nReLU relu 1 1 in out\n");
     }
     else
     {
@@ -560,11 +455,5 @@ int main(int argc, char** argv)
     delete g_staging_vkallocator;
 #endif // NCNN_VULKAN
 
-#if defined(_WIN32) && !NCNN_SIMPLESTL
-    if (g_compare)
-        return !g_reported ? 2 : (int)g_compare_failed;
-#endif
-    if (g_backend || g_model)
-        return g_reported ? 0 : 1;
     return 0;
 }
