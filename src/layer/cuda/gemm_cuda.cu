@@ -123,8 +123,10 @@ namespace ncnn {
         const int i = trans_output ? col : row;
         const int j = trans_output ? row : col;
         const size_t offset = (size_t)row * stride + col;
-        const float addend = beta * gemm_cuda_bias(C, broadcast, i, j, N);
-        output[offset] = alpha * (output[offset] + addend);
+        float sum = output[offset];
+        if (broadcast >= 0)
+            sum += beta * gemm_cuda_bias(C, broadcast, i, j, N);
+        output[offset] = alpha * sum;
     }
 
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
@@ -157,8 +159,10 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        const bool has_bias = broadcast_type_C >= 0;
-        const float product_scale = has_bias ? 1.f : alpha;
+        // cuBLAS may skip the product for zero alpha. Apply zero after
+        // computing the sum so overflow and non-finite products propagate.
+        const bool apply_epilogue = broadcast_type_C >= 0 || alpha == 0.f;
+        const float product_scale = apply_epilogue ? 1.f : alpha;
         const float zero = 0.f;
 
         // cuBLAS sees each NCNN row as a column. A row-major result
@@ -173,16 +177,19 @@ namespace ncnn {
             &zero, output.gpu_data, CUDA_R_32F, stride_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (gemm_cuda_check_blas(status, "submit FP32 GEMM") != 0)
             return -1;
+        if (gemm_cuda_check(cudaGetLastError(), "launch FP32 GEMM") != 0)
+            return -1;
 
-        if (has_bias)
+        if (apply_epilogue)
         {
             const unsigned int threads = 256;
             const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
             gemm_cuda_epilogue<<<blocks, threads, 0, cudaStreamLegacy>>>(
                 static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data), total, output.w, N,
                 stride_out, trans_output, broadcast_type_C, alpha, beta);
+            return gemm_cuda_check(cudaGetLastError(), "launch GEMM epilogue");
         }
-        return gemm_cuda_check(cudaGetLastError(), has_bias ? "launch broadcast epilogue" : "launch FP32 GEMM");
+        return 0;
     }
 } // namespace ncnn
 

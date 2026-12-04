@@ -12,8 +12,10 @@
 
 #if NCNN_CUDA
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
+#include <thread>
 #endif
 
 #if NCNN_VALIDATION
@@ -36,6 +38,18 @@ static int test_gemm_load_param()
 static ncnn::Mat gemm_matrix(int w, int rows, bool channels)
 {
     return channels ? RandomMat(w, 1, rows, -0.5f, 0.5f) : RandomMat(w, rows, -0.5f, 0.5f);
+}
+
+static int gemm_cuda_download(const ncnn::CudaMat& device, ncnn::Mat& host)
+{
+    if (device.empty() || !device.gpu_data)
+        return -1;
+
+    host.create_like(device);
+    if (host.empty())
+        return -1;
+
+    return cudaMemcpy(host.data, device.gpu_data, host.total() * host.elemsize, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
 static int test_gemm_cuda_case(const char* name, int M, int N, int K,
@@ -126,8 +140,7 @@ static int test_gemm_cuda_case(const char* name, int M, int N, int K,
     }
 
     ncnn::Mat actual;
-    actual.create_like(output);
-    if (actual.empty() || cudaMemcpy(actual.data, output.gpu_data, actual.total() * actual.elemsize, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (gemm_cuda_download(output, actual))
         return -1;
 
     float max_error = 0.f;
@@ -173,6 +186,189 @@ static int test_gemm_cuda_errors()
     return 0;
 }
 
+static int test_gemm_cuda_preserves_output()
+{
+    const int type = ncnn::LayerType::Gemm;
+    ncnn::ParamDict pd;
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda(type));
+    if (!gpu || gpu->load_param(pd))
+        return -1;
+
+    ncnn::Mat first = RandomMat(5, 3, 0.25f, 0.5f);
+    ncnn::Mat second = RandomMat(5, 3, -0.5f, -0.25f);
+    ncnn::Mat b = RandomMat(7, 5, 0.25f, 0.5f);
+    std::vector<ncnn::Mat> expected_first(1), expected_second(1);
+    if (test_layer_naive(type, pd, {}, {first, b}, 1, expected_first, 0)
+            || test_layer_naive(type, pd, {}, {second, b}, 1, expected_second, 0))
+        return -1;
+
+    std::vector<ncnn::CudaMat> inputs = {ncnn::CudaMat(first), ncnn::CudaMat(b)};
+    const ncnn::CudaMat second_device(second);
+    std::vector<ncnn::CudaMat> outputs(1);
+    if (second_device.empty() || gpu->forward(inputs, outputs, opt))
+        return -1;
+
+    const ncnn::CudaMat saved = outputs[0];
+    inputs[0] = second_device;
+    if (gpu->forward(inputs, outputs, opt))
+        return -1;
+
+    ncnn::Mat actual_first, actual_second;
+    if (gemm_cuda_download(saved, actual_first) || gemm_cuda_download(outputs[0], actual_second))
+        return -1;
+    const bool preserved = saved.gpu_data != outputs[0].gpu_data && CompareMat(expected_first[0], actual_first) == 0
+                           && CompareMat(expected_second[0], actual_second) == 0;
+    fprintf(stderr, "Gemm CUDA preserves a retained output across same-shape forwards: %s\n", preserved ? "PASS" : "FAIL");
+    return preserved ? 0 : -1;
+}
+
+static int test_gemm_cuda_zero_alpha()
+{
+    const int type = ncnn::LayerType::Gemm;
+    ncnn::ParamDict pd;
+    pd.set(0, 0.f);
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda(type));
+    if (!gpu || gpu->load_param(pd))
+        return -1;
+
+    // Each product fits in FP32, but their sum overflows before scaling.
+    ncnn::Mat a(512, 1), b(1, 512);
+    a.fill(1e18f);
+    b.fill(1e18f);
+    std::vector<ncnn::Mat> expected(1);
+    if (test_layer_naive(type, pd, {}, {a, b}, 1, expected, 0) || !std::isnan(expected[0][0]))
+        return -1;
+
+    const std::vector<ncnn::CudaMat> inputs = {ncnn::CudaMat(a), ncnn::CudaMat(b)};
+    std::vector<ncnn::CudaMat> outputs(1);
+    ncnn::Mat actual;
+    if (gpu->forward(inputs, outputs, opt) || gemm_cuda_download(outputs[0], actual))
+        return -1;
+    const bool same = std::isnan(actual[0]);
+    fprintf(stderr, "Gemm cuBLAS zero alpha M=1 N=1 K=512: CPU=%g CUDA=%g %s\n",
+            expected[0][0], actual[0], same ? "PASS" : "FAIL");
+    return same ? 0 : -1;
+}
+
+static int test_gemm_cuda_submit_error(int K)
+{
+    ncnn::ParamDict pd;
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda(ncnn::LayerType::Gemm));
+    if (!gpu || gpu->load_param(pd))
+        return -1;
+
+    const std::vector<ncnn::CudaMat> inputs = {ncnn::CudaMat(RandomMat(K, 3)), ncnn::CudaMat(RandomMat(7, K))};
+    std::vector<ncnn::CudaMat> outputs(1);
+    if (gpu->forward(inputs, outputs, opt) || cudaStreamSynchronize(cudaStreamLegacy) != cudaSuccess)
+        return -1;
+
+    // Capturing a blocking stream rejects submission to the legacy stream.
+    // Warm up first so this exercises submission with an existing handle and output.
+    cudaStream_t stream = 0;
+    if (cudaStreamCreate(&stream) != cudaSuccess)
+        return -1;
+    const cudaError_t begin = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+    int forward = 0;
+    cudaError_t end = cudaSuccess;
+    if (begin == cudaSuccess)
+    {
+        forward = gpu->forward(inputs, outputs, opt);
+        cudaGraph_t graph = 0;
+        end = cudaStreamEndCapture(stream, &graph);
+        if (graph)
+            cudaGraphDestroy(graph);
+    }
+    const cudaError_t destroy = cudaStreamDestroy(stream);
+    cudaGetLastError();
+
+    const bool passed = begin == cudaSuccess && forward == -1
+                        && (end == cudaSuccess || end == cudaErrorStreamCaptureInvalidated)
+                        && destroy == cudaSuccess && gpu->forward(inputs, outputs, opt) == 0
+                        && cudaStreamSynchronize(cudaStreamLegacy) == cudaSuccess;
+    fprintf(stderr, "Gemm CUDA submission failure M=3 N=7 K=%d: begin=%s forward=%d end=%s retry=%s\n",
+            K, cudaGetErrorName(begin), forward, cudaGetErrorName(end), passed ? "PASS" : "FAIL");
+    return passed ? 0 : -1;
+}
+
+static int test_gemm_cuda_shared_layer()
+{
+    const int type = ncnn::LayerType::Gemm;
+    const int M = 19;
+    const int N = 23;
+    const int K = 65;
+    ncnn::ParamDict pd;
+    pd.set(0, -0.75f);
+    pd.set(1, 0.5f);
+    pd.set(3, 1);
+    pd.set(5, 1);
+    pd.set(6, 1);
+    pd.set(8, N);
+    pd.set(9, K);
+    pd.set(10, 4);
+    pd.set(11, 1);
+    pd.set(14, 1);
+    const std::vector<ncnn::Mat> weights = {RandomMat(K, N), RandomMat(N, 1)};
+    ncnn::ModelBinFromMatArray model(weights.data());
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda(type));
+    if (!gpu || gpu->load_param(pd) || !gpu->one_blob_only || gpu->load_model(model))
+        return -1;
+
+    ncnn::CudaMat inputs[2][2], outputs[2][2];
+    ncnn::Mat expected[2][2];
+    for (int worker = 0; worker < 2; worker++)
+    {
+        for (int job = 0; job < 2; job++)
+        {
+            const ncnn::Mat a = gemm_matrix(K, M, true);
+            if (test_layer_naive(type, pd, weights, a, expected[worker][job], 0))
+                return -1;
+            inputs[worker][job] = ncnn::CudaMat(a);
+            outputs[worker][job].create(M, 1, N, sizeof(float));
+            if (inputs[worker][job].empty() || outputs[worker][job].empty())
+                return -1;
+        }
+    }
+
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    std::atomic<int> ready(0);
+    int errors[2] = {0, 0};
+    auto run = [&](int i) {
+        const cudaError_t device = cudaSetDevice(0);
+        ready.fetch_add(1);
+        while (ready.load() != 2)
+            std::this_thread::yield();
+
+        if (device != cudaSuccess
+                || gpu->forward(inputs[i][0], outputs[i][0], opt)
+                || gpu->forward(inputs[i][1], outputs[i][1], opt))
+        {
+            errors[i] = -1;
+            return;
+        }
+        for (int j = 0; j < 2; j++)
+        {
+            ncnn::Mat actual;
+            if (gemm_cuda_download(outputs[i][j], actual) || CompareMat(expected[i][j], actual))
+                errors[i] = -1;
+        }
+    };
+    std::thread first(run, 0);
+    std::thread second(run, 1);
+    first.join();
+    second.join();
+    const bool passed = !errors[0] && !errors[1];
+    fprintf(stderr, "Gemm CUDA shared layer M=%d N=%d K=%d, two threads and two forwards each: %s\n",
+            M, N, K, passed ? "PASS" : "FAIL");
+    return passed ? 0 : -1;
+}
+
 static int test_gemm_cuda()
 {
     cudaDeviceProp device;
@@ -199,8 +395,15 @@ static int test_gemm_cuda()
     ret |= test_gemm_cuda_case("constant full C, transposed", 9, 17, 5, false, true, true, true, false, false, 6, 3);
     ret |= test_gemm_cuda_case("cuBLAS no C, padded transposed", 67, 73, 65, true, false, true, true, true, true, 0, -1);
     ret |= test_gemm_cuda_case("cuBLAS full C, padded transposed", 19, 23, 65, true, true, true, true, true, true, 0, 3);
-    if (ret == 0)
-        ret = test_gemm_cuda_errors();
+    ret |= test_gemm_cuda_case("cuBLAS dynamic dense", 128, 256, 128, false, false, false, false, false, false, 0, -1);
+    ret |= test_gemm_cuda_case("all constants, no bottoms", 11, 7, 65, true, false, true, true, false, false, 7, 3);
+    ret |= test_gemm_cuda_case("all constants, no bottoms or C", 7, 9, 11, false, true, false, false, false, false, 7, -1);
+    ret |= test_gemm_cuda_errors();
+    ret |= test_gemm_cuda_preserves_output();
+    ret |= test_gemm_cuda_zero_alpha();
+    ret |= test_gemm_cuda_submit_error(5);
+    ret |= test_gemm_cuda_submit_error(65);
+    ret |= test_gemm_cuda_shared_layer();
     return ret;
 }
 #endif // NCNN_CUDA

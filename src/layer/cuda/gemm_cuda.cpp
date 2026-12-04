@@ -190,6 +190,7 @@ namespace ncnn {
         CudaMat result;
         if (gemm_cuda_is_fp32(output) && output.w == width && output.h == height && output.d == 1
                 && output.c == channels && output.dims == (output_N1M ? 3 : 2)
+                && output.refcount && NCNN_XADD(output.refcount, 0) == 1
                 && output.gpu_data != A.gpu_data && output.gpu_data != B.gpu_data && output.gpu_data != C.gpu_data)
         {
             result = output;
