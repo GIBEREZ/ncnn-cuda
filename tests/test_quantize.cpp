@@ -131,6 +131,95 @@ static int test_quantize(ncnn::Mat a, float scale_low, float scale_high, int fla
     return ret;
 }
 
+static int test_quantize_values(const ncnn::Mat& a, const ncnn::Mat& scale_data, const char* description)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, scale_data.w);
+
+    std::vector<ncnn::Mat> weights(1);
+    weights[0] = scale_data;
+
+    int ret = test_layer("Quantize", pd, weights, a, 0.001);
+    if (ret != 0)
+    {
+        fprintf(stderr, "test_quantize_values failed a.dims=%d a=(%d %d %d %d) case=%s\n", a.dims, a.w, a.h, a.d, a.c, description);
+    }
+
+    return ret;
+}
+
+static int test_quantize_boundary_and_rounding()
+{
+    static const float boundary_values[] = {
+        -1000.f, -128.f, -127.5f, -127.49f, -126.5f, -1.5f, -0.5f,
+        0.f, 0.5f, 1.5f, 126.5f, 127.49f, 127.5f, 128.f, 1000.f
+    };
+
+    ncnn::Mat scale_1d(1);
+    scale_1d[0] = 1.f;
+
+    ncnn::Mat a1(22);
+    for (int i = 0; i < a1.w; i++)
+        a1[i] = boundary_values[i % (sizeof(boundary_values) / sizeof(boundary_values[0]))];
+    if (test_quantize_values(a1, scale_1d, "1d-boundary-rounding"))
+        return -1;
+
+    ncnn::Mat scale_2d(3);
+    scale_2d[0] = -2.f;
+    scale_2d[1] = 0.5f;
+    scale_2d[2] = 1.f;
+
+    ncnn::Mat a2(7, 3);
+    for (int y = 0; y < a2.h; y++)
+    {
+        float* ptr = a2.row(y);
+        const float scale = scale_2d[y];
+        for (int x = 0; x < a2.w; x++)
+            ptr[x] = boundary_values[(x + y * a2.w) % (sizeof(boundary_values) / sizeof(boundary_values[0]))] / scale;
+    }
+    if (test_quantize_values(a2, scale_2d, "2d-row-scale"))
+        return -1;
+
+    ncnn::Mat scale_3d(4);
+    scale_3d[0] = -1.f;
+    scale_3d[1] = 0.5f;
+    scale_3d[2] = 2.f;
+    scale_3d[3] = -0.25f;
+
+    ncnn::Mat a3(7, 3, 4);
+    for (int q = 0; q < a3.c; q++)
+    {
+        float* ptr = a3.channel(q);
+        const float scale = scale_3d[q];
+        for (int i = 0; i < a3.w * a3.h; i++)
+            ptr[i] = boundary_values[(i + q * a3.w) % (sizeof(boundary_values) / sizeof(boundary_values[0]))] / scale;
+    }
+    if (test_quantize_values(a3, scale_3d, "3d-channel-scale"))
+        return -1;
+
+    ncnn::Mat scale_4d(4);
+    scale_4d[0] = 4.f;
+    scale_4d[1] = -0.5f;
+    scale_4d[2] = 1.5f;
+    scale_4d[3] = -3.f;
+
+    ncnn::Mat a4(5, 3, 2, 4);
+    for (int q = 0; q < a4.c; q++)
+    {
+        for (int z = 0; z < a4.d; z++)
+        {
+            float* ptr = a4.channel(q).depth(z);
+            const float scale = scale_4d[q];
+            for (int i = 0; i < a4.w * a4.h; i++)
+                ptr[i] = boundary_values[(i + z * a4.w + q) % (sizeof(boundary_values) / sizeof(boundary_values[0]))] / scale;
+        }
+    }
+    if (test_quantize_values(a4, scale_4d, "4d-channel-scale"))
+        return -1;
+
+    return 0;
+}
+
 static int test_quantize_0()
 {
     return 0
@@ -190,6 +279,7 @@ int main()
     SRAND(7767517);
 
     return 0
+           || test_quantize_boundary_and_rounding()
            || test_quantize_3()
            || test_quantize_0()
            || test_quantize_1()
