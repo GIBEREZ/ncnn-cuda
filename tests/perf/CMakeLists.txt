@@ -82,6 +82,7 @@ ncnn_add_layer_perf(Flatten)
 ncnn_add_layer_perf(DeepCopy)
 ncnn_add_layer_perf(SwiGLU)
 ncnn_add_layer_perf(PixelShuffle)
+ncnn_add_layer_perf(ShuffleChannel)
 ncnn_add_layer_perf(Requantize)
 ncnn_add_layer_perf(Reorg)
 

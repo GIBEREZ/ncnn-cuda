@@ -34,6 +34,75 @@ static int test_shufflechannel(int w, int h, int d, int c, int group, int revers
     return test_shufflechannel(RandomMat(w, h, d, c), group, reverse);
 }
 
+static ncnn::Mat ShuffleChannelPatternMat(int w, int h, int d, int c)
+{
+    ncnn::Mat m(w, h, d, c);
+
+    for (int q = 0; q < c; q++)
+    {
+        float* ptr = m.channel(q);
+        for (int i = 0; i < w * h * d; i++)
+        {
+            ptr[i] = q * 1000.f + i;
+        }
+    }
+
+    return m;
+}
+
+#if NCNN_CUDA
+static int test_shufflechannel_cuda_roundtrip(const ncnn::Mat& a, int group)
+{
+    std::vector<ncnn::Mat> weights(0);
+
+    ncnn::ParamDict pd;
+    pd.set(0, group);
+    pd.set(1, 0);
+
+    ncnn::Mat shuffled;
+    int ret = test_layer_cuda(ncnn::LayerType::ShuffleChannel, pd, weights, ncnn::Option(), a, shuffled, ncnn::Mat(), 0);
+    if (ret != 0)
+        return -1;
+
+    pd.set(1, 1);
+
+    ncnn::Mat restored;
+    ret = test_layer_cuda(ncnn::LayerType::ShuffleChannel, pd, weights, ncnn::Option(), shuffled, restored, ncnn::Mat(), 0);
+    if (ret != 0)
+        return -1;
+
+    if (CompareMat(a, restored) != 0)
+    {
+        fprintf(stderr, "test_shufflechannel cuda roundtrip failed a=(%d %d %d %d) group=%d\n",
+                a.w, a.h, a.d, a.c, group);
+        return -1;
+    }
+
+    return 0;
+}
+#endif // NCNN_CUDA
+
+static int test_shufflechannel_3()
+{
+    const ncnn::Mat a3 = ShuffleChannelPatternMat(2, 3, 1, 6);
+    const ncnn::Mat a4 = ShuffleChannelPatternMat(5, 3, 2, 18);
+
+    int ret = 0
+              || test_shufflechannel(a3, 3, 0)
+              || test_shufflechannel(a3, 3, 1)
+              || test_shufflechannel(a4, 3, 0)
+              || test_shufflechannel(a4, 3, 1);
+
+#if NCNN_CUDA
+    if (ret == 0)
+        ret = test_shufflechannel_cuda_roundtrip(a3, 3);
+    if (ret == 0)
+        ret = test_shufflechannel_cuda_roundtrip(a4, 3);
+#endif // NCNN_CUDA
+
+    return ret;
+}
+
 static int test_shufflechannel_0()
 {
     return 0
@@ -123,6 +192,7 @@ int main()
     SRAND(7767517);
 
     return 0
+           || test_shufflechannel_3()
            || test_shufflechannel_2()
            || test_shufflechannel_0()
            || test_shufflechannel_1()
