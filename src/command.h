@@ -21,7 +21,7 @@ namespace ncnn {
         explicit CudaCompute(int DeviceIndex);
         virtual ~CudaCompute();
         void Upload_Device(const Mat& src, CudaMat& dst);
-        void Download_Device(const CudaMat& src, Mat& dst);
+        int Download_Device(const CudaMat& src, Mat& dst);
         void Clone_Device(const Mat& src, CudaMat& dst);
         void Clone_Device(const CudaMat& src, Mat& dst);
     private:

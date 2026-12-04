@@ -22,6 +22,7 @@ Option::Option()
 
 #if NCNN_CUDA
     use_cuda = false;
+    kvcache_cudaallocator = 0;
 #endif
 
 

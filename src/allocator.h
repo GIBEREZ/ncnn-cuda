@@ -205,6 +205,31 @@ private:
     UnlockedPoolAllocatorPrivate* const d;
 };
 
+#if NCNN_CUDA
+// Owns a CUDA memory pool on one device. The allocator must outlive its tensors.
+class NCNN_EXPORT CudaAllocator
+{
+public:
+    CudaAllocator();
+    ~CudaAllocator();
+
+    // Initialize once. retained_bytes is the CUDA pool release threshold.
+    int create(int device_index, size_t retained_bytes = 0);
+
+    // Allocation and release are ordered on the device's legacy stream.
+    // Work on other streams must be ordered against it before use and release.
+    void* fastMalloc(size_t size);
+    void fastFree(void* ptr);
+
+private:
+    CudaAllocator(const CudaAllocator&);
+    CudaAllocator& operator=(const CudaAllocator&);
+
+    void* pool;
+    int device_index;
+};
+#endif // NCNN_CUDA
+
 #if NCNN_VULKAN
 
 class VulkanDevice;

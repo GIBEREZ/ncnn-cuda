@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "perfutil.h"
+#include "sdpa_perf_cases.h"
 
 static void perf_sdpa_direct_decode(int head_dim, int value_dim, int num_heads, int num_kv_heads, int key_seqlen)
 {
@@ -25,27 +26,8 @@ static void perf_sdpa_direct_decode(int head_dim, int value_dim, int num_heads, 
 
 int main()
 {
-    perf_sdpa_direct_decode(64, 64, 8, 8, 128);
-    perf_sdpa_direct_decode(64, 64, 8, 8, 512);
-    perf_sdpa_direct_decode(64, 64, 8, 8, 2048);
-
-    perf_sdpa_direct_decode(128, 128, 32, 32, 128);
-    perf_sdpa_direct_decode(128, 128, 32, 32, 512);
-    perf_sdpa_direct_decode(128, 128, 32, 32, 2048);
-    perf_sdpa_direct_decode(128, 128, 32, 32, 8192);
-
-    perf_sdpa_direct_decode(128, 128, 32, 8, 512);
-    perf_sdpa_direct_decode(128, 128, 32, 8, 2048);
-    perf_sdpa_direct_decode(128, 128, 32, 8, 8192);
-
-    perf_sdpa_direct_decode(128, 128, 32, 1, 512);
-    perf_sdpa_direct_decode(128, 128, 32, 1, 2048);
-    perf_sdpa_direct_decode(128, 128, 32, 1, 8192);
-
-    perf_sdpa_direct_decode(80, 96, 14, 2, 512);
-    perf_sdpa_direct_decode(96, 80, 16, 4, 2048);
-    perf_sdpa_direct_decode(192, 128, 16, 16, 512);
-    perf_sdpa_direct_decode(256, 192, 8, 8, 128);
+    for (const SDPAPerfShape& shape : sdpa_decode_shapes)
+        perf_sdpa_direct_decode(shape.head_dim, shape.value_dim, shape.heads, shape.kv_heads, shape.seqlen);
 
     return 0;
 }

@@ -418,10 +418,10 @@ public:
     ~CudaMat();
     void release();
     // tensors with 1-4 dimensions Copy to NVIDIA
-    void create(int w, size_t elemsiz = 4u);
-    void create(int w, int h, size_t elemsize = 4u);
-    void create(int w, int h, int c, size_t elemsize = 4u);
-    void create(int w, int h, int d, int c, size_t elemsize = 4u);
+    void create(int w, size_t elemsize = 4u, CudaAllocator* allocator = 0);
+    void create(int w, int h, size_t elemsize = 4u, CudaAllocator* allocator = 0);
+    void create(int w, int h, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
+    void create(int w, int h, int d, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     // Input a tensor and output a tensor of the same shape to GPU memory
     void create_like(const Mat& mat);
     void create_like(const CudaMat& cuda_mat);
@@ -446,6 +446,7 @@ public:
     size_t cstep;       // 在C通道对齐
     size_t alloc_bytes; // 分配字节
     int* refcount;      // 引用计数
+    CudaAllocator* allocator;
 };
 #endif
 

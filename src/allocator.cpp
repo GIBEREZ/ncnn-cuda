@@ -6,6 +6,10 @@
 #include "gpu.h"
 #include "pipeline.h"
 
+#if NCNN_CUDA
+#include "mat.h"
+#endif // NCNN_CUDA
+
 #if __ANDROID_API__ >= 26
 #include <android/hardware_buffer.h>
 #endif // __ANDROID_API__ >= 26
@@ -345,6 +349,107 @@ void UnlockedPoolAllocator::fastFree(void* ptr)
     NCNN_LOGE("FATAL ERROR! unlocked pool allocator get wild %p", ptr);
     ncnn::fastFree(ptr);
 }
+
+#if NCNN_CUDA
+CudaAllocator::CudaAllocator()
+    : pool(0), device_index(-1)
+{
+}
+
+CudaAllocator::~CudaAllocator()
+{
+#if CUDART_VERSION >= 11020
+    if (pool)
+    {
+        const cudaError_t ret = cudaMemPoolDestroy(static_cast<cudaMemPool_t>(pool));
+        if (ret != cudaSuccess)
+            NCNN_LOGE("cudaMemPoolDestroy failed: %s", cudaGetErrorString(ret));
+    }
+#endif
+}
+
+int CudaAllocator::create(int device, size_t retained_bytes)
+{
+#if CUDART_VERSION >= 11020
+    if (pool)
+        return -1;
+
+    int supported = 0;
+    if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) != cudaSuccess || !supported)
+        return -1;
+
+    cudaMemPoolProps props = {};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id = device;
+
+    cudaMemPool_t created = 0;
+    if (cudaMemPoolCreate(&created, &props) != cudaSuccess)
+        return -1;
+
+    uint64_t threshold = retained_bytes;
+    if (cudaMemPoolSetAttribute(created, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
+    {
+        cudaMemPoolDestroy(created);
+        return -1;
+    }
+
+    pool = created;
+    device_index = device;
+    return 0;
+#else
+    (void)device;
+    (void)retained_bytes;
+    return -1;
+#endif
+}
+
+void* CudaAllocator::fastMalloc(size_t size)
+{
+#if CUDART_VERSION >= 11020
+    int current_device = -1;
+    if (!pool || !size || cudaGetDevice(&current_device) != cudaSuccess || current_device != device_index)
+        return 0;
+
+    void* ptr = 0;
+    const cudaError_t ret = cudaMallocFromPoolAsync(&ptr, size, static_cast<cudaMemPool_t>(pool), cudaStreamLegacy);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaMallocFromPoolAsync failed: %s", cudaGetErrorString(ret));
+        return 0;
+    }
+    return ptr;
+#else
+    (void)size;
+    return 0;
+#endif
+}
+
+void CudaAllocator::fastFree(void* ptr)
+{
+#if CUDART_VERSION >= 11020
+    if (!ptr)
+        return;
+
+    int previous_device = -1;
+    if (cudaGetDevice(&previous_device) != cudaSuccess ||
+            (previous_device != device_index && cudaSetDevice(device_index) != cudaSuccess))
+    {
+        NCNN_LOGE("could not select CUDA pool device for release");
+        return;
+    }
+
+    const cudaError_t ret = cudaFreeAsync(ptr, cudaStreamLegacy);
+    if (ret != cudaSuccess)
+        NCNN_LOGE("cudaFreeAsync failed: %s", cudaGetErrorString(ret));
+
+    if (previous_device != device_index && cudaSetDevice(previous_device) != cudaSuccess)
+        NCNN_LOGE("could not restore CUDA device after pool release");
+#else
+    (void)ptr;
+#endif
+}
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 VkAllocator::VkAllocator(const VulkanDevice* _vkdev)

@@ -99,25 +99,30 @@ namespace ncnn {
         cudaMemcpy(dst.gpu_data, src.data, bytes, cudaMemcpyHostToDevice);
     }
 
-    void CudaCompute::Download_Device(const CudaMat& src, Mat& dst)
+    int CudaCompute::Download_Device(const CudaMat& src, Mat& dst)
     {
-        if (src.empty() || src.gpu_data == nullptr)
+        if (src.empty())
         {
             NCNN_LOGE("download device is null");
-            return;
+            return -1;
         }
 
         dst.create_like(src);
         if (dst.empty())
-            return;
+            return -100;
 
-        size_t bytes = src.total() * src.elemsize;
-        cudaError_t err = cudaMemcpy(dst.data, src.gpu_data, bytes, cudaMemcpyDeviceToHost);
-        if (err != cudaSuccess)
+        const size_t channel_bytes = (size_t)src.w * src.h * src.d * src.elemsize;
+        const cudaError_t ret = cudaMemcpy2D(dst.data, dst.cstep * dst.elemsize,
+                                            src.gpu_data, src.cstep * src.elemsize,
+                                            channel_bytes, src.c, cudaMemcpyDeviceToHost);
+        if (ret != cudaSuccess)
         {
-            NCNN_LOGE("===CudaCompute::Download_Device()=== cudaMemcpy DeviceToHost failed: %s", cudaGetErrorString(err));
+            NCNN_LOGE("===CudaCompute::Download_Device()=== cudaMemcpy DeviceToHost failed: %s", cudaGetErrorString(ret));
+            dst.release();
+            return -1;
         }
-        cudaDeviceSynchronize();
+
+        return 0;
     }
 }
 

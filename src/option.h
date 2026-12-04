@@ -8,6 +8,10 @@
 
 namespace ncnn {
 
+#if NCNN_CUDA
+class CudaAllocator;
+#endif // NCNN_CUDA
+
 #if NCNN_VULKAN
 class VkAllocator;
 class PipelineCache;
@@ -167,6 +171,8 @@ public:
     // enable NVIDIA CUDA+CUDNN inference
     bool use_cuda;
 
+    // kv cache memory allocator
+    CudaAllocator* kvcache_cudaallocator;
 #endif
 };
 

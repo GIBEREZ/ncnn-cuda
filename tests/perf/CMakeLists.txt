@@ -68,6 +68,7 @@ ncnn_add_layer_perf(Slice)
 ncnn_add_layer_perf(Interp)
 
 # SDPA perf tests (decode and prefill phases)
+ncnn_add_layer_perf(SDPA)
 if(WITH_LAYER_sdpa)
     ncnn_add_perf(sdpa_decode)
     ncnn_add_perf(sdpa_kvcache)

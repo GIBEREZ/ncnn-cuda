@@ -219,6 +219,10 @@ public:
     void set_kvcache_vkallocator(VkAllocator* allocator);
 #endif // NCNN_VULKAN
 
+#if NCNN_CUDA
+    void set_kvcache_cudaallocator(CudaAllocator* allocator);
+#endif // NCNN_CUDA
+
 #if NCNN_STRING
     // set input by blob name
     // return 0 if success
