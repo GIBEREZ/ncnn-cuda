@@ -4,25 +4,13 @@
 #ifndef NCNN_BINARYOP_CUDA_H
 #define NCNN_BINARYOP_CUDA_H
 
-#include "layer.h"
+#include "binaryop.h"
 
+#if NCNN_CUDA
 namespace ncnn {
 
-enum OperationType
-{
-    Operation_ADD = 0,
-    Operation_SUB = 1,
-    Operation_MUL = 2,
-    Operation_DIV = 3,
-    Operation_MAX = 4,
-    Operation_MIN = 5,
-    Operation_POW = 6,
-    Operation_RSUB = 7,
-    Operation_RDIV = 8,
-    Operation_RPOW = 9,
-    Operation_ATAN2 = 10,
-    Operation_RATAN2 = 11
-};
+int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type);
+int binaryop_inplace_cuda(CudaMat& bottom_top_blob, float b, int op_type);
 
 class BinaryOp_cuda : public Layer
 {
@@ -39,9 +27,6 @@ public:
     int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
     int forward_inplace(std::vector<CudaMat>& bottom_top_blobs, const Option& opt) const override;
 
-    int binaryop_add_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob) const;
-    int binaryop_add_scalar_cuda(CudaMat& bottom_top_blob, float b) const;
-
 public:
     int op_type;
     int with_scalar;
@@ -49,5 +34,6 @@ public:
 };
 
 } // namespace ncnn
+#endif // NCNN_CUDA
 
-#endif //NCNN_BINARYOP_CUDA_H
+#endif // NCNN_BINARYOP_CUDA_H

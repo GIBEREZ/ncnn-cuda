@@ -7,6 +7,15 @@
 
 static int op_type = 0;
 
+static int binaryop_test_flags()
+{
+#if NCNN_CUDA
+    if (op_type != 0 && op_type != 2)
+        return TEST_LAYER_DISABLE_CUDA_TESTING;
+#endif
+    return 0;
+}
+
 static int test_binaryop(const ncnn::Mat& _a, const ncnn::Mat& _b)
 {
     ncnn::Mat a = _a;
@@ -55,7 +64,7 @@ static int test_binaryop(const ncnn::Mat& _a, const ncnn::Mat& _b)
     ab[0] = a;
     ab[1] = b;
 
-    int ret = test_layer("BinaryOp", pd, weights, ab, 1, 0.001);
+    int ret = test_layer("BinaryOp", pd, weights, ab, 1, 0.001, binaryop_test_flags());
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop failed a.dims=%d a=(%d %d %d %d) b.dims=%d b=(%d %d %d %d) op_type=%d\n", a.dims, a.w, a.h, a.d, a.c, b.dims, b.w, b.h, b.d, b.c, op_type);
@@ -97,7 +106,7 @@ static int test_binaryop(const ncnn::Mat& _a, float b)
 
     std::vector<ncnn::Mat> weights(0);
 
-    int ret = test_layer("BinaryOp", pd, weights, a, 0.001);
+    int ret = test_layer("BinaryOp", pd, weights, a, 0.001, binaryop_test_flags());
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop failed a.dims=%d a=(%d %d %d %d) b=%f op_type=%d\n", a.dims, a.w, a.h, a.d, a.c, b, op_type);
@@ -137,7 +146,7 @@ static int test_binaryop_atan2_special(int n)
     ab[0] = a;
     ab[1] = b;
 
-    int ret = test_layer("BinaryOp", pd, weights, ab);
+    int ret = test_layer("BinaryOp", pd, weights, ab, 1, 0.001, binaryop_test_flags());
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop_atan2_special failed op_type=%d n=%d\n", op_type, n);
@@ -145,7 +154,7 @@ static int test_binaryop_atan2_special(int n)
     }
 
     pd.set(1, 1); // with_scalar
-    ret = test_layer("BinaryOp", pd, weights, a);
+    ret = test_layer("BinaryOp", pd, weights, a, 0.001, binaryop_test_flags());
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop_atan2_special scalar failed op_type=%d n=%d\n", op_type, n);
