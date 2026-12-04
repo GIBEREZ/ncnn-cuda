@@ -56,11 +56,16 @@ struct PerfRow
     double times[3] = {-1., -1., -1.};
 };
 
+static void print_row(const char* label, const char* cpu, const char* vulkan, const char* cuda, const char* parameters = "")
+{
+    printf("%-56s %12s %12s %12s%s%s\n", label, cpu, vulkan, cuda, parameters[0] ? "  " : "", parameters);
+}
+
 static void compare_layer(const std::filesystem::path& self, const char* layer)
 {
     if (!find_case(layer).layer)
     {
-        printf("%-74s %12s %12s %12s\n", layer, "None", "None", "None");
+        print_row(layer, "None", "None", "None");
         return;
     }
 
@@ -107,16 +112,25 @@ static void compare_layer(const std::filesystem::path& self, const char* layer)
     }
     for (const std::string& tag : order)
     {
-        std::string label = tag.empty() ? layer : std::string(layer) + " " + tag;
-        printf("%-74s", label.c_str());
-        for (double time : rows[tag].times)
+        // Worker tags contain comma-separated shapes followed by padded parameters.
+        const size_t shape_end = tag.find(' ');
+        const std::string shape = tag.substr(0, shape_end);
+        const std::string label = shape.empty() ? layer : std::string(layer) + " " + shape;
+        const size_t parameters_start = tag.find_first_not_of(' ', shape_end);
+        const char* parameters = parameters_start == std::string::npos ? "" : tag.c_str() + parameters_start;
+
+        const PerfRow& row = rows.at(tag);
+        const char* timings[] = {"FAIL", "FAIL", "FAIL"};
+        char values[3][32];
+        for (int i = 0; i < 3; i++)
         {
-            if (time < 0.)
-                printf(" %12s", "FAIL");
-            else
-                printf(" %12.6f", time);
+            if (row.times[i] >= 0.)
+            {
+                snprintf(values[i], sizeof(values[i]), "%.6f", row.times[i]);
+                timings[i] = values[i];
+            }
         }
-        puts("");
+        print_row(label.c_str(), timings[0], timings[1], timings[2], parameters);
     }
     fflush(stdout);
 }
@@ -138,7 +152,7 @@ int main(int argc, char** argv)
 
     bool found = false;
     printf("FP32 batch=1, average milliseconds over %d timed forwards\n", PERF_ALL_AVG_RUN_COUNT);
-    printf("%-74s %12s %12s %12s\n", "Operator / input / parameters", "CPU-avg", "Vulkan-avg", "CUDA-avg");
+    print_row("Operator / input", "CPU-avg", "Vulkan-avg", "CUDA-avg", "Parameters");
     for (const char* layer : layer_names)
     {
         if (argc == 2 && _stricmp(layer, argv[1]) != 0)
