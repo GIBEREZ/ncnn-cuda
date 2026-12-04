@@ -2,119 +2,188 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "gemm_cuda.h"
+
+#if NCNN_CUDA
+
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
 
 namespace ncnn {
-    __global__ void broadcast_C_kernel(const float* input, float* output, int M, int N, int total, float alpha, int broadcast_type_C)
+    static int gemm_cuda_check(cudaError_t status, const char* operation)
     {
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= total) return;
-
-        const int i = idx / N;
-        const int j = idx % N;
-
-        if (broadcast_type_C == 0) output[idx] = input[0] * alpha;
-        if (broadcast_type_C == 1 || broadcast_type_C == 2) output[idx] = input[i] * alpha;
-        if (broadcast_type_C == 3) output[idx] = input[i * N + j] * alpha;
-        if (broadcast_type_C == 4) output[idx] = input[j] * alpha;
+        if (status == cudaSuccess)
+            return 0;
+        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: %s: %s", operation, cudaGetErrorString(status));
+        return -1;
     }
 
-    int broadcast(const CudaMat& input, CudaMat& output, int M, int N, float alpha, int broadcast_type_C)
+    static int gemm_cuda_check_blas(cublasStatus_t status, const char* operation)
     {
-        output.create(M, N);
-        const int total = M * N;
-        const int threads = 256;
-        const int blocks = (total + threads - 1) / threads;
-
-        broadcast_C_kernel<<<blocks, threads>>>(
-            static_cast<const float*>(input.gpu_data), static_cast<float*>(output.gpu_data), M, N, total, alpha, broadcast_type_C);
-
-        return 0;
+        if (status == CUBLAS_STATUS_SUCCESS)
+            return 0;
+        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: %s: cuBLAS status %d", operation, (int)status);
+        return -1;
     }
 
-    int Gemm_cuda::gemm_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    // Keep separate cuBLAS state for each host thread and device. Both Net
+    // and direct layer callers acquire it on first use.
+    class GemmCudaBlas
     {
-        const CudaMat& A = constantA ? model_A : bottom_blobs[0];
-        const CudaMat& B = constantB ? model_B : constantA ? bottom_blobs[0] : bottom_blobs[1];
+    public:
+        ~GemmCudaBlas()
+        {
+            if (handles.empty())
+                return;
 
-        const int M = constantM ? constantM : transA ? A.w : (A.dims == 3 ? A.c : A.h);
-        const int K = constantK ? constantK : transA ? (A.dims == 3 ? A.c : A.h) : A.w;
-        const int N = constantN ? constantN : transB ? (B.dims == 3 ? B.c : B.h) : B.w;
-
-        int elemsize = A.elemsize;
-        CudaMat& top_blob = top_blobs[0];
-        if (output_transpose)
-        {
-            if (output_N1M) top_blob.create(M, 1, N, elemsize);
-            else top_blob.create(M, N, elemsize);
-        }
-        else
-        {
-            if (output_N1M) top_blob.create(N, 1, M, elemsize);
-            else top_blob.create(N, M, elemsize);
-        }
-        if (top_blob.empty()) return -100;
-
-        CudaMat C;
-        int broadcast_type_C = -1;
-        if (constantC && constant_broadcast_type_C != -1)
-        {
-            // shallow copy
-            C = model_C;
-            broadcast_type_C = constant_broadcast_type_C;
-        }
-        else
-        {
-            if (constantA && constantB) C = bottom_blobs.size() == 1 ? bottom_blobs[0] : CudaMat();
-            else if (constantA) C = bottom_blobs.size() == 2 ? bottom_blobs[1] : CudaMat();
-            else if (constantB) C = bottom_blobs.size() == 2 ? bottom_blobs[1] : CudaMat();
-            else C = bottom_blobs.size() == 3 ? bottom_blobs[2] : CudaMat();
-            if (!C.empty())
+            int original_device;
+            if (cudaGetDevice(&original_device) != cudaSuccess)
+                return;
+            for (size_t i = 0; i < handles.size(); i++)
             {
-                // scalar
-                if (C.dims == 1 && C.w == 1) broadcast_type_C = 0;
-                // M
-                // auto broadcast from h to w is the ncnn-style convention
-                if (C.dims == 1 && C.w == M) broadcast_type_C = 1;
-                // N
-                if (C.dims == 1 && C.w == N) broadcast_type_C = 4;
-                // Mx1
-                if (C.dims == 2 && C.w == 1 && C.h == M) broadcast_type_C = 2;
-                // MxN
-                if (C.dims == 2 && C.w == N && C.h == M) broadcast_type_C = 3;
-                // 1xN
-                if (C.dims == 2 && C.w == N && C.h == 1) broadcast_type_C = 4;
+                if (handles[i] && cudaSetDevice((int)i) == cudaSuccess)
+                    cublasDestroy(handles[i]);
             }
+            cudaSetDevice(original_device);
         }
 
-        broadcast(C, top_blob, M, N, alpha, broadcast_type_C);
+        int get(cublasHandle_t& handle)
+        {
+            int device;
+            int ret = gemm_cuda_check(cudaGetDevice(&device), "query current device");
+            if (ret != 0)
+                return ret;
+            if ((size_t)device >= handles.size())
+                handles.resize(device + 1, 0);
 
+            if (!handles[device])
+            {
+                cublasHandle_t created = 0;
+                ret = gemm_cuda_check_blas(cublasCreate(&created), "create cuBLAS handle");
+                if (ret != 0)
+                    return ret;
+                ret = gemm_cuda_check_blas(cublasSetStream(created, cudaStreamLegacy), "set cuBLAS stream");
+                if (ret != 0)
+                {
+                    cublasDestroy(created);
+                    return ret;
+                }
+                handles[device] = created;
+            }
+
+            handle = handles[device];
+            return 0;
+        }
+
+    private:
+        std::vector<cublasHandle_t> handles;
+    };
+
+    static __device__ float gemm_cuda_bias(const float* C, int broadcast, int i, int j, int N)
+    {
+        if (broadcast == 1 || broadcast == 2)
+            return C[i];
+        if (broadcast == 3)
+            return C[(size_t)i * N + j];
+        if (broadcast == 4)
+            return C[j];
+        return C[0];
+    }
+
+    static __global__ void gemm_cuda_small(const float* A, const float* B, const float* C, float* output,
+                                          int total, int width, int N, int K, int a_row, int a_inner,
+                                          int b_col, int b_inner, int out_stride, bool trans_output,
+                                          int broadcast, float alpha, float beta)
+    {
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index >= total)
+            return;
+
+        const int row = index / width;
+        const int col = index % width;
+        const int i = trans_output ? col : row;
+        const int j = trans_output ? row : col;
+        const float* a = A + (size_t)i * a_row;
+        const float* b = B + (size_t)j * b_col;
+        float sum = broadcast >= 0 ? beta * gemm_cuda_bias(C, broadcast, i, j, N) : 0.f;
+        for (int k = 0; k < K; k++)
+            sum += a[(size_t)k * a_inner] * b[(size_t)k * b_inner];
+
+        output[(size_t)row * out_stride + col] = alpha * sum;
+    }
+
+    static __global__ void gemm_cuda_epilogue(const float* C, float* output, int total, int width, int N,
+                                              int stride, bool trans_output, int broadcast, float alpha, float beta)
+    {
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index >= total)
+            return;
+
+        const int row = index / width;
+        const int col = index % width;
+        const int i = trans_output ? col : row;
+        const int j = trans_output ? row : col;
+        const size_t offset = (size_t)row * stride + col;
+        const float addend = beta * gemm_cuda_bias(C, broadcast, i, j, N);
+        output[offset] = alpha * (output[offset] + addend);
+    }
+
+    int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                  int M, int N, int K, bool transA, bool transB, bool trans_output,
+                  int broadcast_type_C, float alpha, float beta)
+    {
+        const int stride_A = A.dims == 3 ? (int)A.cstep : A.w;
+        const int stride_B = B.dims == 3 ? (int)B.cstep : B.w;
+        const int stride_out = output.dims == 3 ? (int)output.cstep : output.w;
+
+        // For small products, a fused kernel avoids cuBLAS submission and
+        // writes the requested output layout and bias in one pass.
+        const int total = M * N;
+        if (total <= 4096 && K <= 64)
+        {
+            const unsigned int threads = 128;
+            const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
+            gemm_cuda_small<<<blocks, threads, 0, cudaStreamLegacy>>>(
+                static_cast<const float*>(A.gpu_data), static_cast<const float*>(B.gpu_data),
+                static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data),
+                total, output.w, N, K, transA ? 1 : stride_A, transA ? stride_A : 1,
+                transB ? stride_B : 1, transB ? 1 : stride_B, stride_out, trans_output,
+                broadcast_type_C, alpha, beta);
+            return gemm_cuda_check(cudaGetLastError(), "launch fused small GEMM");
+        }
+
+        static thread_local GemmCudaBlas blas;
         cublasHandle_t handle;
-        cublasStatus_t status = cublasCreate(&handle);
-        if (status != CUBLAS_STATUS_SUCCESS) return -233;
+        const int ret = blas.get(handle);
+        if (ret != 0)
+            return ret;
 
-        cublasOperation_t opA = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
-        cublasOperation_t opB = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
+        const bool has_bias = broadcast_type_C >= 0;
+        const float product_scale = has_bias ? 1.f : alpha;
+        const float zero = 0.f;
 
-        const int lda = (opA == CUBLAS_OP_N) ? M : K;
-        const int ldb = (opB == CUBLAS_OP_N) ? K : N;
-        const int ldc = M;
+        // cuBLAS sees each NCNN row as a column. A row-major result
+        // uses B^T * A^T, while a transposed result uses A * B.
+        const cublasOperation_t opA = transA != trans_output ? CUBLAS_OP_T : CUBLAS_OP_N;
+        const cublasOperation_t opB = transB != trans_output ? CUBLAS_OP_T : CUBLAS_OP_N;
+        const cublasStatus_t status = cublasGemmEx(handle,
+            trans_output ? opA : opB, trans_output ? opB : opA,
+            trans_output ? M : N, trans_output ? N : M, K, &product_scale,
+            trans_output ? A.gpu_data : B.gpu_data, CUDA_R_32F, trans_output ? stride_A : stride_B,
+            trans_output ? B.gpu_data : A.gpu_data, CUDA_R_32F, trans_output ? stride_B : stride_A,
+            &zero, output.gpu_data, CUDA_R_32F, stride_out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (gemm_cuda_check_blas(status, "submit FP32 GEMM") != 0)
+            return -1;
 
-        cublasGemmEx(
-            handle,
-            opA,opB,
-            M, N, K,
-            &alpha,
-            A.gpu_data, CUDA_R_32F, lda,
-            B.gpu_data, CUDA_R_32F, ldb,
-            &beta,
-            top_blob.gpu_data, CUDA_R_32F, ldc,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT
-            );
-
-        cublasDestroy(handle);
-
-        return 0;
+        if (has_bias)
+        {
+            const unsigned int threads = 256;
+            const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
+            gemm_cuda_epilogue<<<blocks, threads, 0, cudaStreamLegacy>>>(
+                static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data), total, output.w, N,
+                stride_out, trans_output, broadcast_type_C, alpha, beta);
+        }
+        return gemm_cuda_check(cudaGetLastError(), has_bias ? "launch broadcast epilogue" : "launch FP32 GEMM");
     }
 } // namespace ncnn
+
+#endif // NCNN_CUDA

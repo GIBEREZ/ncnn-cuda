@@ -3,10 +3,23 @@
 
 #ifndef NCNN_GEMM_CUDA_H
 #define NCNN_GEMM_CUDA_H
-#include "layer.h"
+
+#include "gemm.h"
+
+#if NCNN_CUDA
+
+#if NCNN_STDIO && defined(NDEBUG)
+#define GEMM_CUDA_ERROR_LOG(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#else
+#define GEMM_CUDA_ERROR_LOG(...) NCNN_LOGE(__VA_ARGS__)
+#endif
 
 namespace ncnn {
-    class Gemm_cuda : public Layer
+    int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                  int M, int N, int K, bool transA, bool transB, bool trans_output,
+                  int broadcast_type_C, float alpha, float beta);
+
+    class Gemm_cuda : public Gemm
     {
     public:
         Gemm_cuda();
@@ -16,38 +29,15 @@ namespace ncnn {
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
         int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
-        int gemm_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
-    public:
-        float alpha;
-        float beta;
-        // transpose
-        int transA;
-        int transB;
 
-        // Is it a constant matrix
-        int constantA;
-        int constantB;
-        int constantC;
+    private:
+        int forward_cuda(const CudaMat* inputs, size_t input_count, CudaMat& output) const;
+
         CudaMat model_A;
         CudaMat model_B;
         CudaMat model_C;
-
-        // constant matrix shape
-        int constantM;
-        int constantN;
-        int constantK;
-        int constant_TILE_M;
-        int constant_TILE_N;
-        int constant_TILE_K;
-
-        // constant matrix broadcasting strategy
-        int constant_broadcast_type_C;
-
-        // Output layout and memory format
-        int output_N1M;
-        int output_elemtype; // 0=auto 1=fp32
-        int output_transpose;
     };
-}
+} // namespace ncnn
 
-#endif //NCNN_GEMM_CUDA_H
+#endif // NCNN_CUDA
+#endif // NCNN_GEMM_CUDA_H

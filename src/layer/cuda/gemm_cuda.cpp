@@ -3,122 +3,222 @@
 
 #include "gemm_cuda.h"
 
+#if NCNN_CUDA
+
+#include <cuda_runtime_api.h>
+#include <limits.h>
+
 namespace ncnn {
     Gemm_cuda::Gemm_cuda()
     {
-        one_blob_only = false;
-        support_inplace = false;
         support_cuda = true;
     }
 
     int Gemm_cuda::load_param(const ParamDict& pd)
     {
-        alpha = pd.get(0, 1.f);
-        beta = pd.get(1, 1.f);
-        transA = pd.get(2, 0);
-        transB = pd.get(3, 0);
-        constantA = pd.get(4, 0);
-        constantB = pd.get(5, 0);
-        constantC = pd.get(6, 0);
-        constantM = pd.get(7, 0);
-        constantN = pd.get(8, 0);
-        constantK = pd.get(9, 0);
-        constant_broadcast_type_C = pd.get(10, 0);
-        output_N1M = pd.get(11, 0);
-        output_elemtype = pd.get(13, 0);
-        output_transpose = pd.get(14, 0);
-        constant_TILE_M = pd.get(20, 0);
-        constant_TILE_N = pd.get(21, 0);
-        constant_TILE_K = pd.get(22, 0);
+        one_blob_only = false;
+        const int ret = Gemm::load_param(pd);
+        if (ret != 0)
+            return ret;
 
-        if (constantA == 1 && (constantM == 0 || constantK == 0))
+        if (quantize_term || (output_elemtype != 0 && output_elemtype != 1))
         {
-            NCNN_LOGE("constantM and constantK must be non-zero when constantA enabled");
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_param failed: quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
             return -1;
         }
 
-        if (constantB == 1 && (constantN == 0 || constantK == 0))
+        if ((constantA && (constantM <= 0 || constantK <= 0 || constantM > INT_MAX / constantK))
+                || (constantB && (constantN <= 0 || constantK <= 0 || constantN > INT_MAX / constantK))
+                || (constantC && (constant_broadcast_type_C < -1 || constant_broadcast_type_C > 4))
+                || (constantC && (constant_broadcast_type_C == 1 || constant_broadcast_type_C == 2) && constantM <= 0)
+                || (constantC && constant_broadcast_type_C == 3 && (constantM <= 0 || constantN <= 0 || constantM > INT_MAX / constantN))
+                || (constantC && constant_broadcast_type_C == 4 && constantN <= 0))
         {
-            NCNN_LOGE("constantN and constantK must be non-zero when constantB enabled");
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_param failed: invalid constant shapes or C broadcast type");
+            return -1;
+        }
+        return 0;
+    }
+
+    static int gemm_cuda_upload(const Mat& host, CudaMat& device, const char* operand)
+    {
+        if (host.empty() || host.elemsize != sizeof(float) || host.elempack != 1)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: expected FP32 weights for %s", operand);
             return -1;
         }
 
-        if (constantC == 1 && (constant_broadcast_type_C < -1 || constant_broadcast_type_C > 4))
+        device.create_like(host);
+        if (device.empty())
         {
-            NCNN_LOGE("constant_broadcast_type_C must be -1 or 0~4 when constantC enabled");
-            return -1;
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: %s allocation failed", operand);
+            return -100;
         }
 
-        if (constantA == 0 && constantB == 1 && constantC == 1)
-            one_blob_only = true;
-
-        if (constantA == 1 && constantB == 0 && constantC == 1)
-            one_blob_only = true;
-
-        if (constantA == 1 && constantB == 1 && constantC == 0)
-            one_blob_only = true;
-
+        // ModelBin can return a view into the model file with no trailing
+        // padding. Copy the matrix data up to its actual end.
+        const size_t bytes = (size_t)host.w * host.h * sizeof(float);
+        const cudaError_t status = cudaMemcpy(device.gpu_data, host.data, bytes, cudaMemcpyHostToDevice);
+        if (status != cudaSuccess)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: copy %s: %s", operand, cudaGetErrorString(status));
+            return -1;
+        }
         return 0;
     }
 
     int Gemm_cuda::load_model(const ModelBin& mb)
     {
-        if (constantA == 1)
-        {
-            if (transA == 0)
-                model_A = CudaMat(mb.load(constantK, constantM, 0));
-            else
-                model_A = CudaMat(mb.load(constantM, constantK, 0));
-            if (model_A.empty())
-                return -100;
-        }
+        int ret = Gemm::load_model(mb);
+        if (ret != 0)
+            return ret;
 
-        if (constantB == 1)
-        {
-            if (transB == 0)
-                model_B = CudaMat(mb.load(constantN, constantK, 0));
-            else
-                model_B = CudaMat(mb.load(constantK, constantN, 0));
-            if (model_B.empty())
-                return -100;
-        }
+        CudaMat A;
+        CudaMat B;
+        CudaMat C;
+        if (constantA)
+            ret = gemm_cuda_upload(A_data, A, "A");
+        if (ret == 0 && constantB)
+            ret = gemm_cuda_upload(B_data, B, "B");
+        if (ret == 0 && constantC && constant_broadcast_type_C != -1)
+            ret = gemm_cuda_upload(C_data, C, "C");
 
-        if (constantC == 1 && constant_broadcast_type_C != -1)
+        A_data.release();
+        B_data.release();
+        C_data.release();
+        if (ret != 0)
+            return ret;
+
+        model_A = A;
+        model_B = B;
+        model_C = C;
+        return 0;
+    }
+
+    static bool gemm_cuda_is_fp32(const CudaMat& matrix)
+    {
+        return !matrix.empty() && matrix.gpu_data && matrix.elemsize == sizeof(float);
+    }
+
+    static int gemm_cuda_dynamic_broadcast(const CudaMat& C, int M, int N)
+    {
+        if (C.dims == 1)
         {
-            if (constant_broadcast_type_C == 0)
-                model_C = CudaMat(mb.load(1, 0));
-            if (constant_broadcast_type_C == 1)
-                model_C = CudaMat(mb.load(constantM, 0));
-            if (constant_broadcast_type_C == 2)
-                model_C = CudaMat(mb.load(1, constantM, 0));
-            if (constant_broadcast_type_C == 3)
-                model_C = CudaMat(mb.load(constantN, constantM, 0));
-            if (constant_broadcast_type_C == 4)
-                model_C = CudaMat(mb.load(constantN, 1, 0));
-            if (model_C.empty())
-                return -100;
+            // The N vector takes precedence for square outputs.
+            if (C.w == N)
+                return 4;
+            if (C.w == M)
+                return 1;
+        }
+        if (C.dims == 2)
+        {
+            if (C.w == N && C.h == 1)
+                return 4;
+            if (C.w == N && C.h == M)
+                return 3;
+            if (C.w == 1 && C.h == M)
+                return 2;
         }
         return 0;
     }
 
-    int Gemm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Gemm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
     {
-        std::vector bottom_blobs(1, input_blob);
-        std::vector top_blobs(1, output_blob);
-        int ret = forward(bottom_blobs, top_blobs, opt);
-        output_blob = top_blobs[0];
-        return ret;
+        return forward_cuda(&input_blob, 1, output_blob);
     }
 
-    int Gemm_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int Gemm_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& /*opt*/) const
     {
-        NCNN_LOGE("  *  Running CUDA Gemm forward");
-        gemm_cuda(bottom_blobs, top_blobs, opt);
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",top_blobs[0].w,top_blobs[0].h,top_blobs[0].d,top_blobs[0].c,top_blobs[0].dims);
-        if (top_blobs[0].empty() || top_blobs[0].gpu_data == nullptr) NCNN_LOGE("  *  output blob gpu_data == nullptr");
-        NCNN_LOGE("  *  CUDA ReLU forward done");
+        if (top_blobs.empty())
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: no output slot");
+            return -1;
+        }
+        return forward_cuda(bottom_blobs.data(), bottom_blobs.size(), top_blobs[0]);
+    }
+
+    int Gemm_cuda::forward_cuda(const CudaMat* inputs, size_t input_count, CudaMat& output) const
+    {
+        NCNN_LOGE("  *  Running CUDA Gemm forward  alpha=%.6f beta=%.6f transA=%d transB=%d constantA=%d constantB=%d constantC=%d broadcastC=%d output_N1M=%d output_transpose=%d",
+                  alpha, beta, transA, transB, constantA, constantB, constantC,
+                  constant_broadcast_type_C, output_N1M, output_transpose);
+
+        const size_t required_inputs = (size_t)!constantA + !constantB;
+        if (input_count < required_inputs)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: expected %zu matrix inputs, received %zu", required_inputs, input_count);
+            return -1;
+        }
+
+        const CudaMat& A = constantA ? model_A : inputs[0];
+        const CudaMat& B = constantB ? model_B : inputs[!constantA];
+        if (!gemm_cuda_is_fp32(A) || !gemm_cuda_is_fp32(B))
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: A and B must be non-empty FP32 matrices");
+            return -1;
+        }
+
+        const int a_rows = A.dims == 3 ? A.c : A.h;
+        const int b_rows = B.dims == 3 ? B.c : B.h;
+        const int M = transA ? A.w : a_rows;
+        const int N = transB ? b_rows : B.w;
+        const int K = transA ? a_rows : A.w;
+        const int bK = transB ? B.w : b_rows;
+        if (K != bK)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: incompatible K dimensions A=%d B=%d", K, bK);
+            return -1;
+        }
+
+        const CudaMat empty;
+        const CudaMat& C = constantC ? model_C : input_count == required_inputs + 1 ? inputs[required_inputs] : empty;
+        const int broadcast = constantC ? constant_broadcast_type_C : C.empty() ? -1 : gemm_cuda_dynamic_broadcast(C, M, N);
+        if (broadcast >= 0 && (!gemm_cuda_is_fp32(C)
+                || (broadcast == 1 && C.w < M)
+                || (broadcast == 2 && C.h < M)
+                || (broadcast == 3 && (C.w != N || C.h < M))
+                || (broadcast == 4 && C.w < N)))
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: invalid C for broadcast=%d M=%d N=%d", broadcast, M, N);
+            return -1;
+        }
+
+        const int width = output_transpose ? M : N;
+        const int rows = output_transpose ? N : M;
+        const int height = output_N1M ? 1 : rows;
+        const int channels = output_N1M ? rows : 1;
+        CudaMat result;
+        if (gemm_cuda_is_fp32(output) && output.w == width && output.h == height && output.d == 1
+                && output.c == channels && output.dims == (output_N1M ? 3 : 2)
+                && output.gpu_data != A.gpu_data && output.gpu_data != B.gpu_data && output.gpu_data != C.gpu_data)
+        {
+            result = output;
+        }
+        else if (output_N1M)
+        {
+            result.create(width, 1, rows, sizeof(float));
+        }
+        else
+        {
+            result.create(width, rows, sizeof(float));
+        }
+        if (result.empty())
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: output allocation failed for M=%d N=%d", M, N);
+            return -100;
+        }
+
+        const int ret = gemm_cuda(A, B, C, result, M, N, K, transA, transB, output_transpose,
+                                  broadcast, alpha, beta);
+        if (ret != 0)
+            return ret;
+
+        output = result;
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+                  output.w, output.h, output.d, output.c, output.dims);
+        NCNN_LOGE("  *  CUDA Gemm forward done");
         return 0;
     }
+} // namespace ncnn
 
-
-}
+#endif // NCNN_CUDA
