@@ -1,0 +1,34 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
+#ifndef NCNN_UNARYOP_CUDA_H
+#define NCNN_UNARYOP_CUDA_H
+
+#include "platform.h"
+
+#if NCNN_CUDA
+#include "unaryop.h"
+
+namespace ncnn {
+
+int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type);
+int unaryop_cuda_inplace(CudaMat& bottom_top_blob, int op_type);
+
+class UnaryOp_cuda : public UnaryOp
+{
+public:
+    UnaryOp_cuda();
+
+    using UnaryOp::forward;
+    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+
+    using UnaryOp::forward_inplace;
+    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+    int forward_inplace(std::vector<CudaMat>& bottom_top_blobs, const Option& opt) const override;
+};
+
+} // namespace ncnn
+
+#endif // NCNN_CUDA
+
+#endif // NCNN_UNARYOP_CUDA_H
