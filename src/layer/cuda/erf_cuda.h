@@ -1,0 +1,32 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
+#ifndef NCNN_ERF_CUDA_H
+#define NCNN_ERF_CUDA_H
+
+#include "erf.h"
+
+#if NCNN_CUDA
+
+namespace ncnn {
+
+int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob);
+int erf_cuda_inplace(CudaMat& bottom_top_blob);
+
+class Erf_cuda : public Erf
+{
+public:
+    Erf_cuda();
+
+    using Erf::forward;
+    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+
+    using Erf::forward_inplace;
+    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+};
+
+} // namespace ncnn
+
+#endif // NCNN_CUDA
+
+#endif // NCNN_ERF_CUDA_H
