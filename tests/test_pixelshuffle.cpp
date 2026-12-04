@@ -54,6 +54,12 @@ static int test_pixelshuffle_1()
 static int test_pixelshuffle_2()
 {
     return 0
+           || test_pixelshuffle(RandomMat(1, 1, 4), 2, 0)
+           || test_pixelshuffle(RandomMat(1, 1, 4), 2, 1)
+           || test_pixelshuffle(RandomMat(1, 1, 9), 3, 0)
+           || test_pixelshuffle(RandomMat(1, 1, 9), 3, 1)
+           || test_pixelshuffle(RandomMat(1, 1, 16), 4, 0)
+           || test_pixelshuffle(RandomMat(1, 1, 16), 4, 1)
            || test_pixelshuffle(RandomMat(8, 3, 8), 2, 0)
            || test_pixelshuffle(RandomMat(12, 3, 8), 2, 0)
            || test_pixelshuffle(RandomMat(13, 3, 8), 2, 0)
