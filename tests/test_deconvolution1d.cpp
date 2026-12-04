@@ -93,6 +93,148 @@ static int test_deconvolution1d_0()
     return 0;
 }
 
+static int test_deconvolution1d_activation_and_crop()
+{
+    static const int activation_types[] = {5, 6};
+    for (int i = 0; i < 2; i++)
+    {
+        const int activation_type = activation_types[i];
+        const int w = 11;
+        const int h = 7;
+        const int outh = 9;
+        const int kernel = 4;
+        const int dilation = 2;
+        const int stride = 2;
+
+        ncnn::Mat a = RandomMat(w, h);
+        ncnn::Mat activation_params(2);
+        activation_params[0] = 0.2f;
+        activation_params[1] = 0.5f;
+
+        ncnn::ParamDict pd;
+        pd.set(0, outh);
+        pd.set(1, kernel);
+        pd.set(2, dilation);
+        pd.set(3, stride);
+        pd.set(4, 2);
+        pd.set(5, 1);
+        pd.set(6, outh * h * kernel);
+        pd.set(9, activation_type);
+        pd.set(10, activation_params);
+        pd.set(15, 1);
+        pd.set(18, 1);
+
+        std::vector<ncnn::Mat> weights(2);
+        weights[0] = RandomMat(outh * h * kernel);
+        weights[1] = RandomMat(outh);
+
+        int ret = test_layer("Deconvolution1D", pd, weights, a);
+        if (ret != 0)
+        {
+            fprintf(stderr, "test_deconvolution1d_activation_and_crop failed act=%d padding-case=%d\n", activation_type, i);
+            return ret;
+        }
+
+        if (i == 0)
+        {
+            pd.set(4, -233);
+            pd.set(15, -233);
+            pd.set(18, 0);
+            pd.set(20, 20);
+
+            ret = test_layer("Deconvolution1D", pd, weights, a);
+            if (ret != 0)
+            {
+                fprintf(stderr, "test_deconvolution1d_activation_and_crop failed output_w SAME_UPPER act=%d\n", activation_type);
+                return ret;
+            }
+
+            pd.set(4, -234);
+            pd.set(15, -234);
+            pd.set(20, 21);
+
+            ret = test_layer("Deconvolution1D", pd, weights, a);
+            if (ret != 0)
+            {
+                fprintf(stderr, "test_deconvolution1d_activation_and_crop failed output_w SAME_LOWER act=%d\n", activation_type);
+                return ret;
+            }
+        }
+    }
+
+    return 0;
+}
+
+static int test_deconvolution1d_inplace_mode()
+{
+    ncnn::Layer* cpu_op = ncnn::create_layer_cpu(ncnn::LayerType::Deconvolution1D);
+    if (!cpu_op)
+        return -1;
+    const bool cpu_support_inplace = cpu_op->support_inplace;
+    delete cpu_op;
+    if (cpu_support_inplace)
+    {
+        fprintf(stderr, "test_deconvolution1d_inplace_mode unexpected CPU inplace support\n");
+        return -1;
+    }
+
+#if NCNN_CUDA
+    ncnn::Layer* cuda_op = ncnn::create_layer_cuda(ncnn::LayerType::Deconvolution1D);
+    if (!cuda_op)
+        return -1;
+    const bool cuda_support_inplace = cuda_op->support_inplace;
+    delete cuda_op;
+    if (cuda_support_inplace)
+    {
+        fprintf(stderr, "test_deconvolution1d_inplace_mode unexpected CUDA inplace support\n");
+        return -1;
+    }
+#endif // NCNN_CUDA
+
+    return 0;
+}
+
+static int test_deconvolution1d_dynamic_activation_and_crop()
+{
+    const int w = 11;
+    const int h = 7;
+    const int outh = 9;
+    const int kernel = 4;
+    const int dilation = 2;
+    const int stride = 2;
+
+    ncnn::Mat a = RandomMat(w, h);
+    ncnn::Mat activation_params(2);
+    activation_params[0] = 0.2f;
+    activation_params[1] = 0.5f;
+
+    ncnn::ParamDict pd;
+    pd.set(0, 0);
+    pd.set(1, 0);
+    pd.set(2, dilation);
+    pd.set(3, stride);
+    pd.set(4, -233);
+    pd.set(5, 1);
+    pd.set(6, 0);
+    pd.set(9, 6);
+    pd.set(10, activation_params);
+    pd.set(18, 0);
+    pd.set(20, 20);
+    pd.set(28, 1);
+
+    std::vector<ncnn::Mat> inputs(3);
+    inputs[0] = a;
+    inputs[1] = RandomMat(kernel, outh, h);
+    inputs[2] = RandomMat(outh);
+
+    std::vector<ncnn::Mat> weights(0);
+    int ret = test_layer("Deconvolution1D", pd, weights, inputs);
+    if (ret != 0)
+        fprintf(stderr, "test_deconvolution1d_dynamic_activation_and_crop failed\n");
+
+    return ret;
+}
+
 static int test_deconvolution1d_dynamic(int w, int h, int outh, int kernel, int dilation, int stride, int pad, int bias, int output_pad_right, int output_w)
 {
     ncnn::Mat a = RandomMat(w, h);
@@ -333,7 +475,10 @@ int main()
 
     return 0
            || test_deconvolution1d_0()
+           || test_deconvolution1d_inplace_mode()
+           || test_deconvolution1d_activation_and_crop()
            || test_deconvolution1d_1()
+           || test_deconvolution1d_dynamic_activation_and_crop()
            || test_deconvolution1d_activation_params_text()
 #if NCNN_VALIDATION
            || test_deconvolution1d_load_param()
