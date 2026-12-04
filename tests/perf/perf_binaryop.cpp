@@ -72,7 +72,7 @@ static bool running_binaryop_cuda_worker()
 
 static int measure_binaryop_cuda(const std::vector<ncnn::Mat>& inputs, int op_type, double& average_ms)
 {
-    if (op_type != 0 || inputs.empty() || inputs.size() > 2 || cudaSetDevice(0) != cudaSuccess)
+    if ((op_type != 0 && op_type != 2) || inputs.empty() || inputs.size() > 2 || cudaSetDevice(0) != cudaSuccess)
         return -1;
 
     ncnn::ParamDict pd;

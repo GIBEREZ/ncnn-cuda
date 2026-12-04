@@ -16,8 +16,8 @@ static int op_type = 0;
 static int binaryop_test_flags()
 {
 #if NCNN_CUDA
-    // The CUDA backend currently implements Add only.
-    if (op_type != 0)
+    // Add and Mul share the CUDA broadcast, scalar, and multi-input paths.
+    if (op_type != 0 && op_type != 2)
         return TEST_LAYER_DISABLE_CUDA_TESTING;
 #endif
     return 0;

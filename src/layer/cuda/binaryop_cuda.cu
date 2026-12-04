@@ -21,6 +21,15 @@ struct BinaryOpShape
     int c;
 };
 
+template<int op_type>
+static __device__ __forceinline__ float binaryop_apply_fp32(float a, float b)
+{
+    if (op_type == BinaryOp::Operation_ADD)
+        return a + b;
+
+    return a * b;
+}
+
 static void binaryop_expand_shape(const CudaMat& source, const CudaMat& other, int outdims, BinaryOpShape& shape)
 {
     shape.dims = outdims;
@@ -120,7 +129,8 @@ static bool binaryop_is_same_shape(const CudaMat& a, const CudaMat& b)
            && a.cstep == b.cstep;
 }
 
-__global__ void binaryop_add_same_shape_fp32(const float* a, const float* b, float* out, int size)
+template<int op_type>
+__global__ void binaryop_same_shape_fp32(const float* a, const float* b, float* out, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (index + 3 < size)
@@ -128,39 +138,40 @@ __global__ void binaryop_add_same_shape_fp32(const float* a, const float* b, flo
         const float4 va = *reinterpret_cast<const float4*>(a + index);
         const float4 vb = *reinterpret_cast<const float4*>(b + index);
         float4 vc;
-        vc.x = va.x + vb.x;
-        vc.y = va.y + vb.y;
-        vc.z = va.z + vb.z;
-        vc.w = va.w + vb.w;
+        vc.x = binaryop_apply_fp32<op_type>(va.x, vb.x);
+        vc.y = binaryop_apply_fp32<op_type>(va.y, vb.y);
+        vc.z = binaryop_apply_fp32<op_type>(va.z, vb.z);
+        vc.w = binaryop_apply_fp32<op_type>(va.w, vb.w);
         *reinterpret_cast<float4*>(out + index) = vc;
     }
     else
     {
         for (int i = index; i < size; i++)
         {
-            out[i] = a[i] + b[i];
+            out[i] = binaryop_apply_fp32<op_type>(a[i], b[i]);
         }
     }
 }
 
-__global__ void binaryop_add_scalar_fp32(float* data, float b, int size)
+template<int op_type>
+__global__ void binaryop_scalar_fp32(float* data, float b, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (index + 3 < size)
     {
         const float4 v = *reinterpret_cast<const float4*>(data + index);
         float4 result;
-        result.x = v.x + b;
-        result.y = v.y + b;
-        result.z = v.z + b;
-        result.w = v.w + b;
+        result.x = binaryop_apply_fp32<op_type>(v.x, b);
+        result.y = binaryop_apply_fp32<op_type>(v.y, b);
+        result.z = binaryop_apply_fp32<op_type>(v.z, b);
+        result.w = binaryop_apply_fp32<op_type>(v.w, b);
         *reinterpret_cast<float4*>(data + index) = result;
     }
     else
     {
         for (int i = index; i < size; i++)
         {
-            data[i] += b;
+            data[i] = binaryop_apply_fp32<op_type>(data[i], b);
         }
     }
 }
@@ -183,7 +194,8 @@ static __device__ __forceinline__ int binaryop_source_index(
     return (int)((size_t)channel * src_cstep + flat - channel * src_plane);
 }
 
-__global__ void binaryop_add_broadcast_fp32(
+template<int op_type>
+__global__ void binaryop_broadcast_fp32(
     const float* a,
     const float* b,
     float* out,
@@ -224,7 +236,7 @@ __global__ void binaryop_add_broadcast_fp32(
     const int bi = binaryop_source_index(x, y, z, q, bw, bh, bd, bc, bdims, bplane, bcstep);
     const size_t oi = (size_t)q * outcstep + (size_t)z * outw * outh + (size_t)y * outw + x;
 
-    out[oi] = a[ai] + b[bi];
+    out[oi] = binaryop_apply_fp32<op_type>(a[ai], b[bi]);
 }
 
 static int binaryop_launch_threads(int work_items)
@@ -233,9 +245,57 @@ static int binaryop_launch_threads(int work_items)
     return (work_items + threads - 1) / threads;
 }
 
-int BinaryOp_cuda::binaryop_add_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob) const
+template<int op_type>
+static int binaryop_launch_fp32(
+    const CudaMat& a,
+    const CudaMat& b,
+    CudaMat& top_blob,
+    const BinaryOpShape& ashape,
+    const BinaryOpShape& bshape,
+    int outw,
+    int outh,
+    int outd,
+    int outc,
+    int output_size)
 {
-    if (a.empty() || b.empty() || a.elemsize != sizeof(float) || b.elemsize != sizeof(float))
+    cudaGetLastError();
+
+    if (binaryop_is_same_shape(a, b) && top_blob.cstep == a.cstep && top_blob.total() == a.total())
+    {
+        const int size = a.total();
+        const int blocks = binaryop_launch_threads((size + 3) / 4);
+        binaryop_same_shape_fp32<op_type><<<blocks, 256>>>(
+            static_cast<const float*>(a.gpu_data),
+            static_cast<const float*>(b.gpu_data),
+            static_cast<float*>(top_blob.gpu_data),
+            size);
+    }
+    else
+    {
+        const int blocks = binaryop_launch_threads(output_size);
+        const int aplane = a.w * a.h * a.d;
+        const int bplane = b.w * b.h * b.d;
+
+        binaryop_broadcast_fp32<op_type><<<blocks, 256>>>(
+            static_cast<const float*>(a.gpu_data),
+            static_cast<const float*>(b.gpu_data),
+            static_cast<float*>(top_blob.gpu_data),
+            outw, outh, outd, outc, top_blob.cstep,
+            ashape.w, ashape.h, ashape.d, ashape.c, a.dims, aplane, a.cstep,
+            bshape.w, bshape.h, bshape.d, bshape.c, b.dims, bplane, b.cstep,
+            output_size);
+    }
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type)
+{
+    if (a.empty() || b.empty() || a.gpu_data == nullptr || b.gpu_data == nullptr
+            || a.elemsize != sizeof(float) || b.elemsize != sizeof(float))
+        return -100;
+
+    if (op_type != BinaryOp::Operation_ADD && op_type != BinaryOp::Operation_MUL)
         return -100;
 
     const int outdims = std::max(a.dims, b.dims);
@@ -251,6 +311,12 @@ int BinaryOp_cuda::binaryop_add_cuda(const CudaMat& a, const CudaMat& b, CudaMat
     const int outh = std::max(ashape.h, bshape.h);
     const int outd = std::max(ashape.d, bshape.d);
     const int outc = std::max(ashape.c, bshape.c);
+
+    const long long output_size64 = (long long)outw * outh * outd * outc;
+    if (output_size64 <= 0 || output_size64 > INT_MAX)
+        return -100;
+
+    const int output_size = (int)output_size64;
 
     if (!binaryop_output_shape_matches(top_blob, outdims, outw, outh, outd, outc) || top_blob.gpu_data == a.gpu_data || top_blob.gpu_data == b.gpu_data)
     {
@@ -270,45 +336,18 @@ int BinaryOp_cuda::binaryop_add_cuda(const CudaMat& a, const CudaMat& b, CudaMat
         top_blob = output;
     }
 
-    cudaGetLastError();
+    if (op_type == BinaryOp::Operation_ADD)
+        return binaryop_launch_fp32<BinaryOp::Operation_ADD>(a, b, top_blob, ashape, bshape, outw, outh, outd, outc, output_size);
 
-    if (binaryop_is_same_shape(a, b) && top_blob.cstep == a.cstep && top_blob.total() == a.total())
-    {
-        const int size = a.total();
-        const int blocks = binaryop_launch_threads((size + 3) / 4);
-        binaryop_add_same_shape_fp32<<<blocks, 256>>>(
-            static_cast<const float*>(a.gpu_data),
-            static_cast<const float*>(b.gpu_data),
-            static_cast<float*>(top_blob.gpu_data),
-            size);
-    }
-    else
-    {
-        const long long output_size64 = (long long)outw * outh * outd * outc;
-        if (output_size64 <= 0 || output_size64 > INT_MAX)
-            return -100;
-
-        const int output_size = (int)output_size64;
-        const int blocks = binaryop_launch_threads(output_size);
-        const int aplane = a.w * a.h * a.d;
-        const int bplane = b.w * b.h * b.d;
-
-        binaryop_add_broadcast_fp32<<<blocks, 256>>>(
-            static_cast<const float*>(a.gpu_data),
-            static_cast<const float*>(b.gpu_data),
-            static_cast<float*>(top_blob.gpu_data),
-            outw, outh, outd, outc, top_blob.cstep,
-            ashape.w, ashape.h, ashape.d, ashape.c, a.dims, aplane, a.cstep,
-            bshape.w, bshape.h, bshape.d, bshape.c, b.dims, bplane, b.cstep,
-            output_size);
-    }
-
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return binaryop_launch_fp32<BinaryOp::Operation_MUL>(a, b, top_blob, ashape, bshape, outw, outh, outd, outc, output_size);
 }
 
-int BinaryOp_cuda::binaryop_add_scalar_cuda(CudaMat& bottom_top_blob, float b) const
+int binaryop_inplace_cuda(CudaMat& bottom_top_blob, float b, int op_type)
 {
-    if (bottom_top_blob.empty() || bottom_top_blob.elemsize != sizeof(float))
+    if (bottom_top_blob.empty() || bottom_top_blob.gpu_data == nullptr || bottom_top_blob.elemsize != sizeof(float))
+        return -100;
+
+    if (op_type != BinaryOp::Operation_ADD && op_type != BinaryOp::Operation_MUL)
         return -100;
 
     const int size = bottom_top_blob.total();
@@ -317,7 +356,10 @@ int BinaryOp_cuda::binaryop_add_scalar_cuda(CudaMat& bottom_top_blob, float b) c
 
     cudaGetLastError();
     const int blocks = binaryop_launch_threads((size + 3) / 4);
-    binaryop_add_scalar_fp32<<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+    if (op_type == BinaryOp::Operation_ADD)
+        binaryop_scalar_fp32<BinaryOp::Operation_ADD><<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+    else
+        binaryop_scalar_fp32<BinaryOp::Operation_MUL><<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
 
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
