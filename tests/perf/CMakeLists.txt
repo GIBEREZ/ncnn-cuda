@@ -35,6 +35,7 @@ macro(ncnn_add_layer_perf class)
 endmacro()
 
 ncnn_add_layer_perf(ReLU)
+ncnn_add_layer_perf(PReLU)
 ncnn_add_layer_perf(Noop)
 ncnn_add_layer_perf(TanH)
 ncnn_add_layer_perf(Convolution)
