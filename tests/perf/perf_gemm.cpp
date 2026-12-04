@@ -85,5 +85,7 @@ int main()
     perf_gemm("dynamic-full-C", 31, 47, 19, true, true, true, true, true, 0, FullMatrix);
     perf_gemm("constant-A", 17, 65, 33, true, false, false, false, false, 1, PerRowVector);
     perf_gemm("constant-A/B", 33, 19, 25, false, true, true, false, false, 3, PerRowMatrix);
+    perf_gemm("dynamic-dense", 128, 256, 128, false, false, false, false, false, 0, NoBias);
+    perf_gemm("dynamic-padded-transpose", 19, 23, 65, true, true, true, true, true, 0, FullMatrix);
     return 0;
 }
