@@ -1,193 +1,408 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
-// Softmax CUDA kernel
-// Each thread handles one group (e.g., one spatial position for channel-wise softmax).
-// Uses pre-computed offsets to handle ncnn's cstep-aligned tensor layout.
 
 #include "softmax_cuda.h"
+
+#if NCNN_CUDA
+
+#include <cuda_runtime.h>
+
 #include <float.h>
-#include <vector>
 
 namespace ncnn {
 
-__global__ void softmax_kernel_cuda(float* input, float* output, int* offsets,
-                                     int axis_size, int stride, int num_groups)
+namespace {
+
+struct SoftmaxParams
 {
-    int g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g >= num_groups) return;
+    int dims;
+    int w;
+    int h;
+    int d;
+    int c;
+    size_t cstep;
+    int axis;
+    int axis_size;
+    int num_groups;
+    size_t stride;
+};
 
-    int base = offsets[g];
+__device__ __forceinline__ size_t softmax_group_base(const SoftmaxParams& p, int group)
+{
+    if (p.dims == 1)
+        return 0;
 
-    // Step 1: find max (numerical stability)
-    float max_val = -FLT_MAX;
-    for (int a = 0; a < axis_size; a++)
+    if (p.dims == 2)
     {
-        float val = input[base + a * stride];
-        if (val > max_val) max_val = val;
+        if (p.axis == 0)
+            return group;
+
+        return (size_t)group * p.w;
     }
 
-    // Step 2: compute exp and sum
-    float sum = 0.0f;
-    for (int a = 0; a < axis_size; a++)
+    if (p.dims == 3)
     {
-        float val = expf(input[base + a * stride] - max_val);
-        output[base + a * stride] = val;
-        sum += val;
+        if (p.axis == 0)
+            return group;
+
+        if (p.axis == 1)
+        {
+            const int q = group / p.w;
+            const int x = group - q * p.w;
+            return (size_t)q * p.cstep + x;
+        }
+
+        const int q = group / p.h;
+        const int y = group - q * p.h;
+        return (size_t)q * p.cstep + (size_t)y * p.w;
     }
 
-    // Step 3: normalize
-    float inv_sum = 1.0f / sum;
-    for (int a = 0; a < axis_size; a++)
-        output[base + a * stride] *= inv_sum;
+    if (p.axis == 0)
+        return group;
+
+    if (p.axis == 1)
+    {
+        const int plane = p.w * p.h;
+        const int q = group / plane;
+        const int spatial = group - q * plane;
+        return (size_t)q * p.cstep + spatial;
+    }
+
+    if (p.axis == 2)
+    {
+        const int plane = p.d * p.w;
+        const int q = group / plane;
+        const int rem = group - q * plane;
+        const int z = rem / p.w;
+        const int x = rem - z * p.w;
+        return (size_t)q * p.cstep + (size_t)z * p.h * p.w + x;
+    }
+
+    const int plane = p.d * p.h;
+    const int q = group / plane;
+    const int rem = group - q * plane;
+    const int z = rem / p.h;
+    const int y = rem - z * p.h;
+    return (size_t)q * p.cstep + (size_t)z * p.h * p.w + (size_t)y * p.w;
 }
 
-// Compute the base offset for each softmax group
-static void compute_offsets(int dims, int w, int h, int d, int c, int cstep,
-                             int axis, int num_groups, std::vector<int>& offsets)
+__device__ __forceinline__ float warp_reduce_max(float value)
 {
-    offsets.resize(num_groups);
-    int g = 0;
+    for (int offset = 16; offset > 0; offset /= 2)
+    {
+        const float other = __shfl_down_sync(0xffffffff, value, offset);
+        if (other > value)
+            value = other;
+    }
+
+    return __shfl_sync(0xffffffff, value, 0);
+}
+
+__device__ __forceinline__ float warp_reduce_sum(float value)
+{
+    for (int offset = 16; offset > 0; offset /= 2)
+        value += __shfl_down_sync(0xffffffff, value, offset);
+
+    return __shfl_sync(0xffffffff, value, 0);
+}
+
+template<int BLOCK_SIZE>
+__device__ __forceinline__ float block_reduce_max(float value, float* shared)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    value = warp_reduce_max(value);
+    if (lane == 0)
+        shared[warp] = value;
+    __syncthreads();
+
+    value = lane < BLOCK_SIZE / 32 ? shared[lane] : -FLT_MAX;
+    if (warp == 0)
+        value = warp_reduce_max(value);
+    if (threadIdx.x == 0)
+        shared[0] = value;
+    __syncthreads();
+
+    const float result = shared[0];
+    __syncthreads();
+    return result;
+}
+
+template<int BLOCK_SIZE>
+__device__ __forceinline__ float block_reduce_sum(float value, float* shared)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    value = warp_reduce_sum(value);
+    if (lane == 0)
+        shared[warp] = value;
+    __syncthreads();
+
+    value = lane < BLOCK_SIZE / 32 ? shared[lane] : 0.f;
+    if (warp == 0)
+        value = warp_reduce_sum(value);
+    if (threadIdx.x == 0)
+        shared[0] = value;
+    __syncthreads();
+
+    const float result = shared[0];
+    __syncthreads();
+    return result;
+}
+
+__global__ void softmax_thread_kernel(const float* input, float* output, SoftmaxParams p)
+{
+    const int group = blockIdx.x * blockDim.x + threadIdx.x;
+    if (group >= p.num_groups)
+        return;
+
+    const size_t base = softmax_group_base(p, group);
+
+    float max_value = -FLT_MAX;
+    for (int i = 0; i < p.axis_size; i++)
+    {
+        const float value = input[base + (size_t)i * p.stride];
+        if (value > max_value)
+            max_value = value;
+    }
+
+    float sum = 0.f;
+    for (int i = 0; i < p.axis_size; i++)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        const float value = __expf(input[index] - max_value);
+        output[index] = value;
+        sum += value;
+    }
+
+    const float inv_sum = 1.f / sum;
+    for (int i = 0; i < p.axis_size; i++)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        output[index] *= inv_sum;
+    }
+}
+
+template<int WARPS_PER_BLOCK>
+__global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(const float* input, float* output, SoftmaxParams p)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int group = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (group >= p.num_groups)
+        return;
+
+    const size_t base = softmax_group_base(p, group);
+
+    float max_value = -FLT_MAX;
+    for (int i = lane; i < p.axis_size; i += 32)
+    {
+        const float value = input[base + (size_t)i * p.stride];
+        if (value > max_value)
+            max_value = value;
+    }
+    max_value = warp_reduce_max(max_value);
+
+    float sum = 0.f;
+    for (int i = lane; i < p.axis_size; i += 32)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        const float value = __expf(input[index] - max_value);
+        output[index] = value;
+        sum += value;
+    }
+    const float inv_sum = 1.f / warp_reduce_sum(sum);
+
+    for (int i = lane; i < p.axis_size; i += 32)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        output[index] *= inv_sum;
+    }
+}
+
+template<int BLOCK_SIZE>
+__global__ __launch_bounds__(BLOCK_SIZE) void softmax_block_kernel(const float* input, float* output, SoftmaxParams p)
+{
+    __shared__ float shared[BLOCK_SIZE / 32];
+
+    const int group = blockIdx.x;
+    const size_t base = softmax_group_base(p, group);
+
+    float max_value = -FLT_MAX;
+    for (int i = threadIdx.x; i < p.axis_size; i += BLOCK_SIZE)
+    {
+        const float value = input[base + (size_t)i * p.stride];
+        if (value > max_value)
+            max_value = value;
+    }
+    max_value = block_reduce_max<BLOCK_SIZE>(max_value, shared);
+
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < p.axis_size; i += BLOCK_SIZE)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        const float value = __expf(input[index] - max_value);
+        output[index] = value;
+        sum += value;
+    }
+    const float inv_sum = 1.f / block_reduce_sum<BLOCK_SIZE>(sum, shared);
+
+    for (int i = threadIdx.x; i < p.axis_size; i += BLOCK_SIZE)
+    {
+        const size_t index = base + (size_t)i * p.stride;
+        output[index] *= inv_sum;
+    }
+}
+
+static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
+{
+    const int dims = blob.dims;
+    if (dims < 1 || dims > 4)
+        return -1;
+
+    if (blob.elemsize != sizeof(float) || blob.gpu_data == 0)
+        return -1;
+
+    if (axis < 0)
+        axis += dims;
+    if (axis < 0 || axis >= dims)
+        return -1;
+
+    p.dims = dims;
+    p.w = blob.w;
+    p.h = blob.h;
+    p.d = blob.d;
+    p.c = blob.c;
+    p.cstep = blob.cstep;
+    p.axis = axis;
 
     if (dims == 1)
     {
-        offsets[0] = 0;
+        p.axis_size = blob.w;
+        p.num_groups = 1;
+        p.stride = 1;
     }
     else if (dims == 2)
     {
         if (axis == 0)
-            for (int iw = 0; iw < w; iw++) offsets[g++] = iw;
+        {
+            p.axis_size = blob.h;
+            p.num_groups = blob.w;
+            p.stride = blob.w;
+        }
         else
-            for (int ih = 0; ih < h; ih++) offsets[g++] = ih * w;
+        {
+            p.axis_size = blob.w;
+            p.num_groups = blob.h;
+            p.stride = 1;
+        }
     }
     else if (dims == 3)
     {
         if (axis == 0)
-            for (int ih = 0; ih < h; ih++)
-                for (int iw = 0; iw < w; iw++)
-                    offsets[g++] = ih * w + iw;
+        {
+            p.axis_size = blob.c;
+            p.num_groups = blob.w * blob.h;
+            p.stride = blob.cstep;
+        }
         else if (axis == 1)
-            for (int ic = 0; ic < c; ic++)
-                for (int iw = 0; iw < w; iw++)
-                    offsets[g++] = ic * cstep + iw;
+        {
+            p.axis_size = blob.h;
+            p.num_groups = blob.c * blob.w;
+            p.stride = blob.w;
+        }
         else
-            for (int ic = 0; ic < c; ic++)
-                for (int ih = 0; ih < h; ih++)
-                    offsets[g++] = ic * cstep + ih * w;
+        {
+            p.axis_size = blob.w;
+            p.num_groups = blob.c * blob.h;
+            p.stride = 1;
+        }
     }
-    else // dims == 4
+    else
     {
         if (axis == 0)
-            for (int id = 0; id < d; id++)
-                for (int ih = 0; ih < h; ih++)
-                    for (int iw = 0; iw < w; iw++)
-                        offsets[g++] = id * h * w + ih * w + iw;
+        {
+            p.axis_size = blob.c;
+            p.num_groups = blob.w * blob.h * blob.d;
+            p.stride = blob.cstep;
+        }
         else if (axis == 1)
-            for (int ic = 0; ic < c; ic++)
-                for (int ih = 0; ih < h; ih++)
-                    for (int iw = 0; iw < w; iw++)
-                        offsets[g++] = ic * cstep + ih * w + iw;
+        {
+            p.axis_size = blob.d;
+            p.num_groups = blob.c * blob.w * blob.h;
+            p.stride = (size_t)blob.w * blob.h;
+        }
         else if (axis == 2)
-            for (int ic = 0; ic < c; ic++)
-                for (int id = 0; id < d; id++)
-                    for (int iw = 0; iw < w; iw++)
-                        offsets[g++] = ic * cstep + id * h * w + iw;
+        {
+            p.axis_size = blob.h;
+            p.num_groups = blob.c * blob.d * blob.w;
+            p.stride = blob.w;
+        }
         else
-            for (int ic = 0; ic < c; ic++)
-                for (int id = 0; id < d; id++)
-                    for (int ih = 0; ih < h; ih++)
-                        offsets[g++] = ic * cstep + id * h * w + ih * w;
+        {
+            p.axis_size = blob.w;
+            p.num_groups = blob.c * blob.d * blob.h;
+            p.stride = 1;
+        }
     }
+
+    return p.axis_size > 0 && p.num_groups > 0 && p.stride > 0 ? 0 : -1;
 }
 
-// Helper: determine softmax parameters (axis_size, num_groups, stride)
-static void softmax_params(int dims, int w, int h, int d, int c, int cstep, int axis,
-                            int& axis_size, int& num_groups, int& stride)
+static int launch_softmax(const float* input, float* output, const SoftmaxParams& p)
 {
-    if (dims == 1)
+    if (p.stride != 1 && p.num_groups >= 128)
     {
-        axis_size = w; num_groups = 1; stride = 1;
+        const int threads = 256;
+        const int blocks = (p.num_groups + threads - 1) / threads;
+        softmax_thread_kernel<<<blocks, threads>>>(input, output, p);
     }
-    else if (dims == 2)
+    else if (p.axis_size <= 128)
     {
-        if (axis == 0)      { axis_size = h; num_groups = w;  stride = w; }
-        else /* axis == 1 */ { axis_size = w; num_groups = h;  stride = 1; }
+        const int warps_per_block = 8;
+        const int blocks = (p.num_groups + warps_per_block - 1) / warps_per_block;
+        softmax_warp_kernel<8><<<blocks, warps_per_block * 32>>>(input, output, p);
     }
-    else if (dims == 3)
+    else if (p.axis_size <= 1024)
     {
-        if (axis == 0)      { axis_size = c; num_groups = h * w; stride = cstep; }
-        else if (axis == 1) { axis_size = h; num_groups = c * w; stride = w; }
-        else                { axis_size = w; num_groups = c * h; stride = 1; }
+        softmax_block_kernel<256><<<p.num_groups, 256>>>(input, output, p);
     }
-    else // dims == 4
+    else
     {
-        if (axis == 0)      { axis_size = c; num_groups = d * h * w; stride = cstep; }
-        else if (axis == 1) { axis_size = d; num_groups = c * h * w; stride = h * w; }
-        else if (axis == 2) { axis_size = h; num_groups = c * d * w; stride = w; }
-        else                { axis_size = w; num_groups = c * d * h; stride = 1; }
+        softmax_block_kernel<1024><<<p.num_groups, 1024>>>(input, output, p);
     }
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
+
+} // namespace
 
 int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis)
 {
-    int dims = input_blob.dims;
-    int w = input_blob.w, h = input_blob.h, d = input_blob.d, c = input_blob.c;
-    int cstep = (int)input_blob.cstep;
+    SoftmaxParams p;
+    if (softmax_shape(input_blob, axis, p) != 0)
+        return -1;
+    if (output_blob.empty() || output_blob.gpu_data == 0 || output_blob.elemsize != sizeof(float))
+        return -1;
 
-    if (axis < 0) axis += dims;
-
-    int axis_size, num_groups, stride;
-    softmax_params(dims, w, h, d, c, cstep, axis, axis_size, num_groups, stride);
-
-    if (output_blob.empty())
-        output_blob.create_like(input_blob);
-
-    std::vector<int> offsets;
-    compute_offsets(dims, w, h, d, c, cstep, axis, num_groups, offsets);
-
-    int* d_offsets = nullptr;
-    cudaMalloc(&d_offsets, num_groups * sizeof(int));
-    cudaMemcpy(d_offsets, offsets.data(), num_groups * sizeof(int), cudaMemcpyHostToDevice);
-
-    int threads = 256;
-    int blocks = (num_groups + threads - 1) / threads;
-    softmax_kernel_cuda<<<blocks, threads>>>(
-        static_cast<float*>(const_cast<void*>(input_blob.gpu_data)),
-        static_cast<float*>(output_blob.gpu_data),
-        d_offsets, axis_size, stride, num_groups);
-
-    cudaDeviceSynchronize();
-    cudaFree(d_offsets);
-    return 0;
+    return launch_softmax(
+               static_cast<const float*>(input_blob.gpu_data),
+               static_cast<float*>(output_blob.gpu_data),
+               p);
 }
 
 int softmax_cuda_inplace(CudaMat& input_blob, int axis)
 {
-    int dims = input_blob.dims;
-    int w = input_blob.w, h = input_blob.h, d = input_blob.d, c = input_blob.c;
-    int cstep = (int)input_blob.cstep;
+    SoftmaxParams p;
+    if (softmax_shape(input_blob, axis, p) != 0)
+        return -1;
 
-    if (axis < 0) axis += dims;
-
-    int axis_size, num_groups, stride;
-    softmax_params(dims, w, h, d, c, cstep, axis, axis_size, num_groups, stride);
-
-    std::vector<int> offsets;
-    compute_offsets(dims, w, h, d, c, cstep, axis, num_groups, offsets);
-
-    int* d_offsets = nullptr;
-    cudaMalloc(&d_offsets, num_groups * sizeof(int));
-    cudaMemcpy(d_offsets, offsets.data(), num_groups * sizeof(int), cudaMemcpyHostToDevice);
-
-    int threads = 256;
-    int blocks = (num_groups + threads - 1) / threads;
-    float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-    softmax_kernel_cuda<<<blocks, threads>>>(
-        gpu_data, gpu_data,
-        d_offsets, axis_size, stride, num_groups);
-
-    cudaDeviceSynchronize();
-    cudaFree(d_offsets);
-    return 0;
+    float* data = static_cast<float*>(input_blob.gpu_data);
+    return launch_softmax(data, data, p);
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA
