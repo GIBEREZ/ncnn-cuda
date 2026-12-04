@@ -97,6 +97,100 @@ static int test_priorbox_mxnet()
     return ret;
 }
 
+static ncnn::Mat make_float_mat(const float* values, int count)
+{
+    ncnn::Mat m(count);
+    for (int i = 0; i < count; i++)
+        m[i] = values[i];
+    return m;
+}
+
+static int test_priorbox_caffe_full(int w, int h, int image_w, int image_h,
+                                    const float* min_values, int min_count,
+                                    const float* max_values, int max_count,
+                                    const float* aspect_values, int aspect_count,
+                                    const float* variances, int flip, int clip,
+                                    float step_w, float step_h, float offset,
+                                    int step_mmdetection, int center_mmdetection)
+{
+    ncnn::Mat min_sizes = make_float_mat(min_values, min_count);
+    ncnn::Mat max_sizes = make_float_mat(max_values, max_count);
+    ncnn::Mat aspect_ratios = make_float_mat(aspect_values, aspect_count);
+
+    ncnn::ParamDict pd;
+    pd.set(0, min_sizes);
+    pd.set(1, max_sizes);
+    pd.set(2, aspect_ratios);
+    pd.set(3, variances[0]);
+    pd.set(4, variances[1]);
+    pd.set(5, variances[2]);
+    pd.set(6, variances[3]);
+    pd.set(7, flip);
+    pd.set(8, clip);
+    pd.set(9, -233);
+    pd.set(10, -233);
+    pd.set(11, step_w);
+    pd.set(12, step_h);
+    pd.set(13, offset);
+    pd.set(14, step_mmdetection);
+    pd.set(15, center_mmdetection);
+
+    std::vector<ncnn::Mat> weights(0);
+
+    std::vector<ncnn::Mat> as(2);
+    as[0] = RandomMat(w, h, 1);
+    as[1] = RandomMat(image_w, image_h, 1);
+
+    int ret = test_layer("PriorBox", pd, weights, as, 1);
+    if (ret != 0)
+    {
+        fprintf(stderr, "test_priorbox_caffe_full failed w=%d h=%d image_w=%d image_h=%d\n", w, h, image_w, image_h);
+    }
+
+    return ret;
+}
+
+static int test_priorbox_mxnet_full(int w, int h,
+                                    const float* min_values, int min_count,
+                                    const float* aspect_values, int aspect_count,
+                                    float offset, int clip)
+{
+    ncnn::Mat min_sizes = make_float_mat(min_values, min_count);
+    ncnn::Mat max_sizes(0);
+    ncnn::Mat aspect_ratios = make_float_mat(aspect_values, aspect_count);
+
+    ncnn::ParamDict pd;
+    pd.set(0, min_sizes);
+    pd.set(1, max_sizes);
+    pd.set(2, aspect_ratios);
+    pd.set(3, 0.15f);
+    pd.set(4, 0.25f);
+    pd.set(5, 0.35f);
+    pd.set(6, 0.45f);
+    pd.set(7, 0);
+    pd.set(8, clip);
+    pd.set(9, -233);
+    pd.set(10, -233);
+    pd.set(11, -233.f);
+    pd.set(12, -233.f);
+    pd.set(13, offset);
+    pd.set(14, 0);
+    pd.set(15, 0);
+
+    std::vector<ncnn::Mat> weights(0);
+
+    std::vector<ncnn::Mat> as(1);
+    as[0] = RandomMat(w, h, 1);
+
+    int ret = test_layer("PriorBox", pd, weights, as, 1);
+    if (ret != 0)
+    {
+        fprintf(stderr, "test_priorbox_mxnet_full failed w=%d h=%d\n", w, h);
+    }
+
+    return ret;
+}
+
 #if NCNN_VALIDATION
 static int test_priorbox_load_param()
 {
@@ -173,6 +267,13 @@ int main()
 {
     SRAND(7767517);
 
+    const float full_min_sizes[] = {8.f, 16.f};
+    const float full_max_sizes[] = {20.f, 32.f};
+    const float full_aspect_ratios[] = {1.f, 1.5f, 0.75f, 2.f};
+    const float full_variances[] = {0.15f, 0.25f, 0.35f, 0.45f};
+    const float mxnet_sizes[] = {0.15f};
+    const float mxnet_ratios[] = {1.f, 2.f, 0.5f, 3.f};
+
     return 0
            || test_priorbox_caffe(72, 72, 512, 512, -233.f, -233.f, 0.f, 0, 0)
            || test_priorbox_caffe(19, 19, 300, 300, -233.f, -233.f, 0.5f, 0, 0)
@@ -182,6 +283,13 @@ int main()
            || test_priorbox_caffe(10, 7, 128, 96, -233.f, -233.f, 0.5f, 1, 1)
            || test_priorbox_caffe(10, 7, 128, 96, 12.f, 14.f, 0.5f, 1, 1)
            || test_priorbox_mxnet()
+           || test_priorbox_caffe_full(10, 7, 128, 96, full_min_sizes, 2, full_max_sizes, 2,
+                                       full_aspect_ratios, 4, full_variances, 1, 1,
+                                       -233.f, -233.f, 0.25f, 1, 1)
+           || test_priorbox_caffe_full(1, 1, 2, 3, full_min_sizes, 1, full_max_sizes, 1,
+                                       full_aspect_ratios, 1, full_variances, 1, 1,
+                                       -233.f, -233.f, 0.5f, 0, 0)
+           || test_priorbox_mxnet_full(5, 3, mxnet_sizes, 1, mxnet_ratios, 4, 0.25f, 1)
 #if NCNN_VALIDATION
            || test_priorbox_load_param()
            || test_priorbox_load_param_serialized()
