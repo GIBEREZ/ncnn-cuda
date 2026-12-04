@@ -36,6 +36,7 @@ endmacro()
 
 ncnn_add_layer_perf(ReLU)
 ncnn_add_layer_perf(PReLU)
+ncnn_add_layer_perf(Scale)
 ncnn_add_layer_perf(HardSigmoid)
 ncnn_add_layer_perf(Noop)
 ncnn_add_layer_perf(TanH)

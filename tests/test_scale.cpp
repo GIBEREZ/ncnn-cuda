@@ -60,6 +60,8 @@ static int test_scale_attention(const ncnn::Mat& a, int flag = 0)
 static int test_scale_0()
 {
     return 0
+           || test_scale(RandomMat(1, 1, 3), 1)
+           || test_scale(RandomMat(2, 3, 1), 1)
            || test_scale(RandomMat(5, 3, 48), 0, TEST_LAYER_DISABLE_GPU_TESTING)
            || test_scale(RandomMat(5, 3, 48), 1, TEST_LAYER_DISABLE_GPU_TESTING)
            || test_scale(RandomMat(5, 7, 24), 0, TEST_LAYER_DISABLE_GPU_TESTING)
@@ -73,6 +75,8 @@ static int test_scale_0()
 static int test_scale_1()
 {
     return 0
+           || test_scale(RandomMat(1, 5), 0)
+           || test_scale(RandomMat(3, 1), 1)
            || test_scale(RandomMat(13, 48), 0, TEST_LAYER_DISABLE_GPU_TESTING)
            || test_scale(RandomMat(13, 48), 1, TEST_LAYER_DISABLE_GPU_TESTING)
            || test_scale(RandomMat(15, 24), 0, TEST_LAYER_DISABLE_GPU_TESTING)
@@ -86,6 +90,9 @@ static int test_scale_1()
 static int test_scale_2()
 {
     return 0
+           || test_scale(RandomMat(1), 0)
+           || test_scale(RandomMat(2), 1)
+           || test_scale(RandomMat(5), 0)
            || test_scale(RandomMat(128), 0)
            || test_scale(RandomMat(128), 1)
            || test_scale(RandomMat(124), 0)
@@ -123,11 +130,14 @@ static int test_scale_5()
 static int test_scale_6()
 {
     return 0
+           || test_scale(RandomMat(1, 1, 1, 3), 0)
+           || test_scale(RandomMat(2, 3, 1, 1), 1)
            || test_scale(RandomMat(5, 3, 2, 24), 0)
            || test_scale(RandomMat(5, 3, 2, 24), 1)
            || test_scale(RandomMat(3, 5, 3, 13), 0)
            || test_scale(RandomMat(3, 5, 3, 13), 1)
            || test_scale_attention(RandomMat(5, 3, 2, 24))
+           || test_scale_attention(RandomMat(1, 1, 1, 3))
            || test_scale_attention(RandomMat(3, 5, 3, 13));
 }
 
