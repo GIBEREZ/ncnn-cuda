@@ -7,6 +7,10 @@
 
 #include <limits.h>
 
+#if NCNN_CUDA
+#include "cuda/pooling_cuda.h"
+#endif
+
 static int test_pooling(int w, int h, int c, int pooling_type, int kernel, int stride, int pad, int global_pooling, int pad_mode, int avgpool_count_include_pad, int adaptive_pooling, int out_w, int out_h = 0)
 {
     ncnn::Mat a = RandomMat(w, h, c);
@@ -395,6 +399,50 @@ static int test_pooling_rectangular()
     return 0;
 }
 
+#if NCNN_CUDA
+static int test_pooling_cuda_allocator(int w, int h, int c, int type, int kernel, int stride, int pad,
+                                       int mode, int global, int adaptive, int output_size)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, type);
+    pd.set(1, kernel);
+    pd.set(2, stride);
+    pd.set(3, pad);
+    pd.set(4, global);
+    pd.set(5, mode);
+    pd.set(7, adaptive);
+    pd.set(8, output_size);
+
+    ncnn::Pooling_cuda op;
+    ncnn::Mat input = RandomMat(w, h, c);
+    ncnn::Mat expected;
+    ncnn::Option opt;
+    opt.num_threads = 1;
+    if (op.load_param(pd) || op.Pooling::forward(input, expected, opt) || expected.empty())
+        return -1;
+
+    const ncnn::CudaMat device_input(input);
+    ncnn::CudaMat output;
+    output.create_like(expected); // Same shape, initially allocated outside the output pool.
+    opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(0);
+    if (op.forward(device_input, output, opt) || output.empty())
+        return -1;
+    const bool identity = adaptive && output_size == -233;
+    if (identity ? output.gpu_data != device_input.gpu_data : output.allocator != opt.blob_cudaallocator)
+        return -1;
+
+    void* storage = output.gpu_data;
+    if (op.forward(device_input, output, opt) || output.gpu_data != storage)
+        return -1;
+    ncnn::Mat actual;
+    actual.create_like(output);
+    if (actual.empty() || ncnn::cudaMemcpy2D(actual.data, actual.cstep * sizeof(float), output.gpu_data, output.cstep * sizeof(float),
+                                              actual.w * actual.h * sizeof(float), actual.c, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess)
+        return -1;
+    return CompareMat(expected, actual, 0.001f);
+}
+#endif // NCNN_CUDA
+
 int main()
 {
     SRAND(7767517);
@@ -411,6 +459,25 @@ int main()
            || test_pooling_load_param_adaptive()
 #endif // NCNN_VALIDATION
            || test_pooling_rectangular()
+#if NCNN_CUDA
+           || test_pooling_cuda_allocator(112, 112, 64, 0, 3, 2, 0, 0, 0, 0, 0)
+           || test_pooling_cuda_allocator(7, 7, 512, 1, 7, 1, 0, 0, 0, 0, 0)
+           || test_pooling_cuda_allocator(160, 160, 24, 0, 3, 2, 1, 1, 0, 0, 0)
+           || test_pooling_cuda_allocator(7, 9, 5, 1, 0, 1, 0, 0, 1, 0, 0)
+           || test_pooling_cuda_allocator(11, 9, 5, 0, 0, 1, 0, 0, 0, 1, 3)
+           || test_pooling_cuda_allocator(11, 9, 5, 1, 0, 1, 0, 0, 0, 1, -233)
+#endif // NCNN_CUDA
+           // Partial warp, odd output height, and a full-padding window beyond the last input column.
+           || test_pooling(66, 9, 5, 0, 3, 2, 1, 0, 0, 0, 0, 0)
+           || test_pooling(64, 7, 3, 0, 3, 2, 0, 0, 0, 0, 0, 0)
+           || test_pooling(6, 6, 3, 0, 1, 3, 0, 0, 2, 0, 0, 0)
+           || test_pooling(6, 6, 3, 1, 1, 3, 0, 0, 3, 0, 0, 0)
+           // ResNet18 pool1 and pool5, and NanoDet-m MaxPool_2.
+           || test_pooling(112, 112, 64, 0, 3, 2, 0, 0, 0, 0, 0, 0)
+           || test_pooling(7, 7, 512, 1, 7, 1, 0, 0, 0, 0, 0, 0)
+           || test_pooling(160, 160, 24, 0, 3, 2, 1, 0, 1, 0, 0, 0)
+           || test_pooling(1, 1, 1, 0, 3, 2, 1, 0, 1, 0, 0, 0)
+           || test_pooling(1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0)
            // height-one output retains the scalar channel tail dispatch
            || test_pooling(5, 3, 3, 0, 3, 2, 0, 0, 1, 0, 0, 0);
 }

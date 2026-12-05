@@ -6,20 +6,21 @@
 
 #include "pooling.h"
 
+#if NCNN_CUDA
 namespace ncnn {
 
-class Pooling_cuda : public Pooling
-{
-public:
-    Pooling_cuda();
+    int pooling_cuda(const Pooling& layer, const CudaMat& bottom_blob, CudaMat& top_blob, CudaAllocator* allocator);
 
-    using Pooling::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+    class Pooling_cuda : public Pooling
+    {
+    public:
+        Pooling_cuda();
 
-private:
-    int forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) const;
-};
+        using Layer::forward;
+        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
+#endif // NCNN_CUDA
 
 #endif // NCNN_POOLING_CUDA_H
