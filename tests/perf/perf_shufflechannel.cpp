@@ -23,5 +23,10 @@ int main()
     perf_shufflechannel(PerfMat(80, 80, 64), 4, 0);
     perf_shufflechannel(PerfMat(28, 28, 116), 2, 1);
     perf_shufflechannel(PerfMat(5, 3, 2, 18), 3, 1);
+    perf_shufflechannel(PerfMat(40, 40, 116), 2, 0);
+    perf_shufflechannel(PerfMat(20, 20, 232), 2, 0);
+    perf_shufflechannel(PerfMat(10, 10, 464), 2, 0);
+    perf_shufflechannel(PerfMat(1, 1, 4), 2, 1);
+    perf_shufflechannel(PerfMat(1, 1, 1), 1, 0);
     return 0;
 }
