@@ -109,5 +109,11 @@ int main()
         perf_concat(3, inputs, "4d");
     }
 
+    perf_concat(0, repeat_inputs(2, 40, 40, 58), "nanodet_m stage2");
+    perf_concat(0, repeat_inputs(2, 20, 20, 116), "nanodet_m stage3");
+    perf_concat(0, repeat_inputs(2, 10, 10, 232), "nanodet_m stage4");
+    perf_concat(-3, {PerfMat(7, 5, 3), PerfMat(7, 5, 5)}, "odd channels and padded plane");
+    perf_concat(0, {PerfMat(1, 1, 1), PerfMat(1, 1, 1)}, "minimum plane");
+
     return 0;
 }

@@ -3,30 +3,105 @@
 
 #include "concat_cuda.h"
 
+#if NCNN_CUDA
+#include <limits.h>
+
 namespace ncnn {
 
-Concat_cuda::Concat_cuda()
-{
-    one_blob_only = false;
-    support_inplace = false;
-    support_cuda = true;
-}
+    Concat_cuda::Concat_cuda()
+    {
+        one_blob_only = false;
+        support_inplace = false;
+        support_cuda = true;
+    }
 
-int Concat_cuda::load_param(const ParamDict& pd)
-{
-    axis = pd.get(0, 0);
+    int Concat_cuda::load_param(const ParamDict& pd)
+    {
+        axis = pd.get(0, 0);
+        return 0;
+    }
 
-    return 0;
-}
+    int Concat_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    {
+#if NCNN_CONCAT_CUDA_DEBUG
+        NCNN_LOGE("  *  Running CUDA Concat forward  axis=%d inputs=%zu", axis, bottom_blobs.size());
+#endif
+        if (bottom_blobs.empty() || top_blobs.empty())
+        {
+            NCNN_LOGE("  *  CUDA Concat forward error: missing input or output blob");
+            return -1;
+        }
 
-int Concat_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& /*opt*/) const
-{
-    if (bottom_blobs.empty())
-        return -1;
+        const CudaMat& first = bottom_blobs[0];
+        const int dims = first.dims;
+        const int positive_axis = axis < 0 ? dims + axis : axis;
+        if (dims < 1 || dims > 4 || positive_axis < 0 || positive_axis >= dims)
+        {
+            NCNN_LOGE("  *  CUDA Concat forward error: invalid rank or axis");
+            return -1;
+        }
 
-    const int dims = bottom_blobs[0].dims;
-    const int positive_axis = axis < 0 ? dims + axis : axis;
-    return concat_cuda(bottom_blobs, top_blobs[0], positive_axis);
-}
+        // Physical order is w,h,d,c. Rank three skips d.
+        const int slot = dims == 3 && positive_axis == 0 ? 3 : dims - 1 - positive_axis;
+        int shape[] = {first.w, first.h, first.d, first.c};
+        shape[slot] = 0;
+        for (const CudaMat& in : bottom_blobs)
+        {
+            if (in.empty() || in.dims != dims || in.elemsize != sizeof(float))
+            {
+                NCNN_LOGE("  *  CUDA Concat forward error: expected nonempty FP32 inputs of equal rank");
+                return -1;
+            }
+
+            const int sizes[] = {in.w, in.h, in.d, in.c};
+            for (int i = 0; i < 4; i++)
+                if (i != slot && sizes[i] != shape[i])
+                {
+                    NCNN_LOGE("  *  CUDA Concat forward error: input shapes differ outside concatenation axis");
+                    return -1;
+                }
+
+            if (sizes[slot] > INT_MAX - shape[slot])
+            {
+                NCNN_LOGE("  *  CUDA Concat forward error: output extent too large");
+                return -100;
+            }
+            shape[slot] += sizes[slot];
+        }
+
+        CudaMat& out = top_blobs[0];
+        if (out.empty() || !out.refcount || *out.refcount != 1 || out.allocator != opt.blob_cudaallocator
+                || out.dims != dims || out.elemsize != sizeof(float)
+                || out.w != shape[0] || out.h != shape[1] || out.d != shape[2] || out.c != shape[3])
+        {
+            if (dims == 1)
+                out.create(shape[0], sizeof(float), opt.blob_cudaallocator);
+            else if (dims == 2)
+                out.create(shape[0], shape[1], sizeof(float), opt.blob_cudaallocator);
+            else if (dims == 3)
+                out.create(shape[0], shape[1], shape[3], sizeof(float), opt.blob_cudaallocator);
+            else
+                out.create(shape[0], shape[1], shape[2], shape[3], sizeof(float), opt.blob_cudaallocator);
+            if (out.empty())
+            {
+                NCNN_LOGE("  *  CUDA Concat forward error: output allocation failed");
+                return -100;
+            }
+        }
+
+        const int err = concat_cuda(bottom_blobs, out, slot);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Concat forward error: %s", cudaGetErrorString((cudaError_t)err));
+            return -1;
+        }
+
+#if NCNN_CONCAT_CUDA_DEBUG
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, dims);
+        NCNN_LOGE("  *  CUDA Concat forward done");
+#endif
+        return 0;
+    }
 
 } // namespace ncnn
+#endif // NCNN_CUDA

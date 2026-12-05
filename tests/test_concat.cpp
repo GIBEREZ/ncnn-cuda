@@ -1,6 +1,13 @@
 // Copyright 2020 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include "platform.h"
+
+#if NCNN_CUDA
+#include <cuda_runtime_api.h>
+#include <memory>
+#endif
+
 #include "testutil.h"
 
 static int test_concat(const std::vector<ncnn::Mat>& a, int axis, int flag = 0)
@@ -304,6 +311,71 @@ static int test_concat_yolov8n()
                           0);
 }
 
+static int test_concat_nanodet()
+{
+    return test_concat({RandomMat(40, 40, 58), RandomMat(40, 40, 58)}, 0)
+           || test_concat({RandomMat(20, 20, 116), RandomMat(20, 20, 116)}, 0)
+           || test_concat({RandomMat(10, 10, 232), RandomMat(10, 10, 232)}, 0)
+           || test_concat({RandomMat(7, 5, 3), RandomMat(7, 5, 5)}, -3)
+           || test_concat({RandomMat(1, 1, 1), RandomMat(1, 1, 1)}, 0);
+}
+
+#if NCNN_CUDA
+static int test_concat_cuda_pool(const std::vector<ncnn::Mat>& inputs, int axis, ncnn::CudaAllocator* pool)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, axis);
+    std::vector<ncnn::Mat> expected;
+    if (test_layer_naive(ncnn::layer_to_index("Concat"), pd, {}, inputs, 1, expected, 0))
+        return -1;
+
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda("Concat"));
+    if (!gpu || !gpu->support_cuda || gpu->load_param(pd))
+        return -1;
+
+    std::vector<ncnn::CudaMat> device_inputs;
+    for (const ncnn::Mat& input : inputs)
+        device_inputs.emplace_back(input);
+
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    opt.blob_cudaallocator = pool;
+    std::vector<ncnn::CudaMat> outputs(1);
+    if (gpu->forward(device_inputs, outputs, opt) || outputs[0].empty() || outputs[0].allocator != pool)
+        return -1;
+    void* first = outputs[0].gpu_data;
+    if (gpu->forward(device_inputs, outputs, opt) || outputs[0].gpu_data != first)
+        return -1;
+
+    ncnn::Mat actual;
+    actual.create_like(outputs[0]);
+    if (actual.empty() || cudaMemcpy2D(actual.data, actual.cstep * sizeof(float),
+                                       outputs[0].gpu_data, outputs[0].cstep * sizeof(float),
+                                       (size_t)actual.w * actual.h * actual.d * sizeof(float), actual.c,
+                                       cudaMemcpyDeviceToHost) != cudaSuccess)
+        return -1;
+
+    return CompareMat(expected[0], actual, 0.f);
+}
+
+static int test_concat_cuda_pool()
+{
+    ncnn::CudaAllocator* pool = ncnn::CudaAllocator::get_device_pool(0);
+    if (!pool)
+    {
+        fprintf(stderr, "Concat CUDA pool unavailable on device 0\n");
+        return 0;
+    }
+
+    const int ret = test_concat_cuda_pool({RandomMat(3), RandomMat(7)}, 0, pool)
+                    || test_concat_cuda_pool({RandomMat(5, 3), RandomMat(7, 3)}, 1, pool)
+                    || test_concat_cuda_pool({RandomMat(4, 1, 3), RandomMat(4, 1, 5)}, 0, pool)
+                    || test_concat_cuda_pool({RandomMat(3, 2, 1, 3), RandomMat(3, 2, 2, 3)}, 1, pool);
+    fprintf(stderr, "Concat CUDA blob pool, output reuse and exact CPU comparison: %s\n", ret ? "FAIL" : "PASS");
+    return ret;
+}
+#endif // NCNN_CUDA
+
 int main()
 {
     SRAND(7767517);
@@ -319,5 +391,12 @@ int main()
            || test_concat_7()
            || test_concat_8()
            || test_concat_9()
-           || test_concat_yolov8n();
+           || test_concat_yolov8n()
+           || test_concat_nanodet()
+           || test_concat({RandomMat(5, 3, 1), RandomMat(5, 3, 2), RandomMat(5, 3, 3),
+                           RandomMat(5, 3, 4), RandomMat(5, 3, 5)}, -3)
+#if NCNN_CUDA
+           || test_concat_cuda_pool()
+#endif
+        ;
 }
