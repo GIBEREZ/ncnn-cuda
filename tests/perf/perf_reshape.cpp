@@ -19,5 +19,8 @@ int main()
     perf_reshape_to_height(PerfMat(40, 40, 144), 144, "medium");
     perf_reshape_to_height(PerfMat(80, 80, 144), 144, "yolov8n");
     perf_reshape_to_height(PerfMat(160, 160, 144), 144, "large");
+    ncnn::ParamDict pd;
+    pd.set(0, -1);
+    perf_layer("Reshape", pd, std::vector<ncnn::Mat>(), PerfMat(960), "outw=-1 case=mobilenet_v3_783");
     return 0;
 }

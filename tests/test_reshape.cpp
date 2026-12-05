@@ -216,6 +216,60 @@ static int test_reshape_9()
 }
 
 #if NCNN_CUDA
+static int test_reshape_cuda_vector(const ncnn::Mat& input, bool expect_view)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, -1);
+    ncnn::Option opt;
+    std::unique_ptr<ncnn::Layer> cpu(ncnn::create_layer_naive(ncnn::LayerType::Reshape));
+    std::unique_ptr<ncnn::Layer> gpu(ncnn::create_layer_cuda(ncnn::LayerType::Reshape));
+    ncnn::Mat ref;
+    if (!cpu || cpu->load_param(pd) || cpu->forward(input, ref, opt) || ref.empty()
+            || !gpu || !gpu->support_cuda || gpu->load_param(pd))
+        return -1;
+
+    opt.use_cuda = true;
+    std::vector<ncnn::CudaMat> inputs(1, ncnn::CudaMat(input));
+    std::vector<ncnn::CudaMat> outputs(1);
+    ncnn::CudaMat first;
+    ncnn::Mat got(ref.w);
+    const size_t bytes = ref.w * sizeof(float);
+    for (int pass = 0; pass < 2; pass++)
+    {
+        int ret = pass == 0 ? gpu->forward(inputs[0], outputs[0], opt) : gpu->forward(inputs, outputs, opt);
+        if (ret != 0)
+            return -1;
+
+        // Inspect the device tensor before a host download can recreate its unused axes.
+        const ncnn::CudaMat& out = outputs[0];
+        if (out.dims != ref.dims || out.w != ref.w || out.h != ref.h || out.d != ref.d || out.c != ref.c)
+        {
+            fprintf(stderr, "Reshape to vector input=(%d,%d,%d,%d) expected dims,w,h,d,c=%d,%d,%d,%d,%d got %d,%d,%d,%d,%d\n",
+                    input.w, input.h, input.d, input.c, ref.dims, ref.w, ref.h, ref.d, ref.c,
+                    out.dims, out.w, out.h, out.d, out.c);
+            return -1;
+        }
+        if (out.empty() || !out.gpu_data || (out.gpu_data == inputs[0].gpu_data) != expect_view)
+            return -1;
+        if (pass == 1 && out.gpu_data != first.gpu_data)
+        {
+            fprintf(stderr, "Reshape to vector failed to reuse %d-element output\n", ref.w);
+            return -1;
+        }
+        if (ncnn::cudaMemcpy(got.data, out.gpu_data, bytes, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess || CompareMat(ref, got, 0.f))
+            return -1;
+
+        if (pass == 0)
+        {
+            // Keep the allocation live and require the copy path to refill it on reuse.
+            first = out;
+            if (!expect_view && ncnn::cudaMemset(first.gpu_data, 0, bytes) != ncnn::cudaSuccess)
+                return -1;
+        }
+    }
+    return 0;
+}
+
 static int test_reshape_cuda_view_lifetime()
 {
     ncnn::Mat a(80, 80, 144);
@@ -348,6 +402,9 @@ int main()
            || test_reshape_10()
 #if NCNN_CUDA
            || test_reshape_cuda_view_lifetime()
+           || test_reshape_cuda_vector(RandomMat(960), true)
+           || test_reshape_cuda_vector(RandomMat(1), true)
+           || test_reshape_cuda_vector(RandomMat(3, 5, 64), false)
 #endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_reshape_load_param()
