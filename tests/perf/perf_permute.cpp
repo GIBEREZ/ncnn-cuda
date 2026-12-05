@@ -189,6 +189,15 @@ static int perf_permute_run(int argc, char** argv)
     if (!packed_only)
     {
         perf_permute(PerfMat(1024, 1024), 1);
+        // NanoDet-m detection heads and transpose tile boundaries.
+        perf_permute(PerfMat(1600, 80), 1);
+        perf_permute(PerfMat(1600, 32), 1);
+        perf_permute(PerfMat(400, 80), 1);
+        perf_permute(PerfMat(400, 32), 1);
+        perf_permute(PerfMat(100, 80), 1);
+        perf_permute(PerfMat(100, 32), 1);
+        perf_permute(PerfMat(1, 1), 1);
+        perf_permute(PerfMat(33, 31), 1);
         for (int order = 0; order < 6; order++)
         {
             perf_permute(PerfMat(256, 256, 32), order);

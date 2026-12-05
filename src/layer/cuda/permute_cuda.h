@@ -6,20 +6,21 @@
 
 #include "permute.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
+    int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type);
 
-class Permute_cuda : public Permute
-{
-public:
-    Permute_cuda();
+    class Permute_cuda : public Permute
+    {
+    public:
+        Permute_cuda();
 
-    using Permute::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-
-private:
-    int forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) const;
-};
-
+        using Layer::forward;
+        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+    };
 } // namespace ncnn
+
+#endif // NCNN_CUDA
 
 #endif // NCNN_PERMUTE_CUDA_H

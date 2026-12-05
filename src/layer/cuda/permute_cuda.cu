@@ -3,9 +3,48 @@
 
 #include "permute_cuda.h"
 
+#if NCNN_CUDA
+
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+// A warp reads one contiguous input row and writes one contiguous output row.
+__global__ void permute_2d_transpose_kernel(const float* __restrict__ bottom, float* __restrict__ top,
+                                            int w, int h, unsigned int tiles_x)
+{
+    __shared__ float tile[32][33];
+    const int tile_x = (blockIdx.x % tiles_x) * 32;
+    const int tile_y = (blockIdx.x / tiles_x) * 32;
+    const int x = tile_x + threadIdx.x;
+    const int y = tile_y + threadIdx.y;
+#pragma unroll
+    for (int i = 0; i < 32; i += 8)
+    {
+        if (x < w && y + i < h)
+            tile[threadIdx.y + i][threadIdx.x] = bottom[(size_t)(y + i) * w + x];
+    }
+    __syncthreads();
+
+    const int out_x = tile_y + threadIdx.x;
+    const int out_y = tile_x + threadIdx.y;
+#pragma unroll
+    for (int i = 0; i < 32; i += 8)
+    {
+        if (out_x < h && out_y + i < w)
+            top[(size_t)(out_y + i) * h + out_x] = tile[threadIdx.x][threadIdx.y + i];
+    }
+}
+
+static int check_permute_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess)
+        return 0;
+
+    NCNN_LOGE("  *  CUDA Permute forward error: kernel launch failed: %s", cudaGetErrorString(err));
+    return -1;
+}
 
 template<int DIMS, int ORDER>
 __global__ void permute_direct_kernel(const float* __restrict__ bottom,
@@ -315,16 +354,21 @@ static int launch_permute_direct(const CudaMat& bottom_blob, CudaMat& top_blob)
         top_blob.c,
         top_blob.cstep);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return check_permute_launch();
 }
 
-int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) const
+int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
 {
     const int dims = bottom_blob.dims;
 
     if (dims == 2)
     {
-        return launch_permute_direct<2, 1>(bottom_blob, top_blob);
+        const unsigned int tiles_x = ((unsigned int)bottom_blob.w + 31) / 32;
+        const unsigned int tiles_y = ((unsigned int)bottom_blob.h + 31) / 32;
+        permute_2d_transpose_kernel<<<tiles_x * tiles_y, dim3(32, 8)>>>(
+            static_cast<const float*>(bottom_blob.gpu_data), static_cast<float*>(top_blob.gpu_data),
+            bottom_blob.w, bottom_blob.h, tiles_x);
+        return check_permute_launch();
     }
 
     if (dims == 3)
@@ -344,7 +388,7 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
                 bottom_blob.cstep,
                 top_blob.cstep);
 
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return check_permute_launch();
         }
 
         if (order_type == 4)
@@ -363,7 +407,7 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
                 bottom_blob.cstep,
                 top_blob.cstep);
 
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return check_permute_launch();
         }
 
         if (order_type == 5 && bottom_blob.c % 4 == 0 && bottom_blob.w >= 8 && bottom_blob.w % 4 == 0)
@@ -382,7 +426,7 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
                 bottom_blob.cstep,
                 top_blob.cstep);
 
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return check_permute_launch();
         }
 
         if (order_type == 5 && bottom_blob.w <= 128)
@@ -401,7 +445,7 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
                 bottom_blob.cstep,
                 top_blob.cstep);
 
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return check_permute_launch();
         }
 
         switch (order_type)
@@ -432,7 +476,7 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
                 bottom_blob.cstep,
                 top_blob.cstep);
 
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return check_permute_launch();
         }
 
         switch (order_type)
@@ -467,3 +511,5 @@ int Permute_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) co
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA
