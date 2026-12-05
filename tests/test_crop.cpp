@@ -262,6 +262,25 @@ static ncnn::Mat param_int_array(int size, int value)
     return m;
 }
 
+static int test_channel_halves(int size, int channels)
+{
+    const ncnn::Mat input = RandomMat(size, size, channels);
+    const int half = channels / 2;
+    for (int start = 0; start < channels; start += half)
+    {
+        ncnn::ParamDict pd;
+        pd.set(9, param_int_array(1, start));
+        pd.set(10, param_int_array(1, start + half));
+        pd.set(11, param_int_array(1, 0));
+        if (test_layer("Crop", pd, std::vector<ncnn::Mat>(), input, 0.001))
+        {
+            fprintf(stderr, "Crop channel slice failed size=%d channels=%d start=%d\n", size, channels, start);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 #if NCNN_VALIDATION
 static int test_crop_load_param()
 {
@@ -304,6 +323,14 @@ int main()
     SRAND(776757);
 
     return 0
+           || test_channel_halves(40, 116)
+           || test_channel_halves(20, 232)
+           || test_channel_halves(10, 464)
+           || test_channel_halves(3, 6)
+           || test_crop(RandomMat(1, 1, 2), 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0)
+           || test_crop(RandomMat(7, 7, 9), 0, 1, 0, 2, 7, 3, 1, 7, 0, 0, 0, 0)
+           || test_crop(RandomMat(7, 7, 5, 9), 0, 0, 2, 2, 7, 7, 3, 7, 0, 0, 0, 0)
+           || test_crop(RandomMat(7, 7, 5, 9), 0, 2, 1, 2, 7, 3, 3, 7, 0, 0, 0, 0)
            || test_crop_0(RandomMat(112))
            || test_crop_0(RandomMat(126))
            || test_crop_0(RandomMat(127))

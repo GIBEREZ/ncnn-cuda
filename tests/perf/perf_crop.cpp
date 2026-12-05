@@ -33,6 +33,25 @@ static void perf_crop_expression(const std::vector<ncnn::Mat>& inputs, const cha
                "starts=%s ends=%s axes=%s %s", starts_expr, ends_expr, axes_expr, label);
 }
 
+static void perf_channel_halves(int size, int channels)
+{
+    const ncnn::Mat input = PerfMat(size, size, channels);
+    const int half = channels / 2;
+    for (int start = 0; start < channels; start += half)
+    {
+        ncnn::Mat starts(1), ends(1), axes(1);
+        ((int*)starts)[0] = start;
+        ((int*)ends)[0] = start + half;
+        ((int*)axes)[0] = 0;
+        ncnn::ParamDict pd;
+        pd.set(9, starts);
+        pd.set(10, ends);
+        pd.set(11, axes);
+        perf_layer("Crop", pd, std::vector<ncnn::Mat>(), input,
+                   "axis=0 start=%d end=%d NanoDet-m", start, start + half);
+    }
+}
+
 int main()
 {
     {
@@ -54,6 +73,13 @@ int main()
     perf_crop_static(PerfMat(96, 96, 64), 8, 4, 0, 5, 80, 88, 1, 48, "3d channels and rows");
     perf_crop_static(PerfMat(32, 32, 16, 24), 3, 5, 2, 4, 27, 25, 11, 18, "4d all axes");
     perf_crop_static(PerfMat(1048576), 13, 0, 0, 0, 1048551, 1, 1, 1, "1d");
+
+    perf_channel_halves(40, 116);
+    perf_channel_halves(20, 232);
+    perf_channel_halves(10, 464);
+    perf_crop_static(PerfMat(7, 7, 9), 0, 1, 0, 2, 7, 3, 1, 7, "3d strided rows");
+    perf_crop_static(PerfMat(7, 7, 5, 9), 0, 0, 2, 2, 7, 7, 3, 7, "4d strided depth");
+    perf_crop_static(PerfMat(7, 7, 5, 9), 0, 2, 1, 2, 7, 3, 3, 7, "4d strided rows");
 
     return 0;
 }

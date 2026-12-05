@@ -10,20 +10,20 @@
 
 namespace ncnn {
 
-int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset);
+    int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset);
 
-class Crop_cuda : public Crop
-{
-public:
-    Crop_cuda();
+    class Crop_cuda : public Crop
+    {
+    public:
+        Crop_cuda();
 
-    using Crop::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        using Layer::forward;
+        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
 
-private:
-    int forward_crop(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc) const;
-};
+    private:
+        int forward_crop(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaAllocator* allocator) const;
+    };
 
 } // namespace ncnn
 
