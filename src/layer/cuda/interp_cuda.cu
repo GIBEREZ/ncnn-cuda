@@ -9,42 +9,6 @@
 
 namespace ncnn {
 
-static bool interp_output_matches(const CudaMat& blob, int dims, int w, int h, int c, size_t elemsize)
-{
-    return !blob.empty() && blob.dims == dims && blob.w == w && blob.h == h && blob.c == c
-           && blob.elemsize == elemsize;
-}
-
-static int interp_ensure_output_2d(const CudaMat& bottom_blob, CudaMat& top_blob, int w, int h)
-{
-    if (interp_output_matches(top_blob, 2, w, h, 1, bottom_blob.elemsize)
-        && top_blob.gpu_data != bottom_blob.gpu_data)
-        return 0;
-
-    CudaMat output;
-    output.create(w, h, bottom_blob.elemsize);
-    if (output.empty())
-        return -100;
-
-    top_blob = output;
-    return 0;
-}
-
-static int interp_ensure_output_3d(const CudaMat& bottom_blob, CudaMat& top_blob, int w, int h, int c)
-{
-    if (interp_output_matches(top_blob, 3, w, h, c, bottom_blob.elemsize)
-        && top_blob.gpu_data != bottom_blob.gpu_data)
-        return 0;
-
-    CudaMat output;
-    output.create(w, h, c, bottom_blob.elemsize);
-    if (output.empty())
-        return -100;
-
-    top_blob = output;
-    return 0;
-}
-
 __global__ void interp_fill_vec_kernel(const float* bottom, float* top, int outw, int outh, size_t top_cstep)
 {
     const int q = blockIdx.y;
@@ -254,79 +218,27 @@ __global__ void interp_bicubic_kernel(const float* bottom, float* top,
     top[(size_t)q * top_cstep + (size_t)oy * outw + ox] = v;
 }
 
-static float interp_compute_scale(int src, int dst, float user_scale, bool explicit_size, int resize_type, int align_corner)
+int interp_cuda_forward(const CudaMat& bottom_blob, CudaMat& top_blob, int resize_type,
+                        float scale_x, float scale_y, int align_corner)
 {
-    float scale = explicit_size ? src / (float)dst : 1.f / user_scale;
-
-    if (resize_type == 2 && src == dst)
-        scale = 1.f;
-    if (align_corner)
-        scale = dst > 1 ? (src - 1) / (float)(dst - 1) : 0.f;
-
-    return scale;
-}
-
-int Interp_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int outw, int outh) const
-{
-    if (bottom_blob.empty() || bottom_blob.gpu_data == 0 || bottom_blob.elemsize != sizeof(float))
-        return -100;
-    if (outw <= 0 || outh <= 0)
-        return -100;
-
     const int dims = bottom_blob.dims;
     const int w = bottom_blob.w;
     const int h = bottom_blob.h;
-
-    if (dims == 1)
-    {
-        if (bottom_blob.c != 1)
-            return -100;
-
-        CudaMat output;
-        output.create(outw, outh, w, sizeof(float));
-        if (output.empty())
-            return -100;
-
-        const dim3 block(256);
-        const dim3 grid((outw * outh + block.x - 1) / block.x, w);
-        interp_fill_vec_kernel<<<grid, block>>>(
-            static_cast<const float*>(bottom_blob.gpu_data),
-            static_cast<float*>(output.gpu_data),
-            outw, outh, output.cstep);
-        if (cudaGetLastError() != cudaSuccess)
-            return -1;
-
-        top_blob = output;
-        return 0;
-    }
-
-    if (dims != 2 && dims != 3)
-        return -100;
-
-    if (is_identity_resize(w, h, outw, outh, dims))
-    {
-        top_blob = bottom_blob;
-        return 0;
-    }
-
-    const int output_h = dims == 2 ? h : outh;
-    const int channels = dims == 2 ? 1 : bottom_blob.c;
-    int ret;
-    if (dims == 2)
-        ret = interp_ensure_output_2d(bottom_blob, top_blob, outw, output_h);
-    else
-        ret = interp_ensure_output_3d(bottom_blob, top_blob, outw, output_h, channels);
-    if (ret != 0)
-        return ret;
-
-    const bool explicit_x = output_width || dynamic_target_size || !size_expr.empty();
-    const bool explicit_y = output_height || dynamic_target_size || !size_expr.empty();
+    const int outw = top_blob.w;
+    const int output_h = top_blob.h;
+    const int channels = top_blob.c;
     const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
     float* top = static_cast<float*>(top_blob.gpu_data);
 
-    if (resize_type == 1)
+    if (dims == 1)
     {
-        if (dims == 3 && outw == w * 2 && output_h == h * 2)
+        const dim3 block(256);
+        const dim3 grid((outw * output_h + block.x - 1) / block.x, w);
+        interp_fill_vec_kernel<<<grid, block>>>(bottom, top, outw, output_h, top_blob.cstep);
+    }
+    else if (resize_type == 1)
+    {
+        if (dims == 3 && scale_x == 0.5f && scale_y == 0.5f && outw == 2LL * w && output_h == 2LL * h)
         {
             const dim3 block(256);
             const dim3 grid((w * h + block.x - 1) / block.x, channels);
@@ -335,9 +247,7 @@ int Interp_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int
         }
         else
         {
-            const float scale_x = explicit_x ? w / (float)outw : 1.f / width_scale;
-            const float scale_y = dims == 2 ? 1.f : (explicit_y ? h / (float)output_h : 1.f / height_scale);
-            const dim3 block(32, 8);
+            const dim3 block(32);
             const dim3 grid((outw + block.x - 1) / block.x, output_h, channels);
             interp_nearest_kernel<<<grid, block>>>(
                 bottom, top, w, h, outw, output_h, bottom_blob.cstep, top_blob.cstep,
@@ -346,8 +256,6 @@ int Interp_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int
     }
     else if (resize_type == 2)
     {
-        const float scale_x = interp_compute_scale(w, outw, width_scale, explicit_x, resize_type, align_corner);
-        const float scale_y = dims == 2 ? 1.f : interp_compute_scale(h, output_h, height_scale, explicit_y, resize_type, align_corner);
         const dim3 block(256);
         const dim3 grid((outw * output_h + block.x - 1) / block.x, channels);
         interp_bilinear_kernel<<<grid, block>>>(
@@ -356,8 +264,6 @@ int Interp_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int
     }
     else if (resize_type == 3)
     {
-        const float scale_x = interp_compute_scale(w, outw, width_scale, explicit_x, resize_type, align_corner);
-        const float scale_y = dims == 2 ? 1.f : interp_compute_scale(h, output_h, height_scale, explicit_y, resize_type, align_corner);
         const dim3 block(256);
         const dim3 grid((outw * output_h + block.x - 1) / block.x, channels);
         interp_bicubic_kernel<<<grid, block>>>(
@@ -369,7 +275,7 @@ int Interp_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int
         return -1;
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return static_cast<int>(cudaGetLastError());
 }
 
 } // namespace ncnn
