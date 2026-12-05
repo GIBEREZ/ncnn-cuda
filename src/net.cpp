@@ -262,7 +262,7 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std:
             if (blob_CudaMats[bottom_blob_index].dims == 0 && blob_mats[bottom_blob_index].dims != 0)
             {
                 NCNN_LOGE("  *  upload blob[%d] CPU->GPU", bottom_blob_index);
-                blob_CudaMats[bottom_blob_index] = CudaMat(blob_mats[bottom_blob_index]);
+                blob_CudaMats[bottom_blob_index] = CudaMat(blob_mats[bottom_blob_index], opt.blob_cudaallocator);
                 if (blob_CudaMats[bottom_blob_index].empty())
                     return -100;
                 if (opt.lightmode)
@@ -296,7 +296,7 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std:
     for (size_t i = 0; i < layer->tops.size(); i++)
     {
         int top_blob_index = layer->tops[i];
-        blob_CudaMats[top_blob_index] = CudaMat(blob_mats[top_blob_index]);
+        blob_CudaMats[top_blob_index] = CudaMat(blob_mats[top_blob_index], opt.blob_cudaallocator);
         if (!blob_mats[top_blob_index].empty() && blob_CudaMats[top_blob_index].empty())
             return -100;
     }
@@ -1036,16 +1036,16 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<Mat>& blob_mats
 
 #if NCNN_CUDA
 #include "cuda_runtime_api.h"
-static int clone_cuda_blob(const CudaMat& src, CudaMat& dst)
+static int clone_cuda_blob(const CudaMat& src, CudaMat& dst, CudaAllocator* allocator)
 {
-    dst.create_like(src);
+    dst.create_like(src, allocator);
     if (dst.empty())
         return -100;
 
     const size_t channel_bytes = (size_t)src.w * src.h * src.d * src.elemsize;
-    const cudaError_t ret = cudaMemcpy2D(dst.gpu_data, dst.cstep * dst.elemsize,
-                                         src.gpu_data, src.cstep * src.elemsize,
-                                         channel_bytes, src.c, cudaMemcpyDeviceToDevice);
+    const cudaError_t ret = cudaMemcpy2DAsync(dst.gpu_data, dst.cstep * dst.elemsize,
+                                             src.gpu_data, src.cstep * src.elemsize,
+                                             channel_bytes, src.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
     if (ret != cudaSuccess)
     {
         NCNN_LOGE("CUDA in-place input copy failed: %s", cudaGetErrorString(ret));
@@ -1073,7 +1073,7 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
             // deep copy for inplace forward if data is shared
             if (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1)
             {
-                int ret = clone_cuda_blob(bottom_blob_ref, bottom_blob);
+                int ret = clone_cuda_blob(bottom_blob_ref, bottom_blob, opt.blob_cudaallocator);
                 if (ret != 0)
                     return ret;
             }
@@ -1123,7 +1123,7 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
                 // deep copy for inplace forward if data is shared
                 if (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1)
                 {
-                    int ret = clone_cuda_blob(bottom_blob_ref, bottom_blobs[i]);
+                    int ret = clone_cuda_blob(bottom_blob_ref, bottom_blobs[i], opt.blob_cudaallocator);
                     if (ret != 0)
                         return ret;
                 }
@@ -1872,6 +1872,33 @@ int Net::load_param(const DataReader& dr)
         if (!opt.use_fp16_storage) opt.use_fp16_arithmetic = false;
     }
 #endif // NCNN_VULKAN
+
+#if NCNN_CUDA
+    if (opt.use_cuda)
+    {
+        cudaDeviceProp properties;
+        const cudaError_t ret = get_cuda_device_properties(0, properties);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("CUDA device 0 unavailable (%s), falling back to CPU", cudaGetErrorString(ret));
+            opt.use_cuda = false;
+        }
+        else
+        {
+            // CUDA currently supports only pack1 for FP16 and INT8 storage.
+            opt.use_fp16_packed = false;
+            opt.use_int8_packed = false;
+
+            if (!cuda_support_fp16_storage(properties)) opt.use_fp16_storage = false;
+            if (!cuda_support_fp16_arithmetic(properties)) opt.use_fp16_arithmetic = false;
+            if (!cuda_support_int8_storage(properties)) opt.use_int8_storage = false;
+            if (!cuda_support_int8_arithmetic(properties)) opt.use_int8_arithmetic = false;
+
+            if (!opt.use_fp16_packed && !opt.use_fp16_storage) opt.use_fp16_arithmetic = false;
+            if (!opt.use_int8_packed && !opt.use_int8_storage) opt.use_int8_arithmetic = false;
+        }
+    }
+#endif // NCNN_CUDA
 
     ParamDict pd;
 
@@ -3617,7 +3644,13 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
         {
             d->opt.use_vulkan_compute = false;
         }
-        CudaCompute CUDA(0);
+        const int device_index = 0;
+        CudaCompute CUDA(device_index);
+        if (!d->opt.blob_cudaallocator && d->opt.use_local_pool_allocator)
+            d->opt.blob_cudaallocator = CudaAllocator::get_device_pool(device_index);
+        if (!d->opt.workspace_cudaallocator)
+            d->opt.workspace_cudaallocator = d->opt.blob_cudaallocator;
+
         CudaMat gpu_mat;
         ret = extract(blob_index, gpu_mat, CUDA);
         if (ret == 0)
