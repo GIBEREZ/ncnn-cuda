@@ -7,6 +7,10 @@
 
 #include <limits.h>
 
+#if NCNN_CUDA
+#include <memory>
+#endif
+
 static void print_float_array(const ncnn::Mat& a)
 {
     fprintf(stderr, "[");
@@ -401,6 +405,106 @@ static int test_eltwise_load_param_type()
 }
 #endif // NCNN_VALIDATION
 
+static int test_eltwise_residuals()
+{
+    for (int stage = 0; stage < 4; stage++)
+    {
+        const int size = 56 >> stage;
+        const int channels = 64 << stage;
+        std::vector<ncnn::Mat> inputs(2);
+        inputs[0] = RandomMat(size, size, channels);
+        inputs[1] = RandomMat(size, size, channels);
+        if (test_eltwise(inputs, 1, ncnn::Mat()))
+            return -1;
+    }
+
+    return 0;
+}
+
+static int test_eltwise_boundaries()
+{
+    std::vector<ncnn::Mat> inputs(9);
+    for (size_t i = 0; i < inputs.size(); i++)
+        inputs[i] = RandomMat(1);
+
+    std::vector<ncnn::Mat> narrow(3);
+    for (size_t i = 0; i < narrow.size(); i++)
+        narrow[i] = RandomMat(1, 1, 65536);
+
+    return test_eltwise(narrow, 1, RandomMat(3))
+           || test_eltwise(inputs, 0, ncnn::Mat())
+           || test_eltwise(inputs, 1, RandomMat(9))
+           || test_eltwise(inputs, 2, ncnn::Mat());
+}
+
+#if NCNN_CUDA
+static int test_eltwise_cuda_pool()
+{
+    int device = 0;
+    if (ncnn::cudaGetDevice(&device) != ncnn::cudaSuccess)
+        return -1;
+    int supported = 0;
+#if CUDART_VERSION >= 11020
+    if (ncnn::cudaDeviceGetAttribute(&supported, ncnn::cudaDevAttrMemoryPoolsSupported, device) != ncnn::cudaSuccess)
+        return -1;
+#endif
+    if (!supported)
+        return 0;
+
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(device);
+    if (!opt.blob_cudaallocator)
+        return -1;
+
+    std::unique_ptr<ncnn::Layer> layer(ncnn::create_layer_cuda(ncnn::LayerType::Eltwise));
+    ncnn::ParamDict pd;
+    pd.set(0, 1);
+    if (!layer || !layer->support_cuda || layer->load_param(pd))
+        return -1;
+
+    std::vector<ncnn::Mat> inputs(2);
+    inputs[0] = RandomMat(7, 7, 512);
+    inputs[1] = RandomMat(7, 7, 512);
+    std::vector<ncnn::Mat> reference;
+    if (test_layer_naive(ncnn::LayerType::Eltwise, pd, std::vector<ncnn::Mat>(), inputs, 1, reference, 0))
+        return -1;
+
+    std::vector<ncnn::CudaMat> device_inputs;
+    for (size_t i = 0; i < inputs.size(); i++)
+        device_inputs.emplace_back(inputs[i], opt.blob_cudaallocator);
+
+    std::vector<ncnn::CudaMat> outputs(1);
+    for (int pass = 0; pass < 4; pass++)
+    {
+        // Exercise fresh output, input alias, different allocator, then reuse.
+        if (pass == 1)
+            outputs[0] = device_inputs[1];
+        if (pass == 2)
+            outputs[0].create_like(device_inputs[0]);
+
+        void* previous = outputs[0].gpu_data;
+        if (layer->forward(device_inputs, outputs, opt))
+            return -1;
+
+        const ncnn::CudaMat& out = outputs[0];
+        if (out.empty() || out.allocator != opt.blob_cudaallocator || out.gpu_data == device_inputs[0].gpu_data
+                || out.gpu_data == device_inputs[1].gpu_data || (pass == 3 && out.gpu_data != previous))
+            return -1;
+
+        ncnn::Mat actual;
+        actual.create_like(reference[0]);
+        if (ncnn::cudaMemcpy2D(actual.data, actual.cstep * actual.elemsize, out.gpu_data, out.cstep * out.elemsize,
+                               out.w * out.h * out.elemsize, out.c, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess
+                || CompareMat(reference[0], actual))
+            return -1;
+    }
+
+    return 0;
+}
+#endif // NCNN_CUDA
+
+
 int main()
 {
     SRAND(7767517);
@@ -419,6 +523,11 @@ int main()
            || test_eltwise_10()
            || test_eltwise_11()
            || test_eltwise_12()
+           || test_eltwise_residuals()
+           || test_eltwise_boundaries()
+#if NCNN_CUDA
+           || test_eltwise_cuda_pool()
+#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_eltwise_load_param()
            || test_eltwise_load_param_type()

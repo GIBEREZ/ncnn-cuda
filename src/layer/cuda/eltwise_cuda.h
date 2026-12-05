@@ -6,19 +6,21 @@
 
 #include "eltwise.h"
 
+#if NCNN_CUDA
 namespace ncnn {
 
-int eltwise_cuda(const std::vector<CudaMat>& bottom_blobs, CudaMat& top_blob, int op_type, const Mat& coeffs);
+    int eltwise_cuda(const std::vector<CudaMat>& bottom_blobs, CudaMat& top_blob, int op_type, const Mat& coeffs, CudaAllocator* allocator);
 
-class Eltwise_cuda : public Eltwise
-{
-public:
-    Eltwise_cuda();
+    class Eltwise_cuda : public Eltwise
+    {
+    public:
+        Eltwise_cuda();
 
-    using Eltwise::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
-};
+        using Layer::forward;
+        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+    };
 
 } // namespace ncnn
+#endif // NCNN_CUDA
 
 #endif // NCNN_ELTWISE_CUDA_H

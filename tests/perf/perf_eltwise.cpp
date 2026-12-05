@@ -32,6 +32,9 @@ static void perf_eltwise(const char* op_name, int op_type, const std::vector<ncn
 int main()
 {
     perf_eltwise("SUM", 1, make_inputs(2, 56, 56, 64), ncnn::Mat());
+    perf_eltwise("SUM", 1, make_inputs(2, 28, 28, 128), ncnn::Mat());
+    perf_eltwise("SUM", 1, make_inputs(2, 14, 14, 256), ncnn::Mat());
+    perf_eltwise("SUM", 1, make_inputs(2, 7, 7, 512), ncnn::Mat());
     perf_eltwise("SUM", 1, make_inputs(2, 56, 56, 64), make_coefficients(2));
     perf_eltwise("PROD", 0, make_inputs(2, 28, 28, 128), ncnn::Mat());
     perf_eltwise("MAX", 2, make_inputs(2, 14, 14, 256), ncnn::Mat());
