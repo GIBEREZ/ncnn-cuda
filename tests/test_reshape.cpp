@@ -1,7 +1,5 @@
 // Copyright 2020 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
-//
-// CUDA implementation by GIBEREZ.
 
 #include "testutil.h"
 

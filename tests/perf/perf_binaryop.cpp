@@ -1,7 +1,5 @@
 // Copyright 2026 Tencent
 // SPDX-License-Identifier: BSD-3-Clause
-//
-// CUDA implementation by GIBEREZ.
 
 #include "platform.h"
 #if NCNN_CUDA
