@@ -5,6 +5,10 @@
 
 #include "layer_type.h"
 
+#if NCNN_CUDA
+#include <memory>
+#endif
+
 static int test_innerproduct(const ncnn::Mat& a, int outch, int bias)
 {
     ncnn::ParamDict pd;
@@ -590,6 +594,60 @@ static int test_innerproduct_load_param_binary()
 }
 #endif // NCNN_VALIDATION
 
+#if NCNN_CUDA
+static int test_innerproduct_resnet18()
+{
+    const int channels = 512;
+    const int outputs = 1000;
+    const ncnn::Mat input = RandomMat(1, 1, channels, -1.f, 1.f);
+    std::vector<ncnn::Mat> weights(2);
+    weights[0] = RandomMat(channels * outputs, -1.f, 1.f);
+    weights[1] = RandomMat(outputs, -1.f, 1.f);
+
+    ncnn::ParamDict pd;
+    pd.set(0, outputs);
+    pd.set(1, 1);
+    pd.set(2, channels * outputs);
+
+    ncnn::Mat reference;
+    const int type = ncnn::LayerType::InnerProduct;
+    if (test_layer_naive(type, pd, weights, input, reference, 0))
+        return -1;
+
+    std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(type));
+    ncnn::ModelBinFromMatArray model(weights.data());
+    if (!op || !op->support_cuda || op->load_param(pd) || op->load_model(model))
+        return -1;
+
+    ncnn::Option opt;
+    opt.use_cuda = true;
+    int device = 0;
+    if (ncnn::cudaGetDevice(&device) != ncnn::cudaSuccess)
+        return -1;
+    opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(device);
+    ncnn::CudaMat device_input(input);
+    ncnn::CudaMat device_output;
+    if (op->forward(device_input, device_output, opt) || device_output.dims != 1 || device_output.w != outputs
+        || device_output.allocator != opt.blob_cudaallocator)
+        return -1;
+
+    const void* first_output = device_output.gpu_data;
+    if (op->forward(device_input, device_output, opt) || device_output.gpu_data != first_output)
+        return -1;
+
+    ncnn::Mat output(outputs);
+    if (ncnn::cudaMemcpy(output.data, device_output.gpu_data, outputs * sizeof(float), ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess
+        || CompareMat(reference, output, 0.001f))
+        return -1;
+
+    float max_error = 0.f;
+    for (int i = 0; i < outputs; i++)
+        max_error = std::max(max_error, fabsf(output[i] - reference[i]));
+    fprintf(stderr, "ResNet18 fc1000 CPU/CUDA max absolute error = %.9g\n", max_error);
+    return 0;
+}
+#endif // NCNN_CUDA
+
 int main()
 {
     SRAND(7767517);
@@ -610,6 +668,9 @@ int main()
            || test_innerproduct_activation_params_text()
            || test_innerproduct_activation_params_binary()
            || test_innerproduct_8()
+#if NCNN_CUDA
+           || test_innerproduct_resnet18()
+#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_innerproduct_load_param()
            || test_innerproduct_load_param_text()

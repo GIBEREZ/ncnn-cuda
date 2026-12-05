@@ -6,31 +6,31 @@
 
 #include "layer.h"
 
-namespace ncnn
-{
+#if NCNN_CUDA
+namespace ncnn {
+    int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+                          int num_input, int activation_type, float param0, float param1);
 
-class InnerProduct_cuda : public Layer
-{
-public:
-    InnerProduct_cuda();
-    int load_param(const ParamDict& pd) override;
-    int load_model(const ModelBin& mb) override;
-    int upload_model(const Option& opt) override;
-    using Layer::forward;
-    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-    int InnerProduct_cuda_forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
+    class InnerProduct_cuda : public Layer
+    {
+    public:
+        InnerProduct_cuda();
+        int load_param(const ParamDict& pd) override;
+        int load_model(const ModelBin& mb) override;
 
-public:
-    CudaMat weight_blob;
-    CudaMat bias_blob;
+        using Layer::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
-    int num_output;
-    int bias_term;
-    int weight_data_size;
-    int activation_type;
-    Mat activation_params;
-};
-
+    private:
+        CudaMat weight_blob;
+        CudaMat bias_blob;
+        int num_output;
+        int bias_term;
+        int weight_data_size;
+        int activation_type;
+        Mat activation_params;
+    };
 } // namespace ncnn
+#endif // NCNN_CUDA
 
-#endif //NCNN_INNERPRODUCT_CUDA_H
+#endif // NCNN_INNERPRODUCT_CUDA_H
