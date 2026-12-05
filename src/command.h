@@ -12,6 +12,13 @@
 
 namespace ncnn {
     [[nodiscard]] std::vector<cudaDeviceProp> get_device_properties();
+    [[nodiscard]] cudaError_t get_cuda_device_properties(int device_index, cudaDeviceProp& properties);
+
+    [[nodiscard]] bool cuda_support_fp16_storage(const cudaDeviceProp& properties);
+    [[nodiscard]] bool cuda_support_fp16_arithmetic(const cudaDeviceProp& properties);
+    [[nodiscard]] bool cuda_support_int8_storage(const cudaDeviceProp& properties);
+    [[nodiscard]] bool cuda_support_int8_arithmetic(const cudaDeviceProp& properties);
+
     int printf_CudaMat_gpu_data(const CudaMat& input_blob);
     void get_CUDA_device_deviceInfo();
 

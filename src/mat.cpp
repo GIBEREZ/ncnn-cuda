@@ -1004,29 +1004,57 @@ CudaMat::CudaMat(int w, int h, int c, void* data, size_t elemsize) :
     cudaDeviceSynchronize();
 }
 
-CudaMat::CudaMat(int w, int h, int d, int c, void* data, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
+CudaMat::CudaMat(int w, int h, int d, int c, void* data, size_t elemsize)
+    : CudaMat(w, h, d, c, elemsize)
 {
-    create(w, h, d, c, elemsize);
-    cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-}
-
-CudaMat::CudaMat(const Mat& mat) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    this->create_like(mat);
     if (empty())
         return;
 
-    cudaError err = cudaMemcpy(gpu_data, mat.data, alloc_bytes, cudaMemcpyHostToDevice);
-    if (err != cudaSuccess)
+    cudaError_t ret = cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
+    if (ret == cudaSuccess)
+        ret = cudaDeviceSynchronize();
+    if (ret != cudaSuccess)
     {
-        NCNN_LOGE("===CudaMat::CudaMat(const Mat& mat) 维度%d, 拷贝数据=== cudaMemcpy failed: %s", dims, cudaGetErrorString(err));
+        NCNN_LOGE("CUDA 4D CudaMat upload failed: %s", cudaGetErrorString(ret));
         release();
-        return;
     }
-    cudaDeviceSynchronize();
+}
+
+CudaMat::CudaMat(const Mat& mat)
+    : CudaMat(mat, 0)
+{
+}
+
+CudaMat::CudaMat(const Mat& mat, CudaAllocator* _allocator)
+    : CudaMat()
+{
+    if (mat.empty())
+        return;
+
+    create_like(mat, _allocator);
+    if (empty())
+        return;
+
+    // Copy the common channel padding too; aliases expose the same storage.
+    cudaError_t ret;
+    if (mat.cstep == cstep)
+    {
+        ret = cudaMemcpy(gpu_data, mat.data, cstep * c * elemsize, cudaMemcpyHostToDevice);
+    }
+    else
+    {
+        const size_t copy_bytes = (mat.cstep < cstep ? mat.cstep : cstep) * elemsize;
+        ret = cudaMemcpy2D(gpu_data, cstep * elemsize, mat.data, mat.cstep * elemsize,
+                           copy_bytes, c, cudaMemcpyHostToDevice);
+    }
+    // The caller can release or overwrite the host tensor when the upload returns.
+    if (ret == cudaSuccess)
+        ret = cudaStreamSynchronize(cudaStreamLegacy);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("CUDA CudaMat upload failed: %s", cudaGetErrorString(ret));
+        release();
+    }
 }
 
 CudaMat::CudaMat(const CudaMat& other) :
@@ -1311,30 +1339,30 @@ void CudaMat::create(int w, int h, int d, int c, size_t elemsize, CudaAllocator*
         release();
 }
 
-void CudaMat::create_like(const Mat& mat)
+void CudaMat::create_like(const Mat& mat, CudaAllocator* _allocator)
 {
     int _dims = mat.dims;
     if (_dims == 1)
-        create(mat.w, mat.elemsize);
+        create(mat.w, mat.elemsize, _allocator);
     if (_dims == 2)
-        create(mat.w, mat.h, mat.elemsize);
+        create(mat.w, mat.h, mat.elemsize, _allocator);
     if (_dims == 3)
-        create(mat.w, mat.h, mat.c, mat.elemsize);
+        create(mat.w, mat.h, mat.c, mat.elemsize, _allocator);
     if (_dims == 4)
-        create(mat.w, mat.h, mat.d, mat.c, mat.elemsize);
+        create(mat.w, mat.h, mat.d, mat.c, mat.elemsize, _allocator);
 }
 
-void CudaMat::create_like(const CudaMat& cuda_mat)
+void CudaMat::create_like(const CudaMat& cuda_mat, CudaAllocator* _allocator)
 {
     int _dims = cuda_mat.dims;
     if (_dims == 1)
-        create(cuda_mat.w, cuda_mat.elemsize);
+        create(cuda_mat.w, cuda_mat.elemsize, _allocator);
     if (_dims == 2)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.elemsize);
+        create(cuda_mat.w, cuda_mat.h, cuda_mat.elemsize, _allocator);
     if (_dims == 3)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.c, cuda_mat.elemsize);
+        create(cuda_mat.w, cuda_mat.h, cuda_mat.c, cuda_mat.elemsize, _allocator);
     if (_dims == 4)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.d, cuda_mat.c, cuda_mat.elemsize);
+        create(cuda_mat.w, cuda_mat.h, cuda_mat.d, cuda_mat.c, cuda_mat.elemsize, _allocator);
 }
 
 CudaMat CudaMat::reshape(int w) const

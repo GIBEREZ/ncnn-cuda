@@ -8,6 +8,7 @@
 
 #if NCNN_CUDA
 #include "mat.h"
+#include <new>
 #endif // NCNN_CUDA
 
 #if __ANDROID_API__ >= 26
@@ -402,6 +403,34 @@ int CudaAllocator::create(int device, size_t retained_bytes)
     (void)retained_bytes;
     return -1;
 #endif
+}
+
+CudaAllocator* CudaAllocator::get_device_pool(int device)
+{
+    // Outputs can outlive their extractor and Net, including in static storage.
+    // CUDA reclaims these pools when the process exits.
+    struct DevicePools
+    {
+        Mutex lock;
+        std::list<std::pair<int, CudaAllocator*> > entries;
+    };
+    static DevicePools* const pools = new DevicePools;
+    MutexLockGuard guard(pools->lock);
+
+    for (std::list<std::pair<int, CudaAllocator*> >::const_iterator it = pools->entries.begin(); it != pools->entries.end(); ++it)
+    {
+        if (it->first == device)
+            return it->second;
+    }
+
+    CudaAllocator* allocator = new (std::nothrow) CudaAllocator;
+    if (allocator && allocator->create(device, 64u * 1024u * 1024u) != 0)
+    {
+        delete allocator;
+        allocator = 0;
+    }
+    pools->entries.push_back(std::make_pair(device, allocator));
+    return allocator;
 }
 
 void* CudaAllocator::fastMalloc(size_t size)

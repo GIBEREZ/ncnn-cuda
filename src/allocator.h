@@ -216,6 +216,9 @@ public:
     // Initialize once. retained_bytes is the CUDA pool release threshold.
     int create(int device_index, size_t retained_bytes = 0);
 
+    // Shared process-lifetime pool. Returns null when pools are unavailable.
+    static CudaAllocator* get_device_pool(int device_index);
+
     // Allocation and release are ordered on the device's legacy stream.
     // Work on other streams must be ordered against it before use and release.
     void* fastMalloc(size_t size);

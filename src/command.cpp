@@ -34,6 +34,37 @@ namespace ncnn {
         return CudaDevices;
     }
 
+    cudaError_t get_cuda_device_properties(int device_index, cudaDeviceProp& properties)
+    {
+        const cudaError_t status = cudaGetDeviceProperties(&properties, device_index);
+        if (status != cudaSuccess)
+            properties = {};
+        return status;
+    }
+
+    bool cuda_support_fp16_storage(const cudaDeviceProp& properties)
+    {
+        // Every CUDA device can store a pack1 FP16 value in two bytes.
+        return properties.major > 0;
+    }
+
+    bool cuda_support_fp16_arithmetic(const cudaDeviceProp& properties)
+    {
+        // Native FP16 arithmetic starts at SM 5.3.
+        return properties.major > 5 || (properties.major == 5 && properties.minor >= 3);
+    }
+
+    bool cuda_support_int8_storage(const cudaDeviceProp& properties)
+    {
+        return properties.major > 0;
+    }
+
+    bool cuda_support_int8_arithmetic(const cudaDeviceProp& properties)
+    {
+        // DP4A multiplies INT8 values and accumulates into INT32 on SM 6.1 and later.
+        return properties.major > 6 || (properties.major == 6 && properties.minor >= 1);
+    }
+
     int printf_CudaMat_gpu_data(const CudaMat& input_blob)
     {
         float* host_back = (float*)malloc(input_blob.w * input_blob.h * sizeof(float));

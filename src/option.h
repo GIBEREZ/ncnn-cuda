@@ -74,6 +74,20 @@ public:
     PipelineCache* pipeline_cache;
 #endif // NCNN_VULKAN
 
+#if NCNN_CUDA
+    // enable NVIDIA CUDA+CUDNN inference
+    bool use_cuda;
+
+    // Temporary CUDA blobs. An explicit allocator must outlive its tensors.
+    CudaAllocator* blob_cudaallocator;
+
+    // CUDA scratch used during one forward call.
+    CudaAllocator* workspace_cudaallocator;
+
+    // kv cache memory allocator
+    CudaAllocator* kvcache_cudaallocator;
+#endif
+
     // the time openmp threads busy-wait for more work before going to sleep
     // default value is 20ms to keep the cores enabled
     // without too much extra power consumption afterwards
@@ -166,14 +180,6 @@ public:
     bool use_int16_packed;
     bool use_int16_storage;
     bool use_reserved_11;
-
-#if NCNN_CUDA
-    // enable NVIDIA CUDA+CUDNN inference
-    bool use_cuda;
-
-    // kv cache memory allocator
-    CudaAllocator* kvcache_cudaallocator;
-#endif
 };
 
 } // namespace ncnn

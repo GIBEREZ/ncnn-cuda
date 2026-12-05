@@ -409,6 +409,7 @@ public:
     CudaMat(int w, int h, int d, int c, void* data, size_t elemsize);
 
     explicit CudaMat(const Mat& mat);
+    CudaMat(const Mat& mat, CudaAllocator* allocator);
 
     CudaMat(const CudaMat& other);
     CudaMat& CudaMat::operator=(const CudaMat& other);
@@ -423,8 +424,8 @@ public:
     void create(int w, int h, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     void create(int w, int h, int d, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     // Input a tensor and output a tensor of the same shape to GPU memory
-    void create_like(const Mat& mat);
-    void create_like(const CudaMat& cuda_mat);
+    void create_like(const Mat& mat, CudaAllocator* allocator = 0);
+    void create_like(const CudaMat& cuda_mat, CudaAllocator* allocator = 0);
     // Change shape (The returned result must be used)
     CudaMat reshape(int w) const;
     CudaMat reshape(int w, int h) const;
