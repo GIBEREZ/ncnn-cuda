@@ -7,6 +7,10 @@
 
 #include <limits.h>
 
+#if NCNN_CUDA
+#include <memory>
+#endif
+
 static int test_convolutiondepthwise(int w, int h, int c, int outch, int kernel, int dilation, int stride, int pad, int bias, int group, int activation_type, float epsilon = 0.001)
 {
     ncnn::Mat a = RandomMat(w, h, c);
@@ -598,6 +602,112 @@ static int test_rectangular_kernels()
     return 0;
 }
 
+#if NCNN_CUDA
+static int test_convolutiondepthwise_cuda_fp32()
+{
+    // Input side, channels, kernel, stride and fused activation.
+    const int cases[][5] = {
+        {112, 32, 3, 1, 0}, {56, 64, 3, 1, 0}, {28, 128, 3, 1, 0},
+        {14, 256, 3, 1, 0}, {7, 512, 3, 1, 0}, {56, 64, 5, 1, 0},
+        {80, 24, 3, 2, 0}, {80, 58, 3, 2, 0}, {40, 58, 3, 1, 0},
+        {40, 116, 3, 2, 0}, {20, 116, 3, 1, 0}, {20, 232, 3, 2, 0},
+        {10, 232, 3, 1, 0}, {40, 96, 3, 1, 2}, {20, 96, 3, 1, 2},
+        {10, 96, 3, 1, 2}, {1, 1, 3, 2, 2},
+    };
+    float max_abs_error = 0.f;
+    for (const auto& shape : cases)
+    {
+        const int w = shape[0], c = shape[1], k = shape[2];
+        ncnn::ParamDict pd;
+        pd.set(0, c);
+        pd.set(1, k);
+        pd.set(3, shape[3]);
+        pd.set(4, k / 2);
+        pd.set(5, 1);
+        pd.set(6, c * k * k);
+        pd.set(7, c);
+        pd.set(9, shape[4]);
+        ncnn::Mat params(1);
+        params[0] = 0.1f;
+        pd.set(10, params);
+
+        const ncnn::Mat a = RandomMat(w, w, c);
+        const std::vector<ncnn::Mat> weights = {RandomMat(c * k * k), RandomMat(c)};
+        ncnn::Mat expected, actual;
+        const int type = ncnn::LayerType::ConvolutionDepthWise;
+        if (test_layer_naive(type, pd, weights, a, expected, 0)
+            || test_layer_cuda(type, pd, weights, ncnn::Option(), a, actual, ncnn::Mat(), 0)
+            || CompareMat(expected, actual, 0.001f))
+        {
+            fprintf(stderr, "ConvolutionDepthWise FP32 failed w=%d c=%d k=%d stride=%d act=%d\n", w, c, k, shape[3], shape[4]);
+            return -1;
+        }
+        for (int q = 0; q < expected.c; q++)
+        {
+            const float* ref = expected.channel(q);
+            const float* gpu = actual.channel(q);
+            for (int i = 0; i < expected.w * expected.h; i++)
+            {
+                const float error = ref[i] > gpu[i] ? ref[i] - gpu[i] : gpu[i] - ref[i];
+                if (error > max_abs_error)
+                    max_abs_error = error;
+            }
+        }
+    }
+    fprintf(stderr, "ConvolutionDepthWise FP32 cases=%zu max_abs_error=%.9g\n", sizeof(cases) / sizeof(cases[0]), max_abs_error);
+    return 0;
+}
+
+static int test_convolutiondepthwise_cuda_allocator()
+{
+    const int type = ncnn::LayerType::ConvolutionDepthWise;
+    int device = 0;
+    if (ncnn::cudaGetDevice(&device) != ncnn::cudaSuccess)
+        return -1;
+    ncnn::Option opt;
+    opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(device);
+    for (int dynamic = 0; dynamic <= 1; dynamic++)
+    {
+        ncnn::ParamDict pd;
+        pd.set(0, 3);
+        pd.set(1, 3);
+        pd.set(4, 1);
+        pd.set(6, 27);
+        pd.set(7, 3);
+        pd.set(19, dynamic);
+        const ncnn::Mat a = RandomMat(9, 7, 3);
+        const ncnn::Mat weights = RandomMat(3, 3, 1, 3);
+        const ncnn::Mat flat = weights.reshape(27);
+        std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(type));
+        ncnn::ModelBinFromMatArray mb(&flat);
+        if (!op || op->load_param(pd) || !op->support_cuda || op->load_model(mb))
+            return -1;
+
+        const std::vector<ncnn::CudaMat> input = {ncnn::CudaMat(a), ncnn::CudaMat(weights)};
+        std::vector<ncnn::CudaMat> output(1);
+        void* first = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            const int ret = dynamic ? op->forward(input, output, opt) : op->forward(input[0], output[0], opt);
+            if (ret || output[0].empty() || output[0].allocator != opt.blob_cudaallocator || (i && first != output[0].gpu_data))
+                return -1;
+            first = output[0].gpu_data;
+        }
+
+        ncnn::Mat actual(9, 7, 3);
+        if (output[0].w != actual.w || output[0].h != actual.h || output[0].c != actual.c || output[0].cstep != actual.cstep
+            || ncnn::cudaMemcpy(actual.data, output[0].gpu_data, actual.total() * sizeof(float), ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess)
+            return -1;
+        pd.set(19, 0);
+        ncnn::Mat expected;
+        if (test_layer_naive(type, pd, {flat}, a, expected, 0) || CompareMat(expected, actual, 0.001f))
+            return -1;
+    }
+    fprintf(stderr, "ConvolutionDepthWise output reuse passed (pool=%d)\n", opt.blob_cudaallocator != 0);
+    return 0;
+}
+#endif // NCNN_CUDA
+
 int main()
 {
     SRAND(7767517);
@@ -615,5 +725,9 @@ int main()
            || test_convolutiondepthwise_load_param_int8()
 #endif // NCNN_VALIDATION
            || test_rectangular_kernels()
+#if NCNN_CUDA
+           || test_convolutiondepthwise_cuda_fp32()
+           || test_convolutiondepthwise_cuda_allocator()
+#endif // NCNN_CUDA
            || test_convolutiondepthwise_activation_extremes();
 }
