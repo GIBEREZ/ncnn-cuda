@@ -289,7 +289,7 @@ static int binaryop_launch_fp32(
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type)
+int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type, CudaAllocator* allocator)
 {
     if (a.empty() || b.empty() || a.gpu_data == nullptr || b.gpu_data == nullptr
             || a.elemsize != sizeof(float) || b.elemsize != sizeof(float))
@@ -318,20 +318,24 @@ int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_
 
     const int output_size = (int)output_size64;
 
-    if (!binaryop_output_shape_matches(top_blob, outdims, outw, outh, outd, outc) || top_blob.gpu_data == a.gpu_data || top_blob.gpu_data == b.gpu_data)
+    if (!binaryop_output_shape_matches(top_blob, outdims, outw, outh, outd, outc)
+            || top_blob.allocator != allocator || top_blob.gpu_data == a.gpu_data || top_blob.gpu_data == b.gpu_data)
     {
         CudaMat output;
         if (outdims == 1)
-            output.create(outw, sizeof(float));
+            output.create(outw, sizeof(float), allocator);
         if (outdims == 2)
-            output.create(outw, outh, sizeof(float));
+            output.create(outw, outh, sizeof(float), allocator);
         if (outdims == 3)
-            output.create(outw, outh, outc, sizeof(float));
+            output.create(outw, outh, outc, sizeof(float), allocator);
         if (outdims == 4)
-            output.create(outw, outh, outd, outc, sizeof(float));
+            output.create(outw, outh, outd, outc, sizeof(float), allocator);
 
         if (output.empty())
+        {
+            NCNN_LOGE("  *  CUDA BinaryOp forward error: output allocation failed for w=%d,h=%d,d=%d,c=%d,dims=%d", outw, outh, outd, outc, outdims);
             return -100;
+        }
 
         top_blob = output;
     }

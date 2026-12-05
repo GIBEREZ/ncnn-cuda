@@ -269,5 +269,12 @@ int main()
     perf_binaryop(m1, m1, 2);
     perf_binaryop_scalar(m1, 0);
 
+    const int sizes[] = {10, 20, 40};
+    for (int side : sizes)
+        perf_binaryop(PerfMat(side, side, 96), PerfMat(side, side, 96, 0.2f), 0);
+
+    perf_binaryop(PerfMat(1), PerfMat(1, 0.2f), 0);
+    perf_binaryop(PerfMat(7, 5, 3), PerfMat(7, 5, 3, 0.2f), 0);
+
     return 0;
 }

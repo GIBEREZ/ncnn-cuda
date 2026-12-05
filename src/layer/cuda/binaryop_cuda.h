@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type);
+int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type, CudaAllocator* allocator);
 int binaryop_inplace_cuda(CudaMat& bottom_top_blob, float b, int op_type);
 
 class BinaryOp_cuda : public Layer
