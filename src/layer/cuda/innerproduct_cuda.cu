@@ -142,6 +142,100 @@ namespace ncnn {
             output[(size_t)row * n + col] = epilogue.apply(sum, col);
     }
 
+#if NCNN_INT8
+    template<typename T>
+    static __global__ void innerproduct_pack_input(const T* input, signed char* packed, int count,
+                                                   int spatial, int cstep, float scale)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+        const int pos = cstep == spatial ? i : i + (i / spatial) * (cstep - spatial);
+        if (sizeof(T) == 1)
+            packed[i] = (signed char)input[pos];
+        else
+            packed[i] = (signed char)roundf(fminf(127.f, fmaxf(-127.f, input[pos] * scale)));
+    }
+
+    int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale)
+    {
+        const int spatial = input.w * input.h * input.d;
+        const int cstep = input.c == 1 ? spatial : (int)input.cstep;
+        const int blocks = (packed.w - 1) / 256 + 1;
+        signed char* dst = static_cast<signed char*>(packed.gpu_data);
+        if (input.elemsize == 1u)
+            innerproduct_pack_input<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+        else
+            innerproduct_pack_input<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+        return cudaGetLastError();
+    }
+
+    template<bool packed_dot>
+    static __global__ void innerproduct_dot_int8(const signed char* input, const signed char* weights, float* output,
+                                                 const float* descales, int k, int cols, InnerProductEpilogue epilogue)
+    {
+        const int col = blockIdx.x % cols;
+        const int row = blockIdx.x / cols;
+        const int lane = threadIdx.x;
+        input += (size_t)row * k;
+        weights += (size_t)col * k;
+        int sum = 0;
+#if __CUDA_ARCH__ >= 610
+        if (packed_dot)
+        {
+            for (int i = lane; i < k / 16; i += blockDim.x)
+            {
+                const int4 x = reinterpret_cast<const int4*>(input)[i];
+                const int4 w = reinterpret_cast<const int4*>(weights)[i];
+                sum = __dp4a(x.x, w.x, sum);
+                sum = __dp4a(x.y, w.y, sum);
+                sum = __dp4a(x.z, w.z, sum);
+                sum = __dp4a(x.w, w.w, sum);
+            }
+        }
+        else
+#endif
+        {
+            for (int i = lane; i < k; i += blockDim.x)
+                sum += (int)input[i] * weights[i];
+        }
+        for (int shift = 16; shift > 0; shift >>= 1)
+            sum += __shfl_down_sync(0xffffffff, sum, shift);
+
+        __shared__ int partial[8];
+        if (lane % 32 == 0)
+            partial[lane / 32] = sum;
+        __syncthreads();
+        if (lane < 32)
+        {
+            sum = lane < blockDim.x / 32 ? partial[lane] : 0;
+            for (int shift = 16; shift > 0; shift >>= 1)
+                sum += __shfl_down_sync(0xffffffff, sum, shift);
+            if (lane == 0)
+                output[blockIdx.x] = epilogue.apply(__fmul_rn((float)sum, descales[col]), col);
+        }
+    }
+
+    int innerproduct_cuda_int8(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+                               const CudaMat& descales, int num_input, bool packed_dot, int activation_type, float param0, float param1)
+    {
+        const signed char* x = static_cast<const signed char*>(input.gpu_data);
+        const signed char* w = static_cast<const signed char*>(weights.gpu_data);
+        float* y = static_cast<float*>(output.gpu_data);
+        const float* scales = static_cast<const float*>(descales.gpu_data);
+        const InnerProductEpilogue epilogue = {static_cast<const float*>(bias.gpu_data), activation_type, param0, param1};
+        const int blocks = output.w * output.h;
+        if (packed_dot && num_input % 16 == 0)
+        {
+            const int threads = num_input <= 2048 ? 64 : 256;
+            innerproduct_dot_int8<true><<<blocks, threads, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
+        }
+        else
+            innerproduct_dot_int8<false><<<blocks, 128, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
+        return cudaGetLastError();
+    }
+#endif
+
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
                           int num_input, int activation_type, float param0, float param1)
     {
