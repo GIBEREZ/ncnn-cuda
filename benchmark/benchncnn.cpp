@@ -9,11 +9,9 @@
 #include <emscripten.h>
 #endif
 
-#include "platform.h"
 #if NCNN_CUDA
 #include <cuda_runtime_api.h>
 #endif // NCNN_CUDA
-
 #include "benchmark.h"
 #include "cpu.h"
 #include "datareader.h"
@@ -53,101 +51,6 @@ static ncnn::VkAllocator* g_blob_vkallocator = 0;
 static ncnn::VkAllocator* g_staging_vkallocator = 0;
 #endif // NCNN_VULKAN
 
-#if NCNN_CUDA
-static void benchmark_cuda(const char* comment, const std::vector<ncnn::Mat>& inputs, ncnn::Net& net, const char* model_param_data)
-{
-    if (model_param_data && strstr(comment, "_int8"))
-    {
-        fprintf(stderr, "%20s  skipped (INT8 inference disabled)\n", comment);
-        return;
-    }
-
-    int ret = model_param_data ? net.load_param_mem(model_param_data) : net.load_param(comment);
-    if (ret != 0)
-    {
-        fprintf(stderr, "%20s  failed (load_param: %d)\n", comment, ret);
-        return;
-    }
-
-    DataReaderFromEmpty dr;
-    ret = net.load_model(dr);
-    if (ret != 0)
-    {
-        fprintf(stderr, "%20s  failed (load_model: %d)\n", comment, ret);
-        return;
-    }
-
-    const std::vector<const char*>& input_names = net.input_names();
-    const std::vector<const char*>& output_names = net.output_names();
-
-    if (g_enable_cooling_down)
-        ncnn::sleep(10 * 1000);
-
-    if (input_names.size() > inputs.size() || output_names.empty())
-    {
-        fprintf(stderr, "%20s  failed (invalid model inputs or outputs)\n", comment);
-        return;
-    }
-
-    for (size_t j = 0; j < input_names.size(); j++)
-    {
-        ncnn::Mat in = inputs[j];
-        in.fill(0.01f);
-    }
-
-    double time_min = DBL_MAX;
-    double time_max = -DBL_MAX;
-    double time_avg = 0;
-
-    for (int i = -g_warmup_loop_count; i < g_loop_count; i++)
-    {
-        const double start = i < 0 ? 0.0 : ncnn::get_current_time();
-        {
-            ncnn::Extractor ex = net.create_extractor();
-            for (size_t j = 0; j < input_names.size(); j++)
-            {
-                ret = ex.input(input_names[j], inputs[j]);
-                if (ret != 0)
-                {
-                    fprintf(stderr, "%20s  failed (input %s: %d)\n", comment, input_names[j], ret);
-                    return;
-                }
-            }
-
-            for (size_t j = 0; j < output_names.size(); j++)
-            {
-                ncnn::Mat out;
-                ret = ex.extract(output_names[j], out);
-                if (ret != 0)
-                {
-                    fprintf(stderr, "%20s  failed (extract %s: %d)\n", comment, output_names[j], ret);
-                    return;
-                }
-            }
-        }
-
-        const cudaError_t status = cudaDeviceSynchronize();
-        if (status != cudaSuccess)
-        {
-            fprintf(stderr, "%20s  failed (CUDA synchronization: %s)\n", comment, cudaGetErrorString(status));
-            return;
-        }
-
-        if (i < 0)
-            continue;
-
-        const double time = ncnn::get_current_time() - start;
-        time_min = std::min(time_min, time);
-        time_max = std::max(time_max, time);
-        time_avg += time;
-    }
-
-    time_avg /= g_loop_count;
-
-    fprintf(stderr, "%20s  min = %7.2f  max = %7.2f  avg = %7.2f\n", comment, time_min, time_max, time_avg);
-}
-#endif // NCNN_CUDA
-
 void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncnn::Option& opt, const char* model_param_data = NULL)
 {
     g_blob_pool_allocator.clear();
@@ -171,14 +74,6 @@ void benchmark(const char* comment, const std::vector<ncnn::Mat>& _in, const ncn
         net.set_vulkan_device(g_vkdev);
     }
 #endif // NCNN_VULKAN
-
-#if NCNN_CUDA
-    if (opt.use_cuda)
-    {
-        benchmark_cuda(comment, _in, net, model_param_data);
-        return;
-    }
-#endif // NCNN_CUDA
 
     if (model_param_data)
     {
@@ -279,7 +174,7 @@ void show_usage()
     fprintf(stderr, "Usage: benchncnn [loop count] [num threads] [powersave] [gpu device] [cooling down] [(key=value)...]\n");
 #if NCNN_CUDA
     fprintf(stderr, "  gpu device: -1 for CPU, 0 for CUDA\n");
-    fprintf(stderr, "  fp32=1 (CUDA)\n");
+    fprintf(stderr, "  fp32=1 (CUDA uses FP32 for floating-point models and INT8 for quantized models)\n");
 #endif // NCNN_CUDA
     fprintf(stderr, "  param=model.param\n");
     fprintf(stderr, "  shape=[227,227,3],...\n");
@@ -413,7 +308,7 @@ int main(int argc, char** argv)
 #if NCNN_CUDA
         if (strcmp(key, "fp32") == 0 && strcmp(value, "1") != 0)
         {
-            fprintf(stderr, "CUDA benchmark supports fp32=1\n");
+            fprintf(stderr, "invalid fp32 value %s (expected 1)\n", value);
             return -1;
         }
 #endif // NCNN_CUDA
@@ -460,7 +355,7 @@ int main(int argc, char** argv)
         {
             fprintf(stderr, "[%d %s]  queueC=n/a  queueT=n/a  prefer-slm=n/a  rebar=n/a  r-score=n/a  async-engines=%d  concurrent-kernels=%d\n",
                     gpu_device, device_properties.name, device_properties.asyncEngineCount, device_properties.concurrentKernels);
-            fprintf(stderr, "[%d %s]  fp16-p/s/u/a=n/a  int8-p/s/u/a=n/a  bf16-p/s=n/a  benchmark-precision=fp32\n",
+            fprintf(stderr, "[%d %s]  fp16-p/s/u/a=n/a  int8-p/s/u/a=n/a  bf16-p/s=n/a\n",
                     gpu_device, device_properties.name);
             fprintf(stderr, "[%d %s]  subgroup=%d(%d~%d)  ops=n/a  max-threads/block=%d\n",
                     gpu_device, device_properties.name, device_properties.warpSize, device_properties.warpSize,
@@ -473,7 +368,6 @@ int main(int argc, char** argv)
         use_vulkan_compute = false;
     }
 #endif // NCNN_CUDA
-
     g_enable_cooling_down = cooling_down != 0;
 
     g_loop_count = loop_count;
@@ -527,12 +421,9 @@ int main(int argc, char** argv)
         opt.use_packing_layout = false;
         opt.use_fp16_packed = opt.use_fp16_storage = opt.use_fp16_arithmetic = opt.use_fp16_uniform = false;
         opt.use_bf16_packed = opt.use_bf16_storage = false;
-        opt.use_int8_packed = opt.use_int8_storage = opt.use_int8_arithmetic = opt.use_int8_uniform = false;
-        opt.use_int8_inference = false;
-        fprintf(stderr, "fp32 = 1\n");
+        opt.use_int8_packed = opt.use_int8_uniform = false;
     }
 #endif // NCNN_CUDA
-
     fprintf(stderr, "loop_count = %d\n", g_loop_count);
     fprintf(stderr, "num_threads = %d\n", num_threads);
     fprintf(stderr, "powersave = %d\n", ncnn::get_cpu_powersave());
