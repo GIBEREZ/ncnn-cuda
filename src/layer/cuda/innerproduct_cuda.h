@@ -11,6 +11,12 @@ namespace ncnn {
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
                           int num_input, int activation_type, float param0, float param1);
 
+#if NCNN_INT8
+    int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale);
+    int innerproduct_cuda_int8(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+                               const CudaMat& descales, int num_input, bool packed_dot, int activation_type, float param0, float param1);
+#endif
+
     class InnerProduct_cuda : public Layer
     {
     public:
@@ -24,6 +30,11 @@ namespace ncnn {
     private:
         CudaMat weight_blob;
         CudaMat bias_blob;
+#if NCNN_INT8
+        CudaMat descale_blob;
+        float input_scale;
+        int int8_scale_term;
+#endif
         int num_output;
         int bias_term;
         int weight_data_size;

@@ -48,6 +48,95 @@ static __device__ __forceinline__ float convolutiondepthwise_activation(float v,
     return v;
 }
 
+#if NCNN_INT8
+struct DepthwiseInt8Params
+{
+    int inw, inh, outw, outh, outch;
+    int inch_per_group, outch_per_group;
+    int kw, kh, sw, sh, dw, dh, left, top;
+    size_t in_cstep, out_cstep;
+    int pad, activation;
+    float param0, param1, input_scale, output_scale;
+    bool input_float, requantize;
+};
+
+static __device__ __forceinline__ signed char depthwise_quantize(float value)
+{
+    return (signed char)fminf(127.f, fmaxf(-127.f, roundf(value)));
+}
+
+static __device__ __forceinline__ int depthwise_int8_input(const void* input, size_t plane, int x, int y, const DepthwiseInt8Params& p)
+{
+    if ((unsigned)x >= (unsigned)p.inw || (unsigned)y >= (unsigned)p.inh)
+        return p.pad;
+
+    const size_t i = plane + (size_t)y * p.inw + x;
+    if (p.input_float)
+        return depthwise_quantize(((const float*)input)[i] * p.input_scale);
+    return ((const signed char*)input)[i];
+}
+
+template<bool Depthwise3x3>
+static __global__ void convolutiondepthwise_int8_kernel(const void* input, void* output, const signed char* weights,
+                                                        const float* bias, const float* descales, DepthwiseInt8Params p)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)p.outw * p.outh)
+        return;
+
+    const int y = (int)(i / p.outw) * p.sh - p.top;
+    const int x = (int)(i % p.outw) * p.sw - p.left;
+    for (int oc = blockIdx.y; oc < p.outch; oc += gridDim.y)
+    {
+        const int g = Depthwise3x3 ? oc : oc / p.outch_per_group;
+        const int channels = Depthwise3x3 ? 1 : p.inch_per_group;
+        const int kh = Depthwise3x3 ? 3 : p.kh;
+        const int kw = Depthwise3x3 ? 3 : p.kw;
+        const signed char* kernel = weights + (size_t)oc * channels * kh * kw;
+        int sum = 0;
+        for (int q = 0; q < channels; q++)
+        {
+            const size_t plane = (size_t)(g * channels + q) * p.in_cstep;
+            for (int ky = 0; ky < kh; ky++)
+            {
+                const int iy = y + ky * (Depthwise3x3 ? 1 : p.dh);
+#if __CUDA_ARCH__ >= 610
+                if (Depthwise3x3)
+                {
+                    // One signed 3-byte dot product per kernel row. The fourth lane is zero.
+                    int values = 0;
+                    int coeffs = 0;
+#pragma unroll
+                    for (int kx = 0; kx < 3; kx++)
+                    {
+                        values |= (unsigned char)depthwise_int8_input(input, plane, x + kx, iy, p) << (8 * kx);
+                        coeffs |= (unsigned char)kernel[kx] << (8 * kx);
+                    }
+                    sum = __dp4a(values, coeffs, sum);
+                }
+                else
+#endif
+                {
+                    for (int kx = 0; kx < kw; kx++)
+                        sum += depthwise_int8_input(input, plane, x + kx * p.dw, iy, p) * kernel[kx];
+                }
+                kernel += kw;
+            }
+        }
+
+        float value = __fmul_rn((float)sum, descales[g]);
+        if (bias)
+            value += bias[oc];
+        value = convolutiondepthwise_activation(value, p.activation, p.param0, p.param1);
+        const size_t dst = (size_t)oc * p.out_cstep + i;
+        if (p.requantize)
+            ((signed char*)output)[dst] = depthwise_quantize(value * p.output_scale);
+        else
+            ((float*)output)[dst] = value;
+    }
+}
+#endif // NCNN_INT8
+
 template<int ITEMS>
 __global__ void convolutiondepthwise_depthwise_kernel(
     const float* input,
@@ -463,7 +552,8 @@ static void convolutiondepthwise_compute_output_size(
 }
 
 int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& bottom_blob,
-                          const CudaMat& weight_blob, const CudaMat& bias_blob, CudaMat& top_blob, const Option& opt)
+                          const CudaMat& weight_blob, const CudaMat& bias_blob, const CudaMat& descale_blob,
+                          CudaMat& top_blob, const Option& opt)
 {
     const int kernel_w = layer.dynamic_weight ? weight_blob.w : layer.kernel_w;
     const int kernel_h = layer.dynamic_weight ? weight_blob.h : layer.kernel_h;
@@ -473,8 +563,8 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     const int group = layer.group, bias_term = layer.bias_term, activation_type = layer.activation_type;
     const float pad_value = layer.pad_value;
 #if NCNN_CONVOLUTIONDEPTHWISE_CUDA_DEBUG
-    NCNN_LOGE("  *  Running CUDA ConvolutionDepthWise forward  kernel=%dx%d stride=%dx%d dilation=%dx%d group=%d bias=%d activation=%d dynamic=%d",
-              kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h, group, bias_term, activation_type, layer.dynamic_weight);
+    NCNN_LOGE("  *  Running CUDA ConvolutionDepthWise forward  kernel=%dx%d stride=%dx%d dilation=%dx%d group=%d bias=%d activation=%d dynamic=%d int8_scale_term=%d",
+              kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h, group, bias_term, activation_type, layer.dynamic_weight, layer.int8_scale_term);
 #endif
 
     if (&top_blob == &bottom_blob || &top_blob == &weight_blob || &top_blob == &bias_blob)
@@ -487,9 +577,17 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  empty input, weights or bias");
         return -100;
     }
-    if (bottom_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float) || (bias_term && bias_blob.elemsize != sizeof(float)))
+    const bool quantized = layer.int8_scale_term != 0;
+    if (quantized && (!opt.use_int8_inference || descale_blob.empty()))
     {
-        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  expected FP32 tensors");
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  INT8 inference disabled or missing descales");
+        return -1;
+    }
+    const size_t expected_weights = quantized ? 1u : sizeof(float);
+    if ((bottom_blob.elemsize != sizeof(float) && !(quantized && bottom_blob.elemsize == 1u))
+        || weight_blob.elemsize != expected_weights || (bias_term && bias_blob.elemsize != sizeof(float)))
+    {
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  invalid input, weight or bias precision");
         return -100;
     }
 
@@ -546,19 +644,20 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         return -100;
     }
 
+    const size_t output_elemsize = layer.int8_scale_term > 100 ? 1u : sizeof(float);
     const bool reuse_top_blob = !top_blob.empty()
                                 && top_blob.gpu_data != bottom_blob.gpu_data
                                 && top_blob.gpu_data != weight_blob.gpu_data
                                 && top_blob.gpu_data != bias_blob.gpu_data
                                 && top_blob.dims == 3
-                                && top_blob.elemsize == sizeof(float)
+                                && top_blob.elemsize == output_elemsize
                                 && top_blob.w == outw
                                 && top_blob.h == outh
                                 && top_blob.c == output_channels;
     if (!reuse_top_blob)
     {
         CudaMat output;
-        output.create(outw, outh, output_channels, sizeof(float), opt.blob_cudaallocator);
+        output.create(outw, outh, output_channels, output_elemsize, opt.blob_cudaallocator);
         if (output.empty())
         {
             NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  output allocation failed");
@@ -583,6 +682,30 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     const int threads = 256;
     const bool depthwise = inch == group && output_channels == group;
 
+#if NCNN_INT8
+    if (quantized)
+    {
+        const bool requantize = layer.int8_scale_term > 100;
+        const DepthwiseInt8Params p = {
+            inw, inh, outw, outh, output_channels, inch / group, output_channels / group,
+            kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h, effective_pad_left, effective_pad_top,
+            bottom_blob.cstep, top_blob.cstep, (signed char)pad_value, activation_type, act_param0, act_param1,
+            layer.bottom_blob_int8_scales[0], requantize ? layer.top_blob_int8_scales[0] : 1.f,
+            bottom_blob.elemsize == sizeof(float), requantize
+        };
+        const size_t spatial = (size_t)outw * outh;
+        // Keep the final block of each small channel plane occupied.
+        const int block = depthwise && spatial <= 256 ? 64 : 128;
+        const dim3 grid((unsigned int)((spatial + block - 1) / block), output_channels < 65535 ? output_channels : 65535);
+        const signed char* weights = static_cast<const signed char*>(weight_blob.gpu_data);
+        const float* descales = static_cast<const float*>(descale_blob.gpu_data);
+        if (opt.use_int8_storage && opt.use_int8_arithmetic && depthwise && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1)
+            convolutiondepthwise_int8_kernel<true><<<grid, block>>>(bottom_blob.gpu_data, top_blob.gpu_data, weights, bias_ptr, descales, p);
+        else
+            convolutiondepthwise_int8_kernel<false><<<grid, block>>>(bottom_blob.gpu_data, top_blob.gpu_data, weights, bias_ptr, descales, p);
+    }
+    else
+#endif // NCNN_INT8
     if (depthwise)
     {
         const int tiles_per_row = (outw + 3) / 4;
