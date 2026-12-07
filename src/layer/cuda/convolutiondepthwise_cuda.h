@@ -11,7 +11,8 @@
 namespace ncnn {
 
     int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& bottom_blob,
-                                 const CudaMat& weights, const CudaMat& bias, CudaMat& top_blob, const Option& opt);
+                                 const CudaMat& weights, const CudaMat& bias, const CudaMat& descales,
+                                 CudaMat& top_blob, const Option& opt);
 
     class ConvolutionDepthWise_cuda : public ConvolutionDepthWise
     {
@@ -29,6 +30,7 @@ namespace ncnn {
     private:
         CudaMat weight_blob;
         CudaMat bias_blob;
+        CudaMat descale_blob;
     };
 
 } // namespace ncnn

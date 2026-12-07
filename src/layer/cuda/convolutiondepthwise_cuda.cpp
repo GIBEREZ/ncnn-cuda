@@ -18,7 +18,7 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        support_cuda = int8_scale_term == 0;
+        support_cuda = !dynamic_weight || !int8_scale_term;
         return 0;
     }
 
@@ -28,10 +28,34 @@ namespace ncnn {
         if (ret != 0 || dynamic_weight)
             return ret;
 
+#if NCNN_INT8
+        if (int8_scale_term)
+        {
+            if (weight_data.elemsize != 1u)
+                return -1;
+
+            Mat descales(group);
+            if (descales.empty())
+                return -100;
+            for (int g = 0; g < group; g++)
+            {
+                const float weight_scale = weight_data_int8_scales[g];
+                descales[g] = weight_scale == 0.f ? 0.f : 1.f / (bottom_blob_int8_scales[g] * weight_scale);
+            }
+            descale_blob = CudaMat(descales);
+            if (descale_blob.empty())
+                return -100;
+        }
+        else
+#endif // NCNN_INT8
         if (weight_data.elemsize != sizeof(float))
             return -1;
 
-        weight_blob = CudaMat(weight_data);
+        // A ModelBin view can end at the serialized array boundary.
+        Mat weights = weight_data;
+        if (weights.dims == 1)
+            weights.cstep = weights.w;
+        weight_blob = CudaMat(weights);
         if (weight_blob.empty())
             return -100;
 
@@ -40,7 +64,10 @@ namespace ncnn {
             if (bias_data.elemsize != sizeof(float))
                 return -1;
 
-            bias_blob = CudaMat(bias_data);
+            Mat bias = bias_data;
+            if (bias.dims == 1)
+                bias.cstep = bias.w;
+            bias_blob = CudaMat(bias);
             if (bias_blob.empty())
                 return -100;
         }
@@ -57,11 +84,11 @@ namespace ncnn {
     {
         if (dynamic_weight || !support_cuda)
         {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  invalid static FP32 dispatch");
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  invalid static dispatch");
             return -1;
         }
 
-        return convolutiondepthwise_cuda(*this, bottom_blob, weight_blob, bias_blob, top_blob, opt);
+        return convolutiondepthwise_cuda(*this, bottom_blob, weight_blob, bias_blob, descale_blob, top_blob, opt);
     }
 
     int ConvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
@@ -78,16 +105,16 @@ namespace ncnn {
             return forward(bottom_blobs[0], top_blobs[0], opt);
         }
 
-        if (bottom_blobs.size() < (bias_term ? 3u : 2u))
+        if (!support_cuda || bottom_blobs.size() < (bias_term ? 3u : 2u))
         {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  missing dynamic weights or bias");
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  unsupported dynamic parameters or missing weights/bias");
             return -100;
         }
 
         const CudaMat empty_bias;
         top_blobs.resize(1);
         return convolutiondepthwise_cuda(*this, bottom_blobs[0], bottom_blobs[1],
-                                         bias_term ? bottom_blobs[2] : empty_bias, top_blobs[0], opt);
+                                         bias_term ? bottom_blobs[2] : empty_bias, empty_bias, top_blobs[0], opt);
     }
 
 } // namespace ncnn
