@@ -5,8 +5,14 @@
 
 #if NCNN_CUDA
 
+#include <algorithm>
+#include <limits.h>
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#if NCNN_INT8
+#include <mma.h>
+#endif
 
 namespace ncnn {
 
@@ -678,6 +684,394 @@ static int convolution_cuda_compute_output_size(
     return outw > 0 && outh > 0 ? 0 : -100;
 }
 
+#if NCNN_INT8
+struct ConvolutionInt8Geometry
+{
+    int w, h, channels, in_cstep;
+    int outw, outh, outputs, out_cstep;
+    int kw, kh, sw, sh, dw, dh, left, top;
+    int weight_stride;
+    signed char padding;
+};
+
+struct ConvolutionInt8Output
+{
+    void* data;
+    const float* descales;
+    const float* bias;
+    int activation;
+    float param0, param1;
+    bool requantize;
+    float scale;
+};
+
+static __device__ __forceinline__ signed char convolution_quantize(float x)
+{
+    return (signed char)roundf(fminf(127.f, fmaxf(-127.f, x)));
+}
+
+static __device__ __forceinline__ void convolution_store_int8(const ConvolutionInt8Output& out, int q, size_t offset, int accum)
+{
+    // Match the separate FP32 dequantization and bias addition before NCNN's activation.
+    float v = __fmul_rn((float)accum, out.descales[q]);
+    if (out.bias) v += out.bias[q];
+    v = convolution_cuda_activation(v, out.activation, out.param0, out.param1);
+    if (out.requantize)
+        ((signed char*)out.data)[offset] = convolution_quantize(v * out.scale);
+    else
+        ((float*)out.data)[offset] = v;
+}
+
+template<typename T>
+static __device__ __forceinline__ signed char convolution_sample_int8(const T* input, int offset, float scale);
+
+template<>
+__device__ __forceinline__ signed char convolution_sample_int8<float>(const float* input, int offset, float scale)
+{
+    return convolution_quantize(input[offset] * scale);
+}
+
+template<>
+__device__ __forceinline__ signed char convolution_sample_int8<signed char>(const signed char* input, int offset, float)
+{
+    return input[offset];
+}
+
+// A column-major patch matrix, with neighbouring threads accessing neighbouring image positions.
+template<typename T>
+static __global__ void convolution_im2col_int8(const T* input, signed char* columns, ConvolutionInt8Geometry g,
+                                              float scale, int leading_dim)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= leading_dim) return;
+    for (int k = blockIdx.y; k < g.weight_stride; k += gridDim.y)
+    {
+        signed char v = 0;
+        if (pos < g.outw * g.outh && k < g.channels * g.kh * g.kw)
+        {
+            const int x = pos % g.outw * g.sw - g.left + k % g.kw * g.dw;
+            const int y = pos / g.outw * g.sh - g.top + k / g.kw % g.kh * g.dh;
+            v = g.padding;
+            if ((unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h)
+                v = convolution_sample_int8(input, k / (g.kw * g.kh) * g.in_cstep + y * g.w + x, scale);
+        }
+        columns[(size_t)k * leading_dim + pos] = v;
+    }
+}
+
+// RGB inputs have only 27 coefficients. Pack each image patch once for 32 output
+// channels, then compute the dot products and activation in a single launch.
+static __global__ void convolution_rgb3x3_int8(const float* input, const int* weights, ConvolutionInt8Geometry g,
+                                              float scale, ConvolutionInt8Output out)
+{
+    __shared__ int patches[7][32];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int pos = blockIdx.x * 32 + lane;
+    const int x0 = pos % g.outw * g.sw - g.left;
+    const int y0 = pos / g.outw * g.sh - g.top;
+    for (int word = warp; word < 7; word += 4)
+    {
+        unsigned int packed = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            const int k = word * 4 + i;
+            const int x = x0 + k % 3;
+            const int y = y0 + k / 3 % 3;
+            signed char v = g.padding;
+            if (k < 27 && pos < g.outw * g.outh && (unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h)
+                v = convolution_quantize(input[(k / 9) * g.in_cstep + y * g.w + x] * scale);
+            packed |= (unsigned int)(unsigned char)v << (i * 8);
+        }
+        patches[word][lane] = (int)packed;
+    }
+    __syncthreads();
+    if (pos >= g.outw * g.outh) return;
+#pragma unroll
+    for (int r = 0; r < 8; r++)
+    {
+        const int oc = blockIdx.y * 32 + r * 4 + warp;
+        int sum = 0;
+#pragma unroll
+        for (int i = 0; i < 7; i++)
+        {
+            const int v = patches[i][lane];
+            const int w = weights[oc * 8 + i];
+#if __CUDA_ARCH__ >= 610
+            sum = __dp4a(v, w, sum);
+#else
+#pragma unroll
+            for (int b = 0; b < 4; b++)
+                sum += (int)(signed char)((unsigned int)v >> (b * 8)) * (int)(signed char)((unsigned int)w >> (b * 8));
+#endif
+        }
+        convolution_store_int8(out, oc, (size_t)oc * g.out_cstep + pos, sum);
+    }
+}
+
+// Quantize the halo once per tile and reuse it for all nine taps of a stride-one convolution.
+static __global__ void convolution_im2col3x3_int8(const float* input, signed char* columns, ConvolutionInt8Geometry g,
+                                                  float scale, int ld)
+{
+    __shared__ signed char tile[10][34];
+    const int x0 = blockIdx.x * 32;
+    const int y0 = blockIdx.y * 8;
+    const int channel = blockIdx.z;
+    const float* plane = input + (size_t)channel * g.in_cstep;
+    for (int i = threadIdx.y * 32 + threadIdx.x; i < 10 * 34; i += 256)
+    {
+        int x = x0 + i % 34 - 1;
+        int y = y0 + i / 34 - 1;
+        tile[i / 34][i % 34] = (unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h
+                                 ? convolution_quantize(plane[y * g.w + x] * scale) : g.padding;
+    }
+    __syncthreads();
+    int x = x0 + threadIdx.x;
+    int y = y0 + threadIdx.y;
+    if (x >= g.w || y >= g.h) return;
+    signed char* dst = columns + (size_t)channel * 9 * ld + y * g.w + x;
+#pragma unroll
+    for (int j = 0; j < 3; j++)
+#pragma unroll
+        for (int i = 0; i < 3; i++)
+            dst[(size_t)(j * 3 + i) * ld] = tile[threadIdx.y + j][threadIdx.x + i];
+}
+
+// Each warp computes a 32-position x 8-channel tensor-core tile. Finish
+// requantization in the same block instead of materializing an INT32 image.
+static __global__ void convolution_gemm_requant_int8(const signed char* columns, const signed char* weights,
+                                                     int column_stride, ConvolutionInt8Geometry g, ConvolutionInt8Output out)
+{
+    const int tile_x = blockIdx.x * 32;
+    const int tile_q = blockIdx.y * 32 + threadIdx.y * 8;
+#if __CUDA_ARCH__ >= 720
+    namespace wmma = nvcuda::wmma;
+    wmma::fragment<wmma::accumulator, 32, 8, 16, int> acc;
+    wmma::fill_fragment(acc, 0);
+    __shared__ __align__(32) signed char weight_tile[4][8][16];
+    for (int k = 0; k < g.weight_stride; k += 16)
+    {
+        wmma::fragment<wmma::matrix_a, 32, 8, 16, signed char, wmma::col_major> a;
+        wmma::fragment<wmma::matrix_b, 32, 8, 16, signed char, wmma::col_major> b;
+        wmma::load_matrix_sync(a, columns + (size_t)k * column_stride + tile_x, column_stride);
+        // A 16-byte K step can start midway through a 32-byte WMMA alignment.
+        // Gather this warp's 8x16 submatrix at an aligned shared address.
+        const signed char* row = weights + (size_t)(tile_q + threadIdx.x / 4) * g.weight_stride + k;
+        ((int*)weight_tile[threadIdx.y])[threadIdx.x] = ((const int*)row)[threadIdx.x % 4];
+        __syncwarp();
+        wmma::load_matrix_sync(b, &weight_tile[threadIdx.y][0][0], 16);
+        wmma::mma_sync(acc, a, b, acc);
+        __syncwarp();
+    }
+    __shared__ __align__(32) int tile[4][8][32];
+    wmma::store_matrix_sync(&tile[threadIdx.y][0][0], acc, 32, wmma::mem_col_major);
+    __syncwarp();
+#endif
+    for (int q = 0; q < 8; q++)
+    {
+        const int pos = tile_x + threadIdx.x;
+#if __CUDA_ARCH__ >= 720
+        const int sum = tile[threadIdx.y][q][threadIdx.x];
+#else
+        int sum = 0;
+        for (int k = 0; k < g.weight_stride; k++)
+            sum += columns[(size_t)k * column_stride + pos] * weights[(size_t)(tile_q + q) * g.weight_stride + k];
+#endif
+        convolution_store_int8(out, tile_q + q, (size_t)(tile_q + q) * g.out_cstep + pos, sum);
+    }
+}
+
+static __global__ void convolution_finish_int8(const int* sums, int leading_dim, ConvolutionInt8Geometry g, ConvolutionInt8Output out)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= g.outw * g.outh) return;
+    for (int q = blockIdx.y; q < g.outputs; q += gridDim.y)
+        convolution_store_int8(out, q, (size_t)q * g.out_cstep + pos, sums[(size_t)q * leading_dim + pos]);
+}
+
+// When native INT8 arithmetic or storage is disabled, widen the model bytes before multiplication.
+template<typename T>
+static __global__ void convolution_scalar_int8(const T* input, const signed char* weights, ConvolutionInt8Geometry g,
+                                              float scale, ConvolutionInt8Output out)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= g.outw * g.outh) return;
+    for (int p = blockIdx.y; p < g.outputs; p += gridDim.y)
+    {
+        int sum = 0;
+        const signed char* w = weights + (size_t)p * g.weight_stride;
+        for (int q = 0; q < g.channels; q++)
+            for (int j = 0; j < g.kh; j++)
+                for (int i = 0; i < g.kw; i++)
+                {
+                    int x = pos % g.outw * g.sw - g.left + i * g.dw;
+                    int y = pos / g.outw * g.sh - g.top + j * g.dh;
+                    int v = g.padding;
+                    if ((unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h)
+                        v = convolution_sample_int8(input, q * g.in_cstep + y * g.w + x, scale);
+                    sum += v * (int)*w++;
+                }
+        convolution_store_int8(out, p, (size_t)p * g.out_cstep + pos, sum);
+    }
+}
+
+int Convolution_cuda::forward_int8(const CudaMat& input, CudaMat& output, const Option& opt) const
+{
+    if (!opt.use_int8_inference || input.empty() || (input.elemsize != 1u && input.elemsize != 4u) ||
+        weight_blob.empty() || weight_blob.elemsize != 1u || descale_blob.empty() ||
+        input.d != 1 || num_output <= 0 || kernel_w <= 0 || kernel_h <= 0 || stride_w <= 0 || stride_h <= 0 ||
+        dilation_w <= 0 || dilation_h <= 0 || weight_data_size / num_output / kernel_w / kernel_h != input.c)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed: invalid INT8 input, options or model");
+        return -1;
+    }
+    int outw, outh, left, top;
+    if (convolution_cuda_compute_output_size(input.w, input.h, kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h,
+                                             pad_left, pad_right, pad_top, pad_bottom, outw, outh, left, top) || outw > (INT_MAX - 3) / outh)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed: invalid INT8 output geometry");
+        return -100;
+    }
+    const size_t output_size = int8_scale_term > 100 ? 1u : 4u;
+    const int dims = input.dims == 4 ? 4 : 3;
+    if (output.empty() || output.w != outw || output.h != outh || output.c != num_output || output.dims != dims ||
+        output.d != 1 || output.elemsize != output_size || output.allocator != opt.blob_cudaallocator ||
+        !output.refcount || NCNN_XADD(output.refcount, 0) != 1)
+    {
+        if (dims == 4)
+            output.create(outw, outh, 1, num_output, output_size, opt.blob_cudaallocator);
+        else
+            output.create(outw, outh, num_output, output_size, opt.blob_cudaallocator);
+    }
+    if (output.empty())
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 output allocation failed");
+        return -100;
+    }
+    const int K = weight_data_size / num_output;
+    const int aligned_k = (K + 15) / 16 * 16;
+    const int spatial = outw * outh;
+    ConvolutionInt8Geometry g = {input.w, input.h, input.c, (int)input.cstep, outw, outh, num_output, (int)output.cstep,
+                                 kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h, left, top, aligned_k, (signed char)pad_value};
+    ConvolutionInt8Output out = {output.gpu_data, (const float*)descale_blob.gpu_data, (const float*)bias_blob.gpu_data, activation_type,
+                                 activation_params.w > 0 ? activation_params[0] : 0.f, activation_params.w > 1 ? activation_params[1] : 0.f,
+                                 int8_scale_term > 100, output_scale};
+    const dim3 grid((spatial - 1) / 128 + 1, std::min(num_output, 65535));
+    const signed char* weights = (const signed char*)weight_blob.gpu_data;
+    if (!opt.use_int8_arithmetic || !opt.use_int8_storage)
+    {
+        if (input.elemsize == 1u)
+            convolution_scalar_int8<<<grid, 128>>>((const signed char*)input.gpu_data, weights, g, input_scale, out);
+        else
+            convolution_scalar_int8<<<grid, 128>>>((const float*)input.gpu_data, weights, g, input_scale, out);
+    }
+    else if (input.elemsize == 4u && input.c == 3 && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1 &&
+             num_output % 32 == 0 && num_output / 32 <= 65535)
+    {
+        convolution_rgb3x3_int8<<<dim3((spatial - 1) / 32 + 1, num_output / 32), dim3(32, 4)>>>(
+            (const float*)input.gpu_data, (const int*)weights, g, input_scale, out);
+    }
+    else
+    {
+        MutexLockGuard guard(forward_mutex);
+        CudaMat local_cols, local_sums;
+        CudaMat& cols = opt.workspace_cudaallocator ? local_cols : workspace_blob;
+        CudaMat& sums = opt.workspace_cudaallocator ? local_sums : winograd_output_blob;
+        const int ld = (spatial + 3) / 4 * 4;
+        const bool direct = input.elemsize == 1u && kernel_w == 1 && kernel_h == 1 && stride_w == 1 && stride_h == 1 &&
+                            input.w == outw && input.h == outh && left == 0 && top == 0 && aligned_k == K;
+        const signed char* columns = (const signed char*)input.gpu_data;
+        int column_stride = (int)input.cstep;
+        if (!direct)
+        {
+            if (ld > INT_MAX / aligned_k)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 patch matrix is too large");
+                return -100;
+            }
+            const int size = aligned_k * ld;
+            if (cols.empty() || cols.w != size || cols.elemsize != 1u)
+                cols.create(size, (size_t)1u, opt.workspace_cudaallocator);
+            if (cols.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 patch allocation failed");
+                return -100;
+            }
+            const dim3 patch_grid((ld - 1) / 128 + 1, std::min(aligned_k, 65535));
+            if (input.elemsize == 4u && kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1 &&
+                dilation_w == 1 && dilation_h == 1 && left == 1 && top == 1 && input.w == outw && input.h == outh &&
+                aligned_k == K && ld == spatial && input.c <= 65535 && (outh - 1) / 8 < 65535)
+            {
+                convolution_im2col3x3_int8<<<dim3((outw - 1) / 32 + 1, (outh - 1) / 8 + 1, input.c), dim3(32, 8)>>>(
+                    (const float*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
+            }
+            else if (input.elemsize == 1u)
+                convolution_im2col_int8<<<patch_grid, 128>>>((const signed char*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
+            else
+                convolution_im2col_int8<<<patch_grid, 128>>>((const float*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 patch launch %s", cudaGetErrorString(err));
+                return -1;
+            }
+            columns = (const signed char*)cols.gpu_data;
+            column_stride = ld;
+        }
+        if (out.requantize && spatial % 32 == 0 && column_stride % 32 == 0 && num_output % 32 == 0 && num_output / 32 <= 65535 &&
+            kernel_w == 3 && kernel_h == 3 && K >= 128 && K <= 1024)
+        {
+            convolution_gemm_requant_int8<<<dim3(spatial / 32, num_output / 32), dim3(32, 4)>>>(
+                columns, weights, column_stride, g, out);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 tile GEMM %s", cudaGetErrorString(err));
+                return -1;
+            }
+            return 0;
+        }
+        int* accum = (int*)output.gpu_data;
+        if (out.requantize)
+        {
+            if (ld > INT_MAX / num_output)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT32 accumulator is too large");
+                return -100;
+            }
+            const int size = ld * num_output;
+            if (sums.empty() || sums.w != size || sums.elemsize != 4u)
+                sums.create(size, (size_t)4u, opt.workspace_cudaallocator);
+            if (sums.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed: INT32 accumulator allocation failed");
+                return -100;
+            }
+            accum = (int*)sums.gpu_data;
+        }
+        const int one = 1, zero = 0;
+        const cublasStatus_t status = cublasGemmEx((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                                                    ld, num_output, aligned_k, &one, columns, CUDA_R_8I, column_stride,
+                                                    weights, CUDA_R_8I, aligned_k, &zero, accum, CUDA_R_32I, ld,
+                                                    CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 cuBLAS GEMM status %d", (int)status);
+            return -1;
+        }
+        convolution_finish_int8<<<grid, 128>>>(accum, ld, g, out);
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed: INT8 kernel launch %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+#endif // NCNN_INT8
+
 static __global__ void convolution_cuda_vector_kernel(const float* input, const float* weights, const float* bias, float* output,
     int inch, int outch, int activation, float param0, float param1)
 {
@@ -923,7 +1317,9 @@ int Convolution_cuda::Convolution_cuda_forward(
     const bool small_winograd = (N >= 144 && N <= 256 && inch >= 256 && M >= 256)
                                || (N >= 512 && N < 1024 && inch >= 128 && M >= 128);
     const bool use_winograd = is_3x3 && stride_w == 1 && stride_h == 1 && inch >= 16 && M >= 16 && (N >= 1024 || small_winograd);
-    const bool use_winograd43 = use_winograd && N >= 8192;
+    // Four-wide tiles reduce the batched GEMM work on small, channel-heavy maps.
+    const bool dense_winograd = N >= 1024 && N <= 4096 && inch >= 64 && M >= 64;
+    const bool use_winograd43 = use_winograd && (N >= 8192 || small_winograd || dense_winograd);
     const int tile = use_winograd43 ? 4 : 2;
     const int transforms = use_winograd43 ? 36 : 16;
     const int winograd_block_w = (outw + tile - 1) / tile;

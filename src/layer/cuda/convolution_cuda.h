@@ -27,9 +27,19 @@ namespace ncnn {
         int forward_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, const Option& opt) const;
         int Convolution_cuda_forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
 
+#if NCNN_INT8
+        int forward_int8(const CudaMat& input, CudaMat& output, const Option& opt) const;
+#endif
+
     public:
         CudaMat weight_blob;
         CudaMat bias_blob;
+#if NCNN_INT8
+        CudaMat descale_blob;
+        float input_scale;
+        float output_scale;
+#endif
+        int int8_scale_term;
 
         int num_output;
         int kernel_w;
