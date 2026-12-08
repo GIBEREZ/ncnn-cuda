@@ -14,8 +14,12 @@
 #include <stdio.h>
 #include <string.h>
 
-static int permute_max_elempack()
+static int permute_max_elempack(int bits)
 {
+#if NCNN_ARM82
+    if (bits == 16 && ncnn::cpu_support_arm_asimdhp())
+        return 8;
+#endif
 #if NCNN_AVX512
     if (ncnn::cpu_support_x86_avx512())
         return 16;
@@ -139,7 +143,7 @@ static int perf_permute_net(int threads)
 }
 #endif // NCNN_STRING
 
-static int perf_permute_run(int argc, char** argv)
+int main(int argc, char** argv)
 {
     if (argc > 1 && (strcmp(argv[1], "--case") == 0 || strcmp(argv[1], "--naive-case") == 0))
     {
@@ -160,7 +164,7 @@ static int perf_permute_run(int argc, char** argv)
         const int packing = atoi(argv[11]);
         const int buffers = argc == 13 ? atoi(argv[12]) : 1;
         if (dims < 2 || dims > 4 || w <= 0 || h <= 0 || d <= 0 || c <= 0 || threads <= 0 || buffers <= 0
-                || (pack != 1 && pack != 4 && pack != 8 && pack != 16) || pack > permute_max_elempack()
+                || (pack != 1 && pack != 4 && pack != 8 && pack != 16) || pack > permute_max_elempack(bits)
                 || (bits != 16 && bits != 32) || order < 0 || order >= (dims == 2 ? 2 : dims == 3 ? 6 : 24)
                 || (packing != 0 && packing != 1))
             return -1;
@@ -171,7 +175,7 @@ static int perf_permute_run(int argc, char** argv)
         const int sizes[] = {7, 32, 64, 257, 1024};
         for (int bits = 16; bits <= 32; bits *= 2)
         {
-            for (int pack = 4; pack <= permute_max_elempack(); pack *= 2)
+            for (int pack = 4; pack <= permute_max_elempack(bits); pack *= 2)
             {
                 for (int i = 0; i < 5; i++)
                 {
@@ -189,15 +193,6 @@ static int perf_permute_run(int argc, char** argv)
     if (!packed_only)
     {
         perf_permute(PerfMat(1024, 1024), 1);
-        // NanoDet-m detection heads and transpose tile boundaries.
-        perf_permute(PerfMat(1600, 80), 1);
-        perf_permute(PerfMat(1600, 32), 1);
-        perf_permute(PerfMat(400, 80), 1);
-        perf_permute(PerfMat(400, 32), 1);
-        perf_permute(PerfMat(100, 80), 1);
-        perf_permute(PerfMat(100, 32), 1);
-        perf_permute(PerfMat(1, 1), 1);
-        perf_permute(PerfMat(33, 31), 1);
         for (int order = 0; order < 6; order++)
         {
             perf_permute(PerfMat(256, 256, 32), order);
@@ -211,7 +206,7 @@ static int perf_permute_run(int argc, char** argv)
     {
         for (int bits = 16; bits <= 32; bits *= 2)
         {
-            for (int p = 0; p < 4 && packs[p] <= permute_max_elempack(); p++)
+            for (int p = 0; p < 4 && packs[p] <= permute_max_elempack(bits); p++)
             {
                 const int widths[] = {12, 24, 32};
                 for (int i = 0; i < 3; i++)
@@ -238,18 +233,3 @@ static int perf_permute_run(int argc, char** argv)
     }
     return 0;
 }
-
-#ifdef main
-// perf_all renames main and calls every registered case with no arguments.
-int main()
-{
-    char program_name[] = "perf_permute";
-    char* argv[] = {program_name, 0};
-    return perf_permute_run(1, argv);
-}
-#else
-int main(int argc, char** argv)
-{
-    return perf_permute_run(argc, argv);
-}
-#endif

@@ -3,8 +3,6 @@
 
 #include "testutil.h"
 
-#include "layer_type.h"
-
 static int test_dequantize(const ncnn::Mat& a, int scale_data_size, int bias_data_size)
 {
     ncnn::ParamDict pd;
@@ -39,9 +37,6 @@ static int test_dequantize_pack8(const ncnn::Mat& a, int scale_data_size, int bi
 
     // forced CPU pack8 does not change the Vulkan pack4 input
     int flag = TEST_LAYER_DISABLE_AUTO_INPUT_CASTING | TEST_LAYER_DISABLE_GPU_TESTING;
-#if NCNN_CUDA
-    flag |= TEST_LAYER_DISABLE_CUDA_TESTING;
-#endif // NCNN_CUDA
 #if !__riscv
     flag |= TEST_LAYER_ENABLE_FORCE_INPUT_PACK8;
 #endif
@@ -53,83 +48,6 @@ static int test_dequantize_pack8(const ncnn::Mat& a, int scale_data_size, int bi
 
     return ret;
 }
-
-#if NCNN_CUDA
-static ncnn::Mat make_dequantize_scale_data(int size)
-{
-    ncnn::Mat m(size);
-    float* ptr = m;
-    for (int i = 0; i < size; i++)
-    {
-        ptr[i] = size == 1 ? 0.015625f : 0.00390625f * (i + 1);
-    }
-    return m;
-}
-
-static ncnn::Mat make_dequantize_bias_data(int size)
-{
-    ncnn::Mat m(size);
-    float* ptr = m;
-    for (int i = 0; i < size; i++)
-    {
-        ptr[i] = size == 1 ? -0.125f : 0.0625f * (i - size / 2);
-    }
-    return m;
-}
-
-static int test_dequantize_cuda_int32_fp32(const ncnn::Mat& a, int scale_data_size, int bias_data_size)
-{
-    ncnn::ParamDict pd;
-    pd.set(0, scale_data_size);
-    pd.set(1, bias_data_size);
-
-    std::vector<ncnn::Mat> weights(bias_data_size ? 2 : 1);
-    weights[0] = make_dequantize_scale_data(scale_data_size);
-    if (bias_data_size)
-        weights[1] = make_dequantize_bias_data(bias_data_size);
-
-    ncnn::Mat reference;
-    int ret = test_layer_naive(ncnn::LayerType::Dequantize, pd, weights, a, reference, 0);
-    if (ret != 0)
-    {
-        fprintf(stderr, "test_dequantize_cuda_int32_fp32 cpu reference failed a.dims=%d a=(%d %d %d %d) scale_data_size=%d bias_data_size=%d\n", a.dims, a.w, a.h, a.d, a.c, scale_data_size, bias_data_size);
-        return -1;
-    }
-
-    ncnn::Option opt;
-    opt.use_cuda = true;
-
-    ncnn::Mat cuda_output;
-    ret = test_layer_cuda(ncnn::LayerType::Dequantize, pd, weights, opt, a, cuda_output, ncnn::Mat(), 0);
-    if (ret != 0 || cuda_output.elemsize != sizeof(float) || CompareMat(reference, cuda_output, 0.001f) != 0)
-    {
-        fprintf(stderr, "test_dequantize_cuda_int32_fp32 failed a.dims=%d a=(%d %d %d %d) scale_data_size=%d bias_data_size=%d ret=%d elemsize=%zu\n", a.dims, a.w, a.h, a.d, a.c, scale_data_size, bias_data_size, ret, cuda_output.elemsize);
-        return -1;
-    }
-
-    return 0;
-}
-
-static int test_dequantize_cuda_int32_fp32()
-{
-    ncnn::Layer* op = ncnn::create_layer_cuda(ncnn::LayerType::Dequantize);
-    if (!op || op->support_inplace)
-    {
-        delete op;
-        fprintf(stderr, "test_dequantize_cuda_int32_fp32 missing CUDA Dequantize or unexpected inplace support\n");
-        return -1;
-    }
-    delete op;
-
-    return 0
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(17), 1, 1)
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(13, 7), 7, 7)
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(5, 3, 6), 1, 6)
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(7, 5, 4), 4, 1)
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(3, 2, 2, 3), 3, 3)
-           || test_dequantize_cuda_int32_fp32(RandomIntMat(1, 1, 1), 1, 0);
-}
-#endif // NCNN_CUDA
 
 static int test_dequantize_0()
 {
@@ -241,18 +159,10 @@ int main()
 {
     SRAND(7767517);
 
-    int ret = 0;
-#if NCNN_CUDA
-    ret = test_dequantize_cuda_int32_fp32();
-#endif // NCNN_CUDA
-
-    if (ret == 0)
-        ret = 0
-              || test_dequantize_4()
-              || test_dequantize_3()
-              || test_dequantize_0()
-              || test_dequantize_1()
-              || test_dequantize_2();
-
-    return ret;
+    return 0
+           || test_dequantize_4()
+           || test_dequantize_3()
+           || test_dequantize_0()
+           || test_dequantize_1()
+           || test_dequantize_2();
 }

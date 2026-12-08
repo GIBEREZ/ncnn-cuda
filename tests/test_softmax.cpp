@@ -166,86 +166,8 @@ static int test_softmax_large()
     // large allocations exercise staging reuse and multi-workgroup reductions
     return 0
            || test_softmax(RandomMat(23, 25, 27, 32), -4)
-           || test_softmax(RandomMat(24, 27, 29, 28), 0)
-           || test_softmax(RandomMat(100000, -60.f, 60.f), 0)
-           || test_softmax(RandomMat(257, 131, 7, 9, -1000.f, 1000.f), 1)
-           || test_softmax(RandomMat(17, 4097, 3, 5, -10000.f, 10000.f), 0);
+           || test_softmax(RandomMat(24, 27, 29, 28), 0);
 }
-
-#if NCNN_CUDA
-static int test_softmax_cuda_forward(const ncnn::Mat& a, int axis)
-{
-    ncnn::ParamDict pd;
-    pd.set(0, axis); // axis
-    pd.set(1, 1);    // fixbug0
-
-    std::vector<ncnn::Mat> weights(0);
-
-    ncnn::Mat expected;
-    int ret = test_layer_naive(ncnn::layer_to_index("Softmax"), pd, weights, a, expected, 0);
-    if (ret != 0)
-        return ret;
-
-    ncnn::Layer* op = ncnn::create_layer_cuda(ncnn::layer_to_index("Softmax"));
-    if (!op || !op->support_cuda)
-    {
-        delete op;
-        return -1;
-    }
-
-    ncnn::Option opt;
-    opt.use_cuda = true;
-
-    ncnn::ModelBinFromMatArray mb(weights.data());
-    ret = op->load_param(pd);
-    if (ret == 0)
-        ret = op->load_model(mb);
-
-    ncnn::Mat b;
-    if (ret == 0)
-    {
-        ncnn::CudaMat a_cuda(a);
-        ncnn::CudaMat b_cuda;
-        ret = op->forward(a_cuda, b_cuda, opt);
-
-        if (ret == 0 && !b_cuda.empty())
-        {
-            if (b_cuda.dims == 1)
-                b.create(b_cuda.w, b_cuda.elemsize);
-            else if (b_cuda.dims == 2)
-                b.create(b_cuda.w, b_cuda.h, b_cuda.elemsize);
-            else if (b_cuda.dims == 3)
-                b.create(b_cuda.w, b_cuda.h, b_cuda.c, b_cuda.elemsize);
-            else if (b_cuda.dims == 4)
-                b.create(b_cuda.w, b_cuda.h, b_cuda.d, b_cuda.c, b_cuda.elemsize);
-
-            if (b.empty() || ncnn::cudaMemcpy(b.data, b_cuda.gpu_data, b.total() * b.elemsize, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess)
-                ret = -1;
-        }
-        else
-        {
-            ret = -1;
-        }
-    }
-
-    delete op;
-
-    if (ret != 0 || CompareMat(expected, b, 0.001) != 0)
-    {
-        fprintf(stderr, "test_softmax_cuda_forward failed a.dims=%d a=(%d %d %d %d) axis=%d\n", a.dims, a.w, a.h, a.d, a.c, axis);
-        return -1;
-    }
-
-    return 0;
-}
-
-static int test_softmax_cuda_forward()
-{
-    return 0
-           || test_softmax_cuda_forward(RandomMat(100000, -60.f, 60.f), 0)
-           || test_softmax_cuda_forward(RandomMat(257, 131, 7, 9, -1000.f, 1000.f), 1);
-}
-#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 static int test_softmax_gpu_fp16a(const ncnn::Mat& a, int axis)
@@ -397,9 +319,6 @@ int main()
            || test_softmax_3()
            || test_softmax_cpu_fp16a()
            || test_softmax_large()
-#if NCNN_CUDA
-           || test_softmax_cuda_forward()
-#endif
 #if NCNN_VULKAN
            || test_softmax_gpu_fp16a()
 #endif

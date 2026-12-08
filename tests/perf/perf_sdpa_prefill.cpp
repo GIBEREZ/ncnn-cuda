@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "perfutil.h"
-#include "sdpa_perf_cases.h"
 
 static void perf_sdpa_prefill(int head_dim, int value_dim, int num_heads, int num_kv_heads, int src_seqlen)
 {
@@ -24,8 +23,31 @@ static void perf_sdpa_prefill(int head_dim, int value_dim, int num_heads, int nu
 
 int main()
 {
-    for (const SDPAPerfShape& shape : sdpa_prefill_shapes)
-        perf_sdpa_prefill(shape.head_dim, shape.value_dim, shape.heads, shape.kv_heads, shape.seqlen);
+    perf_sdpa_prefill(64, 64, 8, 8, 16);
+    perf_sdpa_prefill(64, 64, 8, 8, 64);
+    perf_sdpa_prefill(64, 64, 8, 8, 128);
+    perf_sdpa_prefill(64, 64, 8, 8, 256);
+    perf_sdpa_prefill(128, 128, 8, 8, 1024);
+
+    perf_sdpa_prefill(128, 128, 32, 32, 16);
+    perf_sdpa_prefill(128, 128, 32, 32, 64);
+    perf_sdpa_prefill(128, 128, 32, 32, 128);
+    perf_sdpa_prefill(128, 128, 32, 32, 256);
+    perf_sdpa_prefill(128, 128, 32, 32, 512);
+
+    perf_sdpa_prefill(128, 128, 32, 8, 64);
+    perf_sdpa_prefill(128, 128, 32, 8, 128);
+    perf_sdpa_prefill(128, 128, 32, 8, 256);
+    perf_sdpa_prefill(128, 128, 32, 8, 512);
+    perf_sdpa_prefill(64, 64, 8, 2, 2048);
+
+    perf_sdpa_prefill(128, 128, 32, 1, 64);
+    perf_sdpa_prefill(128, 128, 32, 1, 256);
+
+    perf_sdpa_prefill(80, 96, 14, 2, 128);
+    perf_sdpa_prefill(96, 80, 16, 4, 512);
+    perf_sdpa_prefill(192, 128, 16, 16, 128);
+    perf_sdpa_prefill(256, 192, 8, 8, 64);
 
     return 0;
 }

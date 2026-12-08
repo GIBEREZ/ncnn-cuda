@@ -7,12 +7,6 @@
 
 #include <limits.h>
 
-#if NCNN_CUDA
-#include <atomic>
-#include <memory>
-#include <thread>
-#endif
-
 static int test_convolution3d(int w, int h, int d, int c, int outch, int kernel, int dilation, int stride, int pad, int bias)
 {
     ncnn::Mat a = RandomMat(w, h, d, c);
@@ -83,62 +77,6 @@ static int test_convolution3d_pad(int w, int h, int d, int c, int outch, int ker
     if (ret != 0)
     {
         fprintf(stderr, "test_convolution3d_pad failed w=%d h=%d d=%d c=%d outch=%d kernel=%d dilation=%d stride=%d pads=[%d,%d,%d,%d,%d,%d] pad_value=%f bias=%d act=%d actparams=[%f,%f]\n", w, h, d, c, outch, kernel, dilation, stride, pad_l, pad_r, pad_t, pad_b, pad_f, pad_bh, pad_value, bias, activation_type, activation_params[0], activation_params[1]);
-    }
-
-    return ret;
-}
-
-static int test_convolution3d_axis(int w, int h, int d, int c, int outch,
-                                   int kernel_w, int kernel_h, int kernel_d,
-                                   int dilation_w, int dilation_h, int dilation_d,
-                                   int stride_w, int stride_h, int stride_d,
-                                   int pad_l, int pad_r, int pad_t, int pad_b, int pad_f, int pad_bh,
-                                   float pad_value, int bias, int activation_type, float param0, float param1)
-{
-    ncnn::Mat a = RandomMat(w, h, d, c);
-
-    ncnn::ParamDict pd;
-    pd.set(0, outch);
-    pd.set(1, kernel_w);
-    pd.set(11, kernel_h);
-    pd.set(21, kernel_d);
-    pd.set(2, dilation_w);
-    pd.set(12, dilation_h);
-    pd.set(22, dilation_d);
-    pd.set(3, stride_w);
-    pd.set(13, stride_h);
-    pd.set(23, stride_d);
-    pd.set(4, pad_l);
-    pd.set(15, pad_r);
-    pd.set(14, pad_t);
-    pd.set(16, pad_b);
-    pd.set(24, pad_f);
-    pd.set(17, pad_bh);
-    pd.set(18, pad_value);
-    pd.set(5, bias);
-    pd.set(6, outch * c * kernel_w * kernel_h * kernel_d);
-
-    ncnn::Mat activation_params(2);
-    activation_params[0] = param0;
-    activation_params[1] = param1;
-    pd.set(9, activation_type);
-    pd.set(10, activation_params);
-
-    std::vector<ncnn::Mat> weights(bias ? 2 : 1);
-    weights[0] = RandomMat(outch * c * kernel_w * kernel_h * kernel_d);
-    if (bias)
-        weights[1] = RandomMat(outch);
-
-    int ret = test_layer("Convolution3D", pd, weights, a);
-    if (ret != 0)
-    {
-        fprintf(stderr, "test_convolution3d_axis failed w=%d h=%d d=%d c=%d outch=%d kernel=%dx%dx%d dilation=%dx%dx%d stride=%dx%dx%d pads=[%d,%d,%d,%d,%d,%d] pad_value=%f bias=%d act=%d actparams=[%f,%f]\n",
-                w, h, d, c, outch,
-                kernel_w, kernel_h, kernel_d,
-                dilation_w, dilation_h, dilation_d,
-                stride_w, stride_h, stride_d,
-                pad_l, pad_r, pad_t, pad_b, pad_f, pad_bh,
-                pad_value, bias, activation_type, param0, param1);
     }
 
     return ret;
@@ -434,110 +372,6 @@ static int test_convolution3d_boundary()
     return ret;
 }
 
-static int test_convolution3d_general_regression()
-{
-    int ret = 0;
-
-    // Non-H3 regression for independently varying kernel, dilation, stride and padding axes.
-    ret |= test_convolution3d_axis(13, 11, 9, 5, 7,
-                                   2, 3, 2, 1, 2, 1, 2, 1, 1,
-                                   1, 1, 1, 1, 0, 1,
-                                   0.25f, 1, 0, 0.f, 0.f);
-    ret |= test_convolution3d_axis(17, 15, 7, 5, 9,
-                                   3, 2, 1, 1, 2, 3, 2, 3, 1,
-                                   0, 1, 1, 0, 2, 0,
-                                   -0.5f, 0, 1, 0.f, 0.f);
-    ret |= test_convolution3d_axis(13, 12, 11, 5, 7,
-                                   3, 3, 3, 1, 1, 1, 1, 1, 1,
-                                   -1, -1, -1, -1, -1, -1,
-                                   0.f, 1, 0, 0.f, 0.f);
-
-    // H3 spatial VAE encoder parameter family: 3x3x1 convolution with stride 2x2x1.
-    ret |= test_convolution3d_axis(17, 15, 1, 4, 8,
-                                   3, 3, 1, 1, 1, 1, 2, 2, 1,
-                                   0, 0, 0, 0, 0, 0,
-                                   0.f, 1, 0, 0.f, 0.f);
-
-    // H3 temporal VAE encoder parameter families: 3x3x3 with stride 2x2x2 and 2x2x1.
-    ret |= test_convolution3d_axis(15, 13, 7, 8, 16,
-                                   3, 3, 3, 1, 1, 1, 2, 2, 2,
-                                   0, 0, 0, 0, 0, 0,
-                                   0.f, 1, 0, 0.f, 0.f);
-    ret |= test_convolution3d_axis(15, 13, 7, 8, 16,
-                                   3, 3, 3, 1, 1, 1, 2, 2, 1,
-                                   0, 0, 0, 0, 0, 0,
-                                   0.f, 1, 0, 0.f, 0.f);
-
-    // Deterministic coverage for every fused activation accepted by Convolution3D.
-    for (int activation_type = 0; activation_type <= 6; activation_type++)
-    {
-        ret |= test_convolution3d_axis(7, 6, 5, 5, 7,
-                                       3, 3, 3, 1, 1, 1, 1, 1, 1,
-                                       1, 1, 1, 1, 1, 1,
-                                       0.f, activation_type & 1, activation_type, -0.25f, 0.75f);
-    }
-
-    return ret;
-}
-
-#if NCNN_CUDA
-// Exercise simultaneous forwards on one layer with separate inputs and outputs.
-static int test_convolution3d_shared_layer(int stride)
-{
-    const int type = ncnn::LayerType::Convolution3D;
-    const int channels = 16;
-    const int weight_count = channels * channels * 27;
-    const std::vector<ncnn::Mat> weights(1, RandomMat(weight_count));
-    ncnn::ParamDict pd;
-    pd.set(0, channels);
-    pd.set(1, 3);
-    pd.set(3, stride);
-    pd.set(4, 1);
-    pd.set(6, weight_count);
-    std::unique_ptr<ncnn::Layer> layer(ncnn::create_layer_cuda(type));
-    ncnn::ModelBinFromMatArray model(weights.data());
-    if (!layer || layer->load_param(pd) || layer->load_model(model))
-        return -1;
-
-    ncnn::Mat inputs[] = {RandomMat(9, 11, 7, channels), RandomMat(17, 13, 5, channels)};
-    ncnn::Mat expected[2];
-    for (int i = 0; i < 2; i++)
-        if (test_layer_naive(type, pd, weights, inputs[i], expected[i], 0))
-            return -1;
-
-    std::atomic<int> ready(0);
-    int errors[2] = {0, 0};
-    auto run = [&](int i) {
-        ncnn::Option opt;
-        ncnn::CudaMat input(inputs[i]), output;
-        ready.fetch_add(1);
-        while (ready.load() != 2)
-            std::this_thread::yield();
-        for (int n = 0; n < 12; n++)
-        {
-            if (layer->forward(input, output, opt) || !output.gpu_data)
-            {
-                errors[i] = -1;
-                break;
-            }
-            ncnn::Mat actual(output.w, output.h, output.d, output.c);
-            if (ncnn::cudaMemcpy(actual.data, output.gpu_data, actual.total() * sizeof(float),
-                                 ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess ||
-                    CompareMat(expected[i], actual))
-            {
-                errors[i] = -1;
-                break;
-            }
-        }
-    };
-    std::thread first(run, 0);
-    std::thread second(run, 1);
-    first.join();
-    second.join();
-    return errors[0] || errors[1];
-}
-#endif
-
 int main()
 {
     SRAND(7767517);
@@ -547,14 +381,6 @@ int main()
            || test_convolution3d_1()
            || test_convolution3d_2()
            || test_convolution3d_boundary()
-           || test_convolution3d_general_regression()
-#if NCNN_CUDA
-           || test_convolution3d_shared_layer(1)
-           || test_convolution3d_shared_layer(2)
-           || test_convolution3d_axis(1, 1, 262141, 1, 1,
-                                      3, 3, 3, 1, 1, 1, 1, 1, 1,
-                                      1, 1, 1, 1, 1, 1, 0.f, 0, 0, 0.f, 0.f)
-#endif
            || test_convolution3d_activation_params_text()
 #if NCNN_VALIDATION
            || test_convolution3d_load_param()

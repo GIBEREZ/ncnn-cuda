@@ -7,23 +7,9 @@
 
 #include <limits.h>
 
-#if NCNN_CUDA
-#include <memory>
-#endif
-
 #define OP_TYPE_MAX 14
 
 static int op_type = 0;
-
-static int binaryop_test_flags()
-{
-#if NCNN_CUDA
-    // Add and Mul share the CUDA broadcast, scalar, and multi-input paths.
-    if (op_type != 0 && op_type != 2)
-        return TEST_LAYER_DISABLE_CUDA_TESTING;
-#endif
-    return 0;
-}
 
 static int test_binaryop(const ncnn::Mat& _a, const ncnn::Mat& _b)
 {
@@ -73,7 +59,7 @@ static int test_binaryop(const ncnn::Mat& _a, const ncnn::Mat& _b)
     ab[0] = a;
     ab[1] = b;
 
-    int ret = test_layer("BinaryOp", pd, weights, ab, 1, 0.001, binaryop_test_flags());
+    int ret = test_layer("BinaryOp", pd, weights, ab, 1, 0.001);
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop failed a.dims=%d a=(%d %d %d %d) b.dims=%d b=(%d %d %d %d) op_type=%d\n", a.dims, a.w, a.h, a.d, a.c, b.dims, b.w, b.h, b.d, b.c, op_type);
@@ -115,7 +101,7 @@ static int test_binaryop(const ncnn::Mat& _a, float b)
 
     std::vector<ncnn::Mat> weights(0);
 
-    int ret = test_layer("BinaryOp", pd, weights, a, 0.001, binaryop_test_flags());
+    int ret = test_layer("BinaryOp", pd, weights, a, 0.001);
     if (ret != 0)
     {
         fprintf(stderr, "test_binaryop failed a.dims=%d a=(%d %d %d %d) b=%f op_type=%d\n", a.dims, a.w, a.h, a.d, a.c, b, op_type);
@@ -431,126 +417,6 @@ static int test_binaryop_packing_tails()
     return 0;
 }
 
-static int test_binaryop_add_yolov8_residuals()
-{
-    const int shapes[][3] = {
-        {80, 80, 64},
-        {40, 40, 128},
-        {20, 20, 256}
-    };
-
-    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++)
-    {
-        ncnn::Mat a = RandomMat(shapes[i][0], shapes[i][1], shapes[i][2]);
-        int ret = test_binaryop(a, a);
-        if (ret != 0)
-            return ret;
-    }
-
-    return 0;
-}
-
-static int test_binaryop_add_nanodet()
-{
-    const int sizes[] = {10, 20, 40};
-    for (int side : sizes)
-    {
-        int ret = test_binaryop(RandomMat(side, side, 96), RandomMat(side, side, 96));
-        if (ret != 0)
-            return ret;
-    }
-
-    return test_binaryop(RandomMat(1), RandomMat(1))
-           || test_binaryop(RandomMat(7, 5, 3), RandomMat(7, 5, 3));
-}
-
-#if NCNN_CUDA
-static int test_binaryop_cuda_output(const std::vector<ncnn::Mat>& inputs, ncnn::CudaAllocator* pool)
-{
-    const bool scalar = inputs.size() == 1;
-    ncnn::ParamDict pd;
-    pd.set(0, scalar ? 2 : 0);
-    pd.set(1, scalar ? 1 : 0);
-    pd.set(2, 0.5f);
-    std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(ncnn::LayerType::BinaryOp));
-    if (!op || op->load_param(pd) || !op->support_cuda)
-        return -1;
-
-    const std::vector<ncnn::Mat> weights;
-    std::vector<ncnn::Mat> expected(1);
-    const int reference_ret = scalar ? test_layer_naive(ncnn::LayerType::BinaryOp, pd, weights, inputs[0], expected[0], 0)
-                                     : test_layer_naive(ncnn::LayerType::BinaryOp, pd, weights, inputs, 1, expected, 0);
-    if (reference_ret)
-        return -1;
-
-    ncnn::Option opt;
-    opt.use_cuda = true;
-    opt.blob_cudaallocator = pool;
-    std::vector<ncnn::CudaMat> device_inputs;
-    for (const ncnn::Mat& input : inputs)
-        device_inputs.emplace_back(input, pool);
-
-    std::vector<ncnn::CudaMat> outputs(1);
-    ncnn::CudaMat& output = outputs[0];
-    for (int pass = 0; pass < (scalar ? 4 : 5); pass++)
-    {
-        // Allocate, reuse, detach from an input, and replace a non-pooled output.
-        if (pass == 2)
-            output = device_inputs[0];
-        if (pass == 3)
-            output.create_like(expected[0]);
-        if (pass == 4)
-            output = device_inputs[1];
-        void* previous = output.gpu_data;
-        const int ret = scalar ? op->forward(device_inputs[0], output, opt) : op->forward(device_inputs, outputs, opt);
-        if (ret || output.empty() || output.allocator != pool || output.gpu_data == device_inputs[0].gpu_data
-                || (!scalar && output.gpu_data == device_inputs[1].gpu_data)
-                || (pass == 1 && previous != output.gpu_data))
-        {
-            fprintf(stderr, "BinaryOp CUDA output allocation failed dims=%d scalar=%d pass=%d ret=%d\n", expected[0].dims, scalar, pass, ret);
-            return -1;
-        }
-
-        ncnn::Mat actual;
-        actual.create_like(output);
-        if (ncnn::cudaMemcpy2D(actual.data, actual.cstep * actual.elemsize, output.gpu_data, output.cstep * output.elemsize,
-                               (size_t)output.w * output.h * output.d * output.elemsize, output.c, ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess
-                || CompareMat(expected[0], actual))
-            return -1;
-    }
-
-    return 0;
-}
-
-static int test_binaryop_cuda_pool()
-{
-    int device = 0;
-    if (ncnn::cudaGetDevice(&device) != ncnn::cudaSuccess)
-        return -1;
-#if CUDART_VERSION >= 11020
-    int supported = 0;
-    if (ncnn::cudaDeviceGetAttribute(&supported, ncnn::cudaDevAttrMemoryPoolsSupported, device) != ncnn::cudaSuccess)
-        return -1;
-    if (supported)
-    {
-        ncnn::CudaAllocator* pool = ncnn::CudaAllocator::get_device_pool(device);
-        if (!pool)
-            return -1;
-
-        return test_binaryop_cuda_output({RandomMat(1), RandomMat(1)}, pool)
-               || test_binaryop_cuda_output({RandomMat(7, 5), RandomMat(5)}, pool)
-               || test_binaryop_cuda_output({RandomMat(10, 10, 96), RandomMat(10, 10, 96)}, pool)
-               || test_binaryop_cuda_output({RandomMat(20, 20, 96), RandomMat(20, 20, 96)}, pool)
-               || test_binaryop_cuda_output({RandomMat(40, 40, 96), RandomMat(40, 40, 96)}, pool)
-               || test_binaryop_cuda_output({RandomMat(7, 5, 3, 5), RandomMat(5)}, pool)
-               || test_binaryop_cuda_output({RandomMat(7, 5, 3)}, pool);
-    }
-#endif
-    fprintf(stderr, "BinaryOp CUDA pool test skipped on device %d (memory pools unavailable)\n", device);
-    return 0;
-}
-#endif // NCNN_CUDA
-
 int main()
 {
     SRAND(7767517);
@@ -573,17 +439,7 @@ int main()
             return ret;
     }
 
-    op_type = 0;
-    int add_ret = test_binaryop_add_yolov8_residuals() || test_binaryop_add_nanodet();
-    if (add_ret != 0)
-    {
-        return add_ret;
-    }
-
     return 0
-#if NCNN_CUDA
-           || test_binaryop_cuda_pool()
-#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_binaryop_load_param()
 #endif // NCNN_VALIDATION

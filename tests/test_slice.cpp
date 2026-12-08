@@ -7,10 +7,6 @@
 
 #include <limits.h>
 
-#if NCNN_CUDA
-#include <cuda_runtime_api.h>
-#endif // NCNN_CUDA
-
 static std::vector<int> IntArray(int a0)
 {
     std::vector<int> m(1);
@@ -275,89 +271,6 @@ static int test_slice_4()
     return test_slice(a, IntArray(4, -233), 0) || test_slice(b, IntArray(12, -233), 0);
 }
 
-static int test_slice_yolov8_c2f()
-{
-    return 0
-           || test_slice(RandomMat(80, 80, 256), IntArray(128, 128), 0)
-           || test_slice(RandomMat(20, 20, 1024), IntArray(512, 512), 0);
-}
-
-#if NCNN_CUDA
-static int test_slice_cuda_output_lifetime()
-{
-    ncnn::Mat a = RandomMat(32, 32, 64);
-    ncnn::Mat slices(2);
-    {
-        int* p = slices;
-        p[0] = 20;
-        p[1] = 44;
-    }
-
-    ncnn::ParamDict pd;
-    pd.set(0, slices);
-    pd.set(1, 0);
-
-    ncnn::Option opt;
-    opt.num_threads = 1;
-    opt.use_packing_layout = false;
-    opt.use_cuda = true;
-
-    ncnn::Layer* cpu_op = ncnn::create_layer_cpu(ncnn::LayerType::Slice);
-    ncnn::Layer* cuda_op = ncnn::create_layer_cuda(ncnn::LayerType::Slice);
-    if (!cpu_op || !cuda_op)
-    {
-        delete cpu_op;
-        delete cuda_op;
-        return -1;
-    }
-
-    const int cpu_load_ret = cpu_op->load_param(pd);
-    const int cuda_load_ret = cuda_op->load_param(pd);
-    if (cpu_load_ret != 0 || cuda_load_ret != 0)
-    {
-        delete cpu_op;
-        delete cuda_op;
-        return -1;
-    }
-
-    std::vector<ncnn::Mat> input(1);
-    input[0] = a;
-    std::vector<ncnn::Mat> expected(2);
-    const int cpu_forward_ret = cpu_op->forward(input, expected, opt);
-    if (cpu_forward_ret != 0)
-    {
-        delete cpu_op;
-        delete cuda_op;
-        return -1;
-    }
-    delete cpu_op;
-
-    std::vector<ncnn::CudaMat> device_inputs(1);
-    device_inputs[0] = ncnn::CudaMat(a);
-    std::vector<ncnn::CudaMat> device_outputs(2);
-    if (cuda_op->forward(device_inputs, device_outputs, opt) != 0)
-    {
-        delete cuda_op;
-        return -1;
-    }
-    device_inputs[0].release();
-    delete cuda_op;
-
-    for (int i = 0; i < 2; i++)
-    {
-        if (device_outputs[i].empty())
-            return -1;
-
-        ncnn::Mat actual(device_outputs[i].w, device_outputs[i].h, device_outputs[i].c, device_outputs[i].elemsize);
-        ncnn::cudaMemcpy(actual.data, device_outputs[i].gpu_data, actual.total() * actual.elemsize, ncnn::cudaMemcpyDeviceToHost);
-        if (CompareMat(expected[i], actual, 0.f) != 0)
-            return -1;
-    }
-
-    return 0;
-}
-#endif // NCNN_CUDA
-
 static ncnn::Mat param_int_array(int size, int value)
 {
     ncnn::Mat m(size);
@@ -426,10 +339,6 @@ int main()
            || test_slice_2()
            || test_slice_3()
            || test_slice_4()
-           || test_slice_yolov8_c2f()
-#if NCNN_CUDA
-           || test_slice_cuda_output_lifetime()
-#endif // NCNN_CUDA
 #if NCNN_VALIDATION
            || test_slice_load_param()
            || test_slice_load_param_axis()

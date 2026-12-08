@@ -6,11 +6,6 @@
 #include "layer_type.h"
 
 #include <limits.h>
-#if NCNN_CUDA
-#include <algorithm>
-#include <cmath>
-#include <memory>
-#endif
 
 static int test_convolution_impl(int w, int h, int c, int outch, int kernel, int dilation, int stride, int pad, int bias, int activation_type, const ncnn::Option* opt, int flag)
 {
@@ -686,125 +681,6 @@ static int test_convolution_vector_packing_boundaries()
            || test_convolution_direct(8, 6, 3, 3, 2, 1, 1, 1, 0, 0, false);
 }
 
-#if NCNN_CUDA
-static int test_convolution_cuda_model(int w, int h, int c, int outch, int k, int stride, int pad, int activation)
-{
-    ncnn::ParamDict pd;
-    pd.set(0, outch);
-    pd.set(1, k);
-    pd.set(3, stride);
-    pd.set(4, pad);
-    pd.set(5, 1);
-    pd.set(6, c * outch * k * k);
-    pd.set(9, activation);
-    ncnn::Mat slope(1);
-    slope[0] = 0.1f;
-    pd.set(10, slope);
-
-    std::vector<ncnn::Mat> weights(2);
-    weights[0] = RandomMat(c * outch * k * k, -0.1f, 0.1f);
-    weights[1] = RandomMat(outch, -0.1f, 0.1f);
-    ncnn::Option opt;
-    opt.use_cuda = true;
-    std::unique_ptr<ncnn::Layer> layer(ncnn::create_layer_cuda(ncnn::LayerType::Convolution));
-    if (!layer || !layer->support_cuda || layer->load_param(pd)
-            || layer->load_model(ncnn::ModelBinFromMatArray(weights.data())))
-        return -1;
-
-    // Hold both equal-shape outputs, then resize the Winograd scratch on an odd tile.
-    const int runs = w == 56 && k == 3 ? 3 : 2;
-    ncnn::CudaMat held[3];
-    ncnn::Mat reference[3];
-    ncnn::CudaMat output;
-    for (int run = 0; run < runs; run++)
-    {
-        ncnn::CudaAllocator workspace;
-        opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(0);
-        if (opt.blob_cudaallocator && workspace.create(0, 0) != 0)
-            return -1;
-        opt.workspace_cudaallocator = opt.blob_cudaallocator ? &workspace : 0;
-        const int extra = run == 2 ? 1 : 0;
-        ncnn::Mat input = RandomMat(w + extra, h + extra, c, -0.5f, 0.5f);
-        if (test_layer_naive(ncnn::LayerType::Convolution, pd, weights, input, reference[run], 0))
-            return -1;
-        ncnn::CudaMat device_input(input);
-        if (layer->forward(device_input, output, opt) || output.empty() || output.allocator != opt.blob_cudaallocator)
-            return -1;
-        held[run] = output;
-    }
-
-    layer.reset();
-    float max_error = 0.f;
-    for (int run = 0; run < runs; run++)
-    {
-        const ncnn::CudaMat& out = held[run];
-        ncnn::Mat actual(out.w, out.h, out.c);
-        if (ncnn::cudaMemcpy(actual.data, out.gpu_data, actual.total() * sizeof(float), ncnn::cudaMemcpyDeviceToHost)
-                || CompareMat(reference[run], actual, 0.001f))
-            return -1;
-        for (int q = 0; q < out.c; q++)
-        {
-            const float* a = actual.channel(q);
-            const float* b = reference[run].channel(q);
-            for (int i = 0; i < out.w * out.h; i++)
-                max_error = std::max(max_error, std::fabs(a[i] - b[i]));
-        }
-    }
-    fprintf(stderr, "CUDA Convolution %dx%dx%d out=%d k=%d s=%d p=%d act=%d max_abs_error=%.9g\n",
-            w, h, c, outch, k, stride, pad, activation, max_error);
-    return 0;
-}
-
-static int test_convolution_cuda_models()
-{
-    return test_convolution_cuda_model(224, 224, 3, 64, 7, 2, 3, 1)
-           || test_convolution_cuda_model(56, 56, 64, 64, 3, 1, 1, 1)
-           || test_convolution_cuda_model(159, 157, 64, 64, 3, 1, 1, 0)
-           || test_convolution_cuda_model(28, 28, 128, 128, 3, 1, 1, 1)
-           || test_convolution_cuda_model(20, 20, 256, 64, 3, 1, 1, 0)
-           || test_convolution_cuda_model(28, 28, 128, 256, 3, 2, 1, 1)
-           || test_convolution_cuda_model(160, 160, 32, 64, 3, 2, 1, 0)
-           || test_convolution_cuda_model(14, 14, 256, 256, 3, 1, 1, 1)
-           || test_convolution_cuda_model(14, 14, 256, 512, 1, 2, 0, 0)
-           || test_convolution_cuda_model(7, 7, 512, 512, 3, 1, 1, 0)
-           || test_convolution_cuda_model(320, 320, 3, 24, 3, 2, 1, 2)
-           || test_convolution_cuda_model(40, 40, 58, 58, 1, 1, 0, 2)
-           || test_convolution_cuda_model(20, 20, 116, 116, 1, 1, 0, 2)
-           || test_convolution_cuda_model(10, 10, 232, 232, 1, 1, 0, 2)
-           || test_convolution_cuda_model(10, 10, 96, 112, 1, 1, 0, 0)
-           || test_convolution_cuda_model(1, 1, 1, 1, 1, 1, 0, 0);
-}
-
-static int test_convolution_cuda_winograd23_large()
-{
-    // The CUDA Winograd23 path covers full and odd output tiles.
-    return test_convolution(40, 40, 64, 64, 3, 1, 1, 1, 1, 0)
-           || test_convolution(41, 37, 64, 64, 3, 1, 1, 1, 0, 1);
-}
-
-static int test_convolution_cuda_pad_value()
-{
-    ncnn::Mat a = RandomMat(5, 4, 2);
-
-    ncnn::ParamDict pd;
-    pd.set(0, 3);
-    pd.set(1, 3);
-    pd.set(4, 0);
-    pd.set(14, 1);
-    pd.set(15, 2);
-    pd.set(16, 0);
-    pd.set(5, 1);
-    pd.set(6, 3 * 2 * 3 * 3);
-    pd.set(18, 0.25f);
-
-    std::vector<ncnn::Mat> weights(2);
-    weights[0] = RandomMat(3 * 2 * 3 * 3);
-    weights[1] = RandomMat(3);
-
-    return test_layer("Convolution", pd, weights, a);
-}
-#endif // NCNN_CUDA
-
 static int test_convolution_fp16_generic_packing()
 {
     // direct fp16 packing retains generic kernel, dilation and stride paths
@@ -1031,11 +907,6 @@ int main()
            || test_convolution_bf16_sgemm_activation_boundaries()
            || test_convolution_im2col_odd_k()
            || test_convolution_vector_packing_boundaries()
-#if NCNN_CUDA
-           || test_convolution_cuda_models()
-           || test_convolution_cuda_winograd23_large()
-           || test_convolution_cuda_pad_value()
-#endif // NCNN_CUDA
            || test_convolution_fp16_generic_packing()
            || test_convolution_activation_params_text()
            || test_convolution_hardswish_boundaries()

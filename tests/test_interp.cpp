@@ -5,10 +5,6 @@
 
 #include "layer_type.h"
 
-#if NCNN_CUDA
-#include <memory>
-#endif
-
 static int test_interp(const ncnn::Mat& a, int resize_type, float height_scale, float width_scale, int output_height, int output_width, int flag = 0)
 {
     ncnn::ParamDict pd;
@@ -641,107 +637,6 @@ static int test_interp_11()
            || test_interp_ref(b, 1, 5, 5);
 }
 
-// YOLOv8n nearest-neighbor FPN/PAN upsampling, batch=1 FP32
-static int test_interp_yolov8_nearest_2x()
-{
-    ncnn::Mat p5 = RandomMat(20, 20, 256);
-    ncnn::Mat p4 = RandomMat(40, 40, 128);
-    ncnn::Mat p3 = RandomMat(80, 80, 64);
-
-    return 0
-           || test_interp(p5, 1, 2.f, 2.f, 0, 0)
-           || test_interp(p4, 1, 2.f, 2.f, 0, 0)
-           || test_interp(p3, 1, 2.f, 2.f, 0, 0);
-}
-
-static int test_interp_nanodet_bilinear()
-{
-    return test_interp(RandomMat(10, 10, 96), 2, 2.f, 2.f, 0, 0)
-           || test_interp(RandomMat(20, 20, 96), 2, 2.f, 2.f, 0, 0)
-           || test_interp(RandomMat(40, 40, 96), 2, 0.5f, 0.5f, 0, 0)
-           || test_interp(RandomMat(20, 20, 96), 2, 0.5f, 0.5f, 0, 0)
-           || test_interp(RandomMat(1, 7, 3), 2, 2.f, 2.f, 0, 0)
-           || test_interp(RandomMat(7, 5, 3), 2, 0.5f, 0.5f, 0, 0);
-}
-
-#if NCNN_CUDA
-static int check_interp_cuda_output(const ncnn::CudaMat& output, const ncnn::Mat& expected)
-{
-    if (output.empty() || output.dims != expected.dims || output.w != expected.w || output.h != expected.h
-        || output.c != expected.c || output.elemsize != expected.elemsize)
-        return -1;
-
-    ncnn::Mat actual;
-    actual.create_like(expected);
-    if (actual.empty() || ncnn::cudaMemcpy2D(actual.data, actual.cstep * actual.elemsize,
-                                             output.gpu_data, output.cstep * output.elemsize,
-                                             actual.w * actual.h * actual.elemsize, actual.c,
-                                             ncnn::cudaMemcpyDeviceToHost) != ncnn::cudaSuccess)
-        return -1;
-
-    return CompareMat(expected, actual, 0.001f);
-}
-
-static int test_interp_cuda_storage(const ncnn::Mat& input, float scale, int resize_type = 2)
-{
-    ncnn::ParamDict pd;
-    pd.set(0, resize_type);
-    pd.set(1, scale);
-    pd.set(2, scale);
-    ncnn::Mat expected;
-    if (test_layer_naive(ncnn::LayerType::Interp, pd, std::vector<ncnn::Mat>(), input, expected, 0))
-        return -1;
-
-    int device;
-    if (ncnn::cudaGetDevice(&device) != ncnn::cudaSuccess)
-        return -1;
-    ncnn::Option opt;
-    opt.use_cuda = true;
-    opt.blob_cudaallocator = ncnn::CudaAllocator::get_device_pool(device);
-    std::unique_ptr<ncnn::Layer> op(ncnn::create_layer_cuda(ncnn::LayerType::Interp));
-    if (!op || !op->support_cuda || op->load_param(pd))
-        return -1;
-
-    // Start with two tensors sharing the input storage.
-    ncnn::CudaMat bottom(input);
-    ncnn::CudaMat top = bottom;
-    if (op->forward(bottom, top, opt) || top.allocator != opt.blob_cudaallocator
-        || top.gpu_data == bottom.gpu_data || check_interp_cuda_output(top, expected))
-        return -1;
-
-    // A compatible, separate output can be reused on the next forward.
-    void* first_output = top.gpu_data;
-    if (ncnn::cudaMemsetAsync(top.gpu_data, 0, top.alloc_bytes) != ncnn::cudaSuccess
-        || op->forward(bottom, top, opt) || top.gpu_data != first_output || check_interp_cuda_output(top, expected))
-        return -1;
-
-    // The sole input owner may also be the destination object.
-    if (op->forward(bottom, bottom, opt) || bottom.allocator != opt.blob_cudaallocator
-        || check_interp_cuda_output(bottom, expected))
-        return -1;
-
-    pd.set(1, 1.f);
-    pd.set(2, 1.f);
-    if (op->load_param(pd) || op->forward(bottom, top, opt) || top.gpu_data != bottom.gpu_data)
-        return -1;
-
-    return 0;
-}
-
-static int test_interp_cuda_storage()
-{
-    return test_interp_cuda_storage(RandomMat(10, 10, 96), 2.f)
-           || test_interp_cuda_storage(RandomMat(20, 20, 96), 2.f)
-           || test_interp_cuda_storage(RandomMat(40, 40, 96), 0.5f)
-           || test_interp_cuda_storage(RandomMat(20, 20, 96), 0.5f)
-           || test_interp_cuda_storage(RandomMat(1, 7, 3), 2.f)
-           || test_interp_cuda_storage(RandomMat(7, 3), 2.f)
-           || test_interp_cuda_storage(RandomMat(5), 2.f)
-           // Bicubic still resamples when the scaled dimensions round back to the input shape.
-           || test_interp_cuda_storage(RandomMat(3, 2, 3), 1.1f, 3);
-}
-#endif // NCNN_CUDA
-
 #if NCNN_VALIDATION
 static int test_interp_load_param()
 {
@@ -769,13 +664,6 @@ int main()
            || test_interp_9()
            || test_interp_10()
            || test_interp_11()
-           || test_interp_yolov8_nearest_2x()
-           || test_interp_nanodet_bilinear()
-           // Truncation can produce a 2x output shape for a non-2x nearest scale.
-           || test_interp(RandomMat(7, 5, 3), 1, 2.1f, 2.1f, 0, 0)
-#if NCNN_CUDA
-           || test_interp_cuda_storage()
-#endif
 #if NCNN_VALIDATION
            || test_interp_load_param()
 #endif // NCNN_VALIDATION

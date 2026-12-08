@@ -42,7 +42,6 @@ int main()
     perf_innerproduct(4096, 0, 0, 1000, 1);
     perf_innerproduct(2048, 0, 0, 1000, 1);
     perf_innerproduct(7, 7, 512, 4096, 1);
-    perf_innerproduct(1, 1, 512, 1000, 1);
 
     return 0;
 }

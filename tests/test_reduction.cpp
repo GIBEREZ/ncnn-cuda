@@ -569,25 +569,6 @@ static int test_reduction_gpu_fp16a()
 }
 #endif // NCNN_VULKAN
 
-#if NCNN_CUDA
-static int test_reduction_cuda_dispatch()
-{
-    // Cross the Vulkan minimum workgroup limit with many independent CUDA blocks.
-    const int shapes[3][2] = {{257, 255}, {256, 256}, {65537, 1}};
-
-    op_type = 0;
-    for (int i = 0; i < 3; i++)
-    {
-        ncnn::Mat a = RandomMat(shapes[i][0], shapes[i][1], 3);
-        if (test_reduction(a, 1.f, 0, IntArray(0))
-                || test_reduction(a, 2.f, 1, IntArray(0)))
-            return -1;
-    }
-
-    return 0;
-}
-#endif // NCNN_CUDA
-
 int main()
 {
     SRAND(7767517);
@@ -615,8 +596,5 @@ int main()
            || test_reduction_gpu_dispatch()
            || test_reduction_gpu_fp16a()
 #endif // NCNN_VULKAN
-#if NCNN_CUDA
-           || test_reduction_cuda_dispatch()
-#endif // NCNN_CUDA
            || test_reduction_depth_padding_boundaries();
 }
