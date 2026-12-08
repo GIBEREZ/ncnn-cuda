@@ -28,7 +28,7 @@ public:
 private:
     int forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
     static int create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cache, int new_seqlen,
-                                         int num_kv_heads, int head_dim, const Option& opt);
+                                         int num_kv_heads, int head_dim, size_t elemsize, const Option& opt);
 
     mutable std::mutex submission_mutex;
     mutable CudaMat workspace_cuda;
@@ -39,4 +39,4 @@ private:
 
 #endif // NCNN_CUDA
 
-#endif // NCNN_SDPA_CUDA_H // NCNN_SDPA_CUDA_H
+#endif // NCNN_SDPA_CUDA_H

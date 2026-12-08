@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -357,12 +358,84 @@ static int launch_permute_direct(const CudaMat& bottom_blob, CudaMat& top_blob)
     return check_permute_launch();
 }
 
+// order 2 exchanges the row and channel axes but preserves contiguous rows.
+static __global__ void permute_row_vectors(const uint4* src, uint4* dst, int w, int h, int c,
+                                          size_t in_cstep, size_t out_cstep, int count)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned)count)
+        return;
+
+    const int row = i / w;
+    const int x = i % w;
+    const int channel = row % c;
+    const int y = row / c;
+    dst[y * out_cstep + channel * w + x] = src[channel * in_cstep + y * w + x];
+}
+
+static bool vector_rows_aligned(const CudaMat& input, const CudaMat& output)
+{
+    const size_t lanes = 16 / input.elemsize;
+    return input.w % lanes == 0 && input.cstep % lanes == 0 && output.cstep % lanes == 0
+           && ((reinterpret_cast<uintptr_t>(input.gpu_data) | reinterpret_cast<uintptr_t>(output.gpu_data)) & 15) == 0;
+}
+
+static int permute_contiguous_rows(const CudaMat& input, CudaMat& output)
+{
+    const int lanes = 16 / (int)input.elemsize;
+    const int w = input.w / lanes;
+    const int count = w * input.h * input.c;
+    permute_row_vectors<<<1 + (count - 1) / 256, 256>>>(static_cast<const uint4*>(input.gpu_data),
+        static_cast<uint4*>(output.gpu_data), w, input.h, input.c, input.cstep / lanes, output.cstep / lanes, count);
+    return check_permute_launch();
+}
+
+// Strides are measured in 16-bit words for either storage format.
+static __global__ void permute_words_kernel(const unsigned short* src, unsigned short* dst,
+                                            int w, int h, int d, int count, size_t cstep,
+                                            size_t sx, size_t sy, size_t sz, size_t sc)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned)count)
+        return;
+    const int x = i % w;
+    const int row = i / w;
+    const int y = row % h;
+    const int slab = row / h;
+    const int z = slab % d;
+    const int c = slab / d;
+    dst[c * cstep + ((size_t)z * h + y) * w + x] = src[x * sx + y * sy + z * sz + c * sc];
+}
+
+int permute_cuda_16bit(const CudaMat& input, CudaMat& output, const int* axes)
+{
+    if (input.dims == 3 && axes[1] == 2 && axes[0] == 0 && vector_rows_aligned(input, output))
+        return permute_contiguous_rows(input, output);
+
+    const size_t strides[] = {1u, (size_t)input.w, input.dims == 3 ? input.cstep : (size_t)input.w * input.h, input.cstep};
+    const size_t sz = input.dims == 4 ? strides[axes[2]] : 0;
+    const size_t sc = input.dims >= 3 ? strides[axes[input.dims - 1]] : 0;
+    const int count = output.w * output.h * output.d * output.c;
+    permute_words_kernel<<<1 + (count - 1) / 256, 256>>>(static_cast<const unsigned short*>(input.gpu_data),
+        static_cast<unsigned short*>(output.gpu_data), output.w, output.h, output.d, count, output.cstep,
+        strides[axes[0]], strides[axes[1]], sz, sc);
+    return check_permute_launch();
+}
+
 int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
 {
     const int dims = bottom_blob.dims;
 
     if (dims == 2)
     {
+        if (bottom_blob.w == 1 || bottom_blob.h == 1)
+        {
+            const size_t bytes = (size_t)bottom_blob.w * bottom_blob.h * bottom_blob.elemsize;
+            const cudaError_t err = cudaMemcpyAsync(top_blob.gpu_data, bottom_blob.gpu_data, bytes, cudaMemcpyDeviceToDevice);
+            if (err != cudaSuccess)
+                NCNN_LOGE("  *  CUDA Permute forward failed  %s", cudaGetErrorString(err));
+            return err == cudaSuccess ? 0 : -1;
+        }
         const unsigned int tiles_x = ((unsigned int)bottom_blob.w + 31) / 32;
         const unsigned int tiles_y = ((unsigned int)bottom_blob.h + 31) / 32;
         permute_2d_transpose_kernel<<<tiles_x * tiles_y, dim3(32, 8)>>>(
@@ -373,6 +446,9 @@ int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
 
     if (dims == 3)
     {
+        if (order_type == 2 && vector_rows_aligned(bottom_blob, top_blob))
+            return permute_contiguous_rows(bottom_blob, top_blob);
+
         if (order_type == 1)
         {
             const dim3 block(32, 32);

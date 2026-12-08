@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <float.h>
@@ -454,6 +455,8 @@ static int sdpa_cuda_launch_tiled16_attention(const CudaMat& query, const CudaMa
                                               const CudaMat* attn_mask, CudaMat& output, float scale,
                                               int num_heads_per_group)
 {
+    if (value.w > 256)
+        return 1;
     const int max_dim = query.w > value.w ? query.w : value.w;
     const size_t shared_bytes = ((size_t)32 * (max_dim + 1) + 16 * 32 + 16 * (query.w + 1)) * sizeof(float);
     if (shared_bytes > 48u * 1024u)
@@ -536,15 +539,27 @@ static int sdpa_cuda_launch_tiled_attention(const CudaMat& query, const CudaMat&
 // computes a key dot product using contiguous loads across the head dimension.
 static constexpr int decode_keys_per_block = 256;
 
-__global__ void sdpa_cuda_decode_kernel(const float* __restrict__ query,
-                                        const float* __restrict__ key,
-                                        const float* __restrict__ value,
-                                        const float* __restrict__ attn_mask,
-                                        float* __restrict__ workspace,
-                                        float* __restrict__ output,
-                                        SDPACudaParam p, int split_count)
+// Keep BF16 loads and stores byte-compatible with the scalar NCNN conversion.
+struct SDPABFloat
 {
-    const int head = blockIdx.x / split_count;
+    unsigned short bits;
+
+    __device__ operator float() const { return __uint_as_float((unsigned int)bits << 16); }
+    __device__ void operator=(float value) { bits = (__float_as_uint(value) + 0x8000u) >> 16; }
+};
+
+template<typename Storage, typename Mask>
+__global__ void sdpa_cuda_decode_kernel(const Storage* __restrict__ query,
+                                        const Storage* __restrict__ key,
+                                        const Storage* __restrict__ value,
+                                        const Mask* __restrict__ attn_mask,
+                                        float* __restrict__ workspace,
+                                        Storage* __restrict__ output,
+                                        SDPACudaParam p, int split_count, int row_offset)
+{
+    const int query_row = row_offset + blockIdx.x / split_count;
+    const int head = query_row / p.src_seqlen;
+    const int row = query_row % p.src_seqlen;
     const int split = blockIdx.x % split_count;
     const int kv_head = head / p.num_heads_per_group;
     const int lane = threadIdx.x & 31;
@@ -555,24 +570,24 @@ __global__ void sdpa_cuda_decode_kernel(const float* __restrict__ query,
     __shared__ float warp_values[8];
     __shared__ float max_score;
 
-    const float* qptr = query + (size_t)head * p.query_cstep;
-    const float* kptr_base = key + (size_t)kv_head * p.key_cstep + (size_t)key_start * p.embed_dim;
-    const float* vptr_base = value + (size_t)kv_head * p.value_cstep + (size_t)key_start * p.out_embed_dim;
-    const float* maskptr = attn_mask ? attn_mask + key_start : 0;
+    const Storage* qptr = query + (size_t)head * p.query_cstep + (size_t)row * p.embed_dim;
+    const Storage* kptr_base = key + (size_t)kv_head * p.key_cstep + (size_t)key_start * p.embed_dim;
+    const Storage* vptr_base = value + (size_t)kv_head * p.value_cstep + (size_t)key_start * p.out_embed_dim;
+    const Mask* maskptr = attn_mask ? attn_mask + (size_t)row * p.mask_w + key_start : 0;
     if (maskptr && p.attn_mask_channels > 1)
         maskptr += (size_t)head * p.mask_cstep;
 
     float row_max = -FLT_MAX;
     for (int j = warp; j < key_count; j += 8)
     {
-        const float* kptr = kptr_base + (size_t)j * p.embed_dim;
+        const Storage* kptr = kptr_base + (size_t)j * p.embed_dim;
         float dot = 0.f;
         for (int d = lane; d < p.embed_dim; d += 32)
             dot = fmaf(qptr[d], kptr[d], dot);
         dot = sdpa_cuda_warp_sum(dot);
         if (lane == 0)
         {
-            const float score = dot * p.scale + (maskptr ? maskptr[j] : 0.f);
+            const float score = dot * p.scale + (maskptr ? (float)maskptr[j] : 0.f);
             scores[j] = score;
             row_max = fmaxf(row_max, score);
         }
@@ -604,7 +619,7 @@ __global__ void sdpa_cuda_decode_kernel(const float* __restrict__ query,
     }
     __syncthreads();
 
-    float* result = output + (size_t)head * p.output_cstep;
+    Storage* result = output + (size_t)head * p.output_cstep + (size_t)row * p.out_embed_dim;
     float* partial = workspace ? workspace + (size_t)blockIdx.x * (p.out_embed_dim + 2u) : 0;
     if (partial && threadIdx.x == 0)
     {
@@ -623,12 +638,14 @@ __global__ void sdpa_cuda_decode_kernel(const float* __restrict__ query,
     }
 }
 
+template<typename Storage>
 __global__ void sdpa_cuda_merge_decode_kernel(const float* __restrict__ workspace,
-                                              float* __restrict__ output, SDPACudaParam p, int split_count)
+                                              Storage* __restrict__ output, SDPACudaParam p, int split_count, int row_offset)
 {
     const size_t stride = p.out_embed_dim + 2u;
     const float* partial = workspace + (size_t)blockIdx.x * split_count * stride;
-    float* result = output + (size_t)blockIdx.x * p.output_cstep;
+    const int query_row = row_offset + blockIdx.x;
+    Storage* result = output + (size_t)(query_row / p.src_seqlen) * p.output_cstep + (size_t)(query_row % p.src_seqlen) * p.out_embed_dim;
 
     __shared__ float row_max;
     __shared__ float row_sum;
@@ -679,21 +696,27 @@ static bool sdpa_cuda_prepare_workspace(CudaMat& workspace, size_t count)
     return true;
 }
 
-static int sdpa_cuda_launch_decode_attention(const CudaMat& query, const CudaMat& key, const CudaMat& value,
+template<typename Storage, typename Mask>
+static int sdpa_cuda_launch_split_attention(const CudaMat& query, const CudaMat& key, const CudaMat& value,
                                              const CudaMat* attn_mask, CudaMat& output, float scale,
                                              int num_heads_per_group, CudaMat& workspace)
 {
     const int split_count = (key.h - 1) / decode_keys_per_block + 1;
+    const int rows = query.h * query.c;
+    int tile_rows = rows;
     float* partial = 0;
     if (split_count > 1)
     {
-        if (!sdpa_cuda_prepare_workspace(workspace, (size_t)query.c * split_count * (value.w + 2u)))
+        const size_t per_row = (size_t)split_count * (value.w + 2u);
+        const size_t max_rows = sdpa_workspace_limit / sizeof(float) / per_row;
+        tile_rows = max_rows < (size_t)rows ? (int)max_rows : rows;
+        if (tile_rows == 0 || !sdpa_cuda_prepare_workspace(workspace, tile_rows * per_row))
             return 1;
         partial = (float*)workspace.gpu_data;
     }
 
     SDPACudaParam p;
-    p.src_seqlen = 1;
+    p.src_seqlen = query.h;
     p.dst_seqlen = key.h;
     p.embed_dim = query.w;
     p.out_embed_dim = value.w;
@@ -710,16 +733,35 @@ static int sdpa_cuda_launch_decode_attention(const CudaMat& query, const CudaMat
     p.output_cstep = output.cstep;
     p.mask_cstep = attn_mask ? attn_mask->cstep : 0;
     p.scale = scale;
-    sdpa_cuda_decode_kernel<<<query.c * split_count, 256, 0, cudaStreamLegacy>>>(
-        (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
-        attn_mask ? (const float*)attn_mask->gpu_data : 0, partial, (float*)output.gpu_data, p, split_count);
+    for (int first = 0; first < rows; first += tile_rows)
+    {
+        const int count = std::min(tile_rows, rows - first);
+        sdpa_cuda_decode_kernel<Storage, Mask><<<count * split_count, 256, 0, cudaStreamLegacy>>>(
+            (const Storage*)query.gpu_data, (const Storage*)key.gpu_data, (const Storage*)value.gpu_data,
+            attn_mask ? (const Mask*)attn_mask->gpu_data : 0, partial, (Storage*)output.gpu_data, p, split_count, first);
+        if (sdpa_cuda_check_error() != 0)
+            return -1;
+        if (partial)
+        {
+            sdpa_cuda_merge_decode_kernel<<<count, 128, 0, cudaStreamLegacy>>>(partial, (Storage*)output.gpu_data, p, split_count, first);
+            if (sdpa_cuda_check_error() != 0)
+                return -1;
+        }
+    }
+    return 0;
+}
 
-    const int ret = sdpa_cuda_check_error();
-    if (ret != 0 || !partial)
-        return ret;
-
-    sdpa_cuda_merge_decode_kernel<<<query.c, 128, 0, cudaStreamLegacy>>>(partial, (float*)output.gpu_data, p, split_count);
-    return sdpa_cuda_check_error();
+template<typename Narrow>
+static int sdpa_cuda_launch_storage(const CudaMat& query, const CudaMat& key, const CudaMat& value, const CudaMat* mask,
+                                    CudaMat& output, float scale, int heads_per_group, CudaMat& workspace)
+{
+    // QK and PV reductions, exponentials and normalization stay in FP32 for either
+    // arithmetic setting. Even a single legal FP16 query/key product can exceed 65504.
+    if (query.elemsize == 4u)
+        return sdpa_cuda_launch_split_attention<float, Narrow>(query, key, value, mask, output, scale, heads_per_group, workspace);
+    if (mask && mask->elemsize == 4u)
+        return sdpa_cuda_launch_split_attention<Narrow, float>(query, key, value, mask, output, scale, heads_per_group, workspace);
+    return sdpa_cuda_launch_split_attention<Narrow, Narrow>(query, key, value, mask, output, scale, heads_per_group, workspace);
 }
 
 // Short score rows fit in four registers per lane and need no block barriers.
@@ -1000,7 +1042,8 @@ void sdpa_cuda_destroy_cublas(void* cublas_handle)
     }
 }
 
-__global__ void sdpa_cuda_append_kernel(float* __restrict__ destination, const float* __restrict__ source,
+template<typename Storage>
+__global__ void sdpa_cuda_append_kernel(Storage* __restrict__ destination, const Storage* __restrict__ source,
                                         int row_count, int row_size, size_t destination_cstep,
                                         size_t source_cstep, int destination_row_offset, int channels)
 {
@@ -1022,18 +1065,23 @@ static int sdpa_cuda_append(CudaMat& destination, const CudaMat& source, int des
     const int threads = 256;
     const size_t required_blocks = (total + threads - 1) / threads;
     const int blocks = required_blocks > 4096 ? 4096 : (int)required_blocks;
-    sdpa_cuda_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
-        (float*)destination.gpu_data, (const float*)source.gpu_data, source.h, source.w,
-        destination.cstep, source.cstep, destination_row_offset, source.c);
+    if (source.elemsize == 2u)
+        sdpa_cuda_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            (unsigned short*)destination.gpu_data, (const unsigned short*)source.gpu_data, source.h, source.w,
+            destination.cstep, source.cstep, destination_row_offset, source.c);
+    else
+        sdpa_cuda_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            (float*)destination.gpu_data, (const float*)source.gpu_data, source.h, source.w,
+            destination.cstep, source.cstep, destination_row_offset, source.c);
     return sdpa_cuda_check_error();
 }
 
 int SDPA_cuda::create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cache, int new_seqlen,
-                                        int num_kv_heads, int head_dim, const Option& opt)
+                                        int num_kv_heads, int head_dim, size_t elemsize, const Option& opt)
 {
     CudaAllocator* allocator = opt.kvcache_cudaallocator;
     const int output_capacity = !new_cache.empty() && new_cache.allocator == allocator ? (int)(new_cache.cstep / new_cache.w) : 0;
-    if (output_capacity >= new_seqlen && new_cache.w == head_dim && new_cache.c == num_kv_heads && new_cache.elemsize == 4u
+    if (output_capacity >= new_seqlen && new_cache.w == head_dim && new_cache.c == num_kv_heads && new_cache.elemsize == elemsize
             && new_cache.gpu_data != cache.gpu_data)
     {
         if (!cache.empty())
@@ -1056,7 +1104,7 @@ int SDPA_cuda::create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cach
 
     const int capacity = kvcache_capacity(current_capacity, new_seqlen, opt.kvcache_max_seqlen_hint);
     CudaMat grown;
-    grown.create(head_dim, capacity, num_kv_heads, (size_t)4u, allocator);
+    grown.create(head_dim, capacity, num_kv_heads, elemsize, allocator);
     if (grown.empty())
     {
         NCNN_LOGE("  *  CUDA SDPA forward error: KV cache allocation failed for %d rows", capacity);
@@ -1116,10 +1164,10 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     {
         CudaMat& cached_key = top_blobs[1];
         CudaMat& cached_value = top_blobs[2];
-        int ret = create_or_grow_cuda_cache(*past_key, cached_key, dst_seqlen, cur_key.c, query.w, opt);
+        int ret = create_or_grow_cuda_cache(*past_key, cached_key, dst_seqlen, cur_key.c, query.w, query.elemsize, opt);
         if (ret != 0)
             return ret;
-        ret = create_or_grow_cuda_cache(*past_value, cached_value, dst_seqlen, cur_value.c, cur_value.w, opt);
+        ret = create_or_grow_cuda_cache(*past_value, cached_value, dst_seqlen, cur_value.c, cur_value.w, cur_value.elemsize, opt);
         if (ret != 0)
             return ret;
 
@@ -1135,14 +1183,25 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     }
 
     const float actual_scale = scale == 0.f ? (float)(1.0 / sqrt((double)query.w)) : scale;
+    if (query.elemsize == 2u || (mask && mask->elemsize == 2u))
+    {
+        const int heads_per_group = query.c / key.c;
+        int ret = opt.use_bf16_storage
+                ? sdpa_cuda_launch_storage<SDPABFloat>(query, key, value, mask, top_blobs[0], actual_scale, heads_per_group, workspace_cuda)
+                : sdpa_cuda_launch_storage<__half>(query, key, value, mask, top_blobs[0], actual_scale, heads_per_group, workspace_cuda);
+        return ret == 1 ? -100 : ret;
+    }
     if (query.h == 1)
     {
-        const int decode_ret = sdpa_cuda_launch_decode_attention(
+        const int decode_ret = sdpa_cuda_launch_split_attention<float, float>(
             query, key, value, mask, top_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda);
         if (decode_ret != 1)
             return decode_ret;
     }
-    if (!mask && query.h >= 48 && key.h >= 48 && query.w >= 64 && value.w >= 64)
+    // Short rows fit in two key tiles. Fuse both products with softmax to
+    // avoid the launch and intermediate traffic of three separate operations.
+    const bool short_prefill = query.h <= 64 && query.h % 16 == 0 && key.h <= 64 && query.w <= 128 && value.w <= 128;
+    if (!mask && !short_prefill && query.h >= 48 && key.h >= 48 && query.w >= 64 && value.w >= 64)
     {
         const int cublas_ret = sdpa_cuda_launch_cublas_attention(
             query, key, value, top_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda, cublas_handle_cuda);

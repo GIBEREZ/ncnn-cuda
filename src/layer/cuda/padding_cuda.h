@@ -3,18 +3,28 @@
 
 #ifndef NCNN_PADDING_CUDA_H
 #define NCNN_PADDING_CUDA_H
-#include "layer.h"
 
+#include "padding.h"
+
+#if NCNN_CUDA
 namespace ncnn {
-    class Padding_cuda : public Layer
+    void padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
+                      int type, float value, unsigned short value16, const void* per_channel_values);
+
+    class Padding_cuda : public Padding
     {
     public:
         Padding_cuda();
-        virtual int upload_model(const Option& opt);
+        int load_model(const ModelBin& mb) override;
         using Layer::forward;
-        virtual int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+
+    private:
+        CudaMat per_channel_values;
+        CudaMat per_channel_fp16;
+        CudaMat per_channel_bf16;
     };
-}
+} // namespace ncnn
+#endif // NCNN_CUDA
 
-
-#endif //NCNN_PADDING_CUDA_H
+#endif // NCNN_PADDING_CUDA_H

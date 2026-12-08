@@ -3,11 +3,107 @@
 
 #include "deconvolution_cuda.h"
 
+#if NCNN_CUDA
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <climits>
 
 namespace ncnn {
+
+namespace {
+
+// NCNN scalar BF16 rounds halfway values away from zero.
+struct BFloat16
+{
+    unsigned short bits;
+    __device__ operator float() const { return __uint_as_float((unsigned int)bits << 16); }
+};
+
+template<typename T>
+__device__ T encode(float x)
+{
+    return static_cast<T>(x);
+}
+
+// Match the pack1 scalar CPU conversion, including halfway values and underflow.
+template<>
+__device__ __half encode(float x)
+{
+    const unsigned int bits = __float_as_uint(x);
+    const unsigned int sign = (bits >> 16) & 0x8000u;
+    const unsigned int exponent = (bits >> 23) & 255u;
+    const unsigned int mantissa = bits & 0x7fffffu;
+    if (exponent < 113u) return __ushort_as_half(sign);
+    if (exponent >= 143u)
+        return __ushort_as_half(sign | (exponent == 255u && mantissa ? 0x7e00u : 0x7c00u));
+    return __ushort_as_half(sign | (((exponent - 112u) << 10) + ((mantissa + 0x1000u) >> 13)));
+}
+
+template<>
+__device__ BFloat16 encode(float x)
+{
+    return BFloat16{(unsigned short)((__float_as_uint(x) + 0x8000u) >> 16)};
+}
+
+template<typename T>
+__device__ float product(T x, T y, bool)
+{
+    return (float)x * (float)y;
+}
+
+template<>
+__device__ float product(__half x, __half y, bool half_arithmetic)
+{
+#if __CUDA_ARCH__ >= 530
+    if (half_arithmetic)
+        return __half2float(__hmul(x, y));
+#endif
+    return __half2float(x) * __half2float(y);
+}
+
+template<typename T>
+__global__ void pack_model16(const float* src, T* dst, int count)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        dst[i] = encode<T>(src[i]);
+}
+
+static int pack_model_blob(const CudaMat& src, CudaMat& dst, bool bf16)
+{
+    if (!dst.empty()) return 0;
+    CudaMat packed(src.w, (size_t)2u);
+    if (src.empty() || packed.empty())
+    {
+        return deconvolution_cuda_error(-100, "packed model allocation");
+    }
+    const float* data = static_cast<const float*>(src.gpu_data);
+    const int blocks = (src.w - 1) / 256 + 1;
+    if (bf16)
+        pack_model16<<<blocks, 256>>>(data, static_cast<BFloat16*>(packed.gpu_data), src.w);
+    else
+        pack_model16<<<blocks, 256>>>(data, static_cast<__half*>(packed.gpu_data), src.w);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        return deconvolution_cuda_error(-1, cudaGetErrorString(err));
+    }
+    dst = packed;
+    return 0;
+}
+
+} // namespace
+
+int Deconvolution_cuda::prepare_model16(bool bf16) const
+{
+    std::lock_guard<std::mutex> lock(weight_mutex);
+    const int slot = bf16 ? 1 : 0;
+    int ret = pack_model_blob(weight_blob, weight16[slot], bf16);
+    if (ret || !bias_term) return ret;
+    return pack_model_blob(bias_blob, bias16[slot], bf16);
+}
 
 static __device__ __forceinline__ float deconvolution_cuda_activation(float v, int activation_type, float param0, float param1)
 {
@@ -101,10 +197,45 @@ static int deconvolution_cuda_compute_shape(
     return shape.out_w > 0 && shape.out_h > 0 ? 0 : -100;
 }
 
+// A small channel reduction fits in one thread. Fusing the dot product with
+// the border checks avoids staging a GEMM workspace for these small images.
+static __global__ void deconvolution_direct3x3(const float* input, const float* weights, const float* bias,
+                                                float* output, int w, int h, int inch, size_t in_step, int outw,
+                                                int outh, size_t out_step, int outch, int left, int top,
+                                                int activation, float param0, float param1)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int spatial = outw * outh;
+    if (i >= spatial * outch) return;
+    const int oc = i / spatial;
+    const int pos = i - oc * spatial;
+    const int y = pos / outw;
+    const int x = pos - y * outw;
+    float sum = bias ? bias[oc] : 0.f;
+    #pragma unroll
+    for (int ky = 0; ky < 3; ky++)
+    {
+        int sy = y + top - ky;
+        if ((unsigned)sy >= (unsigned)h) continue;
+        #pragma unroll
+        for (int kx = 0; kx < 3; kx++)
+        {
+            int sx = x + left - kx;
+            if ((unsigned)sx >= (unsigned)w) continue;
+            const float* in = input + sy * w + sx;
+            const float* k = weights + ((oc * 3 + ky) * 3 + kx) * inch;
+            for (int q = 0; q < inch; q++)
+                sum += in[(size_t)q * in_step] * k[q];
+        }
+    }
+    output[oc * out_step + pos] = deconvolution_cuda_activation(sum, activation, param0, param1);
+}
+
+template<typename T>
 __global__ void deconvolution_col2im_kernel(
     const float* col,
-    const float* bias,
-    float* output,
+    const T* bias,
+    T* output,
     int inch,
     int h,
     int w,
@@ -136,11 +267,29 @@ __global__ void deconvolution_col2im_kernel(
     const int oy = spatial / outw;
     const int ox = spatial - oy * outw;
 
-    float sum = bias_term ? bias[oc] : 0.f;
+    float sum = bias_term ? (float)bias[oc] : 0.f;
     const int raw_y = oy + crop_top;
     const int raw_x = ox + crop_left;
     const int maxk = kernel_w * kernel_h;
     const int n = h * w;
+    if (kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1)
+    {
+        #pragma unroll
+        for (int ky = 0; ky < 3; ky++)
+        {
+            const int sy = raw_y - ky * dilation_h;
+            if ((unsigned)sy >= (unsigned)h) continue;
+            #pragma unroll
+            for (int kx = 0; kx < 3; kx++)
+            {
+                const int sx = raw_x - kx * dilation_w;
+                if ((unsigned)sx < (unsigned)w)
+                    sum += col[((oc * 3 + ky) * 3 + kx) * n + sy * w + sx];
+            }
+        }
+        output[(size_t)oc * out_cstep + spatial] = encode<T>(deconvolution_cuda_activation(sum, activation_type, act_param0, act_param1));
+        return;
+    }
     for (int ky = 0; ky < kernel_h; ky++)
     {
         const int sy_dilated = raw_y - ky * dilation_h;
@@ -170,14 +319,15 @@ __global__ void deconvolution_col2im_kernel(
         }
     }
 
-    output[(size_t)oc * out_cstep + spatial] = deconvolution_cuda_activation(sum, activation_type, act_param0, act_param1);
+    output[(size_t)oc * out_cstep + spatial] = encode<T>(deconvolution_cuda_activation(sum, activation_type, act_param0, act_param1));
 }
 
+template<typename T, bool Transposed>
 __global__ void deconvolution_dynamic_kernel(
-    const float* input,
-    const float* weight,
-    const float* bias,
-    float* output,
+    const T* input,
+    const T* weight,
+    const T* bias,
+    T* output,
     size_t in_cstep,
     size_t weight_cstep,
     size_t out_cstep,
@@ -198,7 +348,7 @@ __global__ void deconvolution_dynamic_kernel(
     int bias_term,
     int activation_type,
     float act_param0,
-    float act_param1)
+    float act_param1, bool half_arithmetic)
 {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     const int spatial_size = outw * outh;
@@ -214,11 +364,12 @@ __global__ void deconvolution_dynamic_kernel(
     const int raw_x = ox + crop_left;
     const int maxk = kernel_w * kernel_h;
 
-    float sum = bias_term ? bias[oc] : 0.f;
+    float sum = bias_term ? (float)bias[oc] : 0.f;
     for (int q = 0; q < inch; q++)
     {
-        const float* inptr = input + (size_t)q * in_cstep;
-        const float* kptr = weight + (size_t)q * weight_cstep + (size_t)oc * maxk;
+        const T* inptr = input + (size_t)q * in_cstep;
+        const T* kptr = Transposed ? weight + (size_t)oc * maxk * inch + q
+                                   : weight + (size_t)q * weight_cstep + (size_t)oc * maxk;
 
         for (int ky = 0; ky < kernel_h; ky++)
         {
@@ -244,12 +395,13 @@ __global__ void deconvolution_dynamic_kernel(
                 if (sx >= w)
                     continue;
 
-                sum += inptr[sy * w + sx] * kptr[ky * kernel_w + kx];
+                const int k = ky * kernel_w + kx;
+                sum += product(inptr[sy * w + sx], kptr[Transposed ? (size_t)k * inch : k], half_arithmetic);
             }
         }
     }
 
-    output[(size_t)oc * out_cstep + spatial] = deconvolution_cuda_activation(sum, activation_type, act_param0, act_param1);
+    output[(size_t)oc * out_cstep + spatial] = encode<T>(deconvolution_cuda_activation(sum, activation_type, act_param0, act_param1));
 }
 
 void* deconvolution_cuda_create_cublas_handle()
@@ -279,11 +431,12 @@ int Deconvolution_cuda::forward_cuda(
     const CudaMat& weight_blob,
     const CudaMat& bias_blob,
     int inch,
-    CudaMat& top_blob) const
+    CudaMat& top_blob, const Option& opt) const
 {
     if (bottom_blob.dims != 2 && bottom_blob.dims != 3)
-        return -100;
-    if (bottom_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
+        return deconvolution_cuda_error(-100, "unsupported input dimensions");
+    const size_t bytes = bottom_blob.elemsize;
+    if (weight_blob.elemsize != bytes || (bias_term && bias_blob.elemsize != bytes))
         return -100;
 
     const int w = bottom_blob.w;
@@ -306,46 +459,17 @@ int Deconvolution_cuda::forward_cuda(
 
     const bool reuse_top_blob = !top_blob.empty()
                                 && top_blob.gpu_data != bottom_blob.gpu_data
-                                && top_blob.elemsize == sizeof(float)
+                                && top_blob.elemsize == bytes
                                 && top_blob.w == shape.out_w
                                 && top_blob.h == shape.out_h
                                 && top_blob.c == num_output;
     if (!reuse_top_blob)
     {
         top_blob.release();
-        top_blob.create(shape.out_w, shape.out_h, num_output, sizeof(float));
+        top_blob.create(shape.out_w, shape.out_h, num_output, bytes);
         if (top_blob.empty())
-            return -100;
+            return deconvolution_cuda_error(-100, "output allocation failed");
     }
-
-    const int col_size = n * m;
-    if (col_blob.empty() || col_blob.elemsize != sizeof(float) || col_blob.w != col_size)
-    {
-        col_blob.release();
-        col_blob.create(col_size, sizeof(float));
-        if (col_blob.empty())
-            return -100;
-    }
-
-    const float alpha = 1.f;
-    const float beta = 0.f;
-    const cublasStatus_t status = cublasSgemm(
-                                      (cublasHandle_t)cublas_handle,
-                                      CUBLAS_OP_N,
-                                      CUBLAS_OP_N,
-                                      n,
-                                      m,
-                                      inch,
-                                      &alpha,
-                                      static_cast<const float*>(bottom_blob.gpu_data),
-                                      (int)bottom_blob.cstep,
-                                      static_cast<const float*>(weight_blob.gpu_data),
-                                      inch,
-                                      &beta,
-                                      static_cast<float*>(col_blob.gpu_data),
-                                      n);
-    if (status != CUBLAS_STATUS_SUCCESS)
-        return -1;
 
     float act_param0 = 0.f;
     float act_param1 = 0.f;
@@ -357,45 +481,121 @@ int Deconvolution_cuda::forward_cuda(
     const int total = num_output * shape.out_w * shape.out_h;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    deconvolution_col2im_kernel<<<blocks, threads>>>(
-        static_cast<const float*>(col_blob.gpu_data),
-        bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
-        static_cast<float*>(top_blob.gpu_data),
-        inch,
-        h,
-        w,
-        shape.out_h,
-        shape.out_w,
-        top_blob.cstep,
-        num_output,
-        kernel_w,
-        kernel_h,
-        dilation_w,
-        dilation_h,
-        stride_w,
-        stride_h,
-        shape.crop_left,
-        shape.crop_top,
-        bias_term,
-        activation_type,
-        act_param0,
-        act_param1);
+    if (bytes == 4u && inch <= 16 && kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1 &&
+        dilation_w == 1 && dilation_h == 1 && total <= 8192)
+    {
+        deconvolution_direct3x3<<<blocks, threads>>>(static_cast<const float*>(bottom_blob.gpu_data),
+            static_cast<const float*>(weight_blob.gpu_data), bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
+            static_cast<float*>(top_blob.gpu_data), w, h, inch, bottom_blob.cstep, shape.out_w, shape.out_h,
+            top_blob.cstep, num_output, shape.crop_left, shape.crop_top, activation_type, act_param0, act_param1);
+        const cudaError_t err = cudaGetLastError();
+        return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
+    }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    // The handle and column buffer belong to the layer. Submit GEMM and col2im
+    // together on its default stream when extractors share a model.
+    std::lock_guard<std::mutex> lock(weight_mutex);
+    const int col_size = n * m;
+    if (col_blob.empty() || col_blob.elemsize != sizeof(float) || col_blob.w != col_size)
+    {
+        col_blob.release();
+        col_blob.create(col_size, sizeof(float));
+        if (col_blob.empty())
+            return deconvolution_cuda_error(-100, "GEMM workspace allocation failed");
+    }
+
+    const float alpha = 1.f;
+    const float beta = 0.f;
+    cublasStatus_t status;
+    if (bytes == 2u)
+    {
+        const cudaDataType_t data_type = opt.use_bf16_storage ? CUDA_R_16BF : CUDA_R_16F;
+        // An exact widening product and FP32 accumulator preserve the overlap sum.
+        // Pedantic mode excludes reduced-precision reductions with arithmetic disabled.
+        const cublasComputeType_t compute = opt.use_fp16_arithmetic && !opt.use_bf16_storage
+                                          ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        status = cublasGemmEx((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                              n, m, inch, &alpha, bottom_blob.gpu_data, data_type, (int)bottom_blob.cstep,
+                              weight_blob.gpu_data, data_type, inch, &beta, col_blob.gpu_data, CUDA_R_32F,
+                              n, compute, CUBLAS_GEMM_DEFAULT);
+    }
+    else
+    {
+        status = cublasSgemm((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                             n, m, inch, &alpha, static_cast<const float*>(bottom_blob.gpu_data),
+                             (int)bottom_blob.cstep, static_cast<const float*>(weight_blob.gpu_data),
+                             inch, &beta, static_cast<float*>(col_blob.gpu_data), n);
+    }
+    // Some CUDA devices do not implement the requested mixed-precision GEMM.
+    const bool direct = bytes == 2u && (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH);
+    if (status != CUBLAS_STATUS_SUCCESS && !direct)
+    {
+        NCNN_LOGE("  *  CUDA Deconvolution forward failed: cuBLAS status %d", (int)status);
+        return -1;
+    }
+
+    auto launch = [&](auto type) {
+        using T = decltype(type);
+        if (direct)
+        {
+            deconvolution_dynamic_kernel<T, true><<<blocks, threads>>>(
+                static_cast<const T*>(bottom_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
+                static_cast<const T*>(bias_blob.gpu_data), static_cast<T*>(top_blob.gpu_data),
+                bottom_blob.cstep, 0, top_blob.cstep, inch, h, w, shape.out_h, shape.out_w, num_output,
+                kernel_w, kernel_h, dilation_w, dilation_h, stride_w, stride_h, shape.crop_left, shape.crop_top,
+                bias_term, activation_type, act_param0, act_param1, false);
+            return;
+        }
+        deconvolution_col2im_kernel<<<blocks, threads>>>(
+            static_cast<const float*>(col_blob.gpu_data),
+            bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0,
+            static_cast<T*>(top_blob.gpu_data),
+            inch,
+            h,
+            w,
+            shape.out_h,
+            shape.out_w,
+            top_blob.cstep,
+            num_output,
+            kernel_w,
+            kernel_h,
+            dilation_w,
+            dilation_h,
+            stride_w,
+            stride_h,
+            shape.crop_left,
+            shape.crop_top,
+            bias_term,
+            activation_type,
+            act_param0,
+            act_param1);
+    };
+    if (bytes == 4u)
+        launch(float{});
+    else if (opt.use_bf16_storage)
+        launch(BFloat16{});
+    else
+        launch(__half{});
+
+    const cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) return 0;
+    return deconvolution_cuda_error(-1, cudaGetErrorString(err));
 }
 
-int Deconvolution_cuda::forward_dynamic(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs) const
+int Deconvolution_cuda::forward_dynamic(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
 {
     if (bottom_blobs.size() < 2 || (bias_term && bottom_blobs.size() < 3))
-        return -100;
+        return deconvolution_cuda_error(-100, "missing dynamic weights or bias");
 
     const CudaMat& bottom_blob = bottom_blobs[0];
     const CudaMat& weight = bottom_blobs[1];
-    if ((bottom_blob.dims != 2 && bottom_blob.dims != 3) || bottom_blob.elemsize != sizeof(float))
+    const size_t bytes = bottom_blob.elemsize;
+    if ((bottom_blob.dims != 2 && bottom_blob.dims != 3) ||
+        (bytes != 4u && !(bytes == 2u && (opt.use_fp16_storage || opt.use_bf16_storage))))
         return -100;
-    if (weight.dims != 4 || weight.elemsize != sizeof(float))
+    if (weight.dims != 4 || weight.elemsize != bytes)
         return -100;
-    if (bias_term && (bottom_blobs[2].dims != 1 || bottom_blobs[2].elemsize != sizeof(float)))
+    if (bias_term && (bottom_blobs[2].dims != 1 || bottom_blobs[2].w != weight.d || bottom_blobs[2].elemsize != bytes))
         return -100;
 
     const int w = bottom_blob.w;
@@ -418,9 +618,9 @@ int Deconvolution_cuda::forward_dynamic(const std::vector<CudaMat>& bottom_blobs
     top_blobs.resize(1);
     CudaMat& top_blob = top_blobs[0];
     top_blob.release();
-    top_blob.create(shape.out_w, shape.out_h, outch, sizeof(float));
+    top_blob.create(shape.out_w, shape.out_h, outch, bytes);
     if (top_blob.empty())
-        return -100;
+        return deconvolution_cuda_error(-100, "output allocation failed");
 
     float act_param0 = 0.f;
     float act_param1 = 0.f;
@@ -432,34 +632,48 @@ int Deconvolution_cuda::forward_dynamic(const std::vector<CudaMat>& bottom_blobs
     const int total = outch * shape.out_w * shape.out_h;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    deconvolution_dynamic_kernel<<<blocks, threads>>>(
-        static_cast<const float*>(bottom_blob.gpu_data),
-        static_cast<const float*>(weight.gpu_data),
-        bias_term ? static_cast<const float*>(bottom_blobs[2].gpu_data) : 0,
-        static_cast<float*>(top_blob.gpu_data),
-        bottom_blob.cstep,
-        weight.cstep,
-        top_blob.cstep,
-        inch,
-        h,
-        w,
-        shape.out_h,
-        shape.out_w,
-        outch,
-        kernel_w,
-        kernel_h,
-        dilation_w,
-        dilation_h,
-        stride_w,
-        stride_h,
-        shape.crop_left,
-        shape.crop_top,
-        bias_term,
-        activation_type,
-        act_param0,
-        act_param1);
+    auto launch = [&](auto type) {
+        using T = decltype(type);
+        deconvolution_dynamic_kernel<T, false><<<blocks, threads>>>(
+            static_cast<const T*>(bottom_blob.gpu_data),
+            static_cast<const T*>(weight.gpu_data),
+            bias_term ? static_cast<const T*>(bottom_blobs[2].gpu_data) : 0,
+            static_cast<T*>(top_blob.gpu_data),
+            bottom_blob.cstep,
+            weight.cstep,
+            top_blob.cstep,
+            inch,
+            h,
+            w,
+            shape.out_h,
+            shape.out_w,
+            outch,
+            kernel_w,
+            kernel_h,
+            dilation_w,
+            dilation_h,
+            stride_w,
+            stride_h,
+            shape.crop_left,
+            shape.crop_top,
+            bias_term,
+            activation_type,
+            act_param0,
+            act_param1, opt.use_fp16_arithmetic);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    };
+    if (bytes == 4u)
+        launch(float{});
+    else if (opt.use_bf16_storage)
+        launch(BFloat16{});
+    else
+        launch(__half{});
+
+    const cudaError_t err = cudaGetLastError();
+    if (err == cudaSuccess) return 0;
+    return deconvolution_cuda_error(-1, cudaGetErrorString(err));
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

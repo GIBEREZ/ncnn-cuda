@@ -14,20 +14,21 @@
 
 namespace ncnn {
 
-class Slice_cuda : public Slice
-{
-public:
-    Slice_cuda();
+    int slice_cuda_copy_generic(const CudaMat& bottom_blob, CudaMat& top_blob, int dims, int axis, int offset);
+    int slice_cuda_channel_pair(const CudaMat& input, CudaMat& first, CudaMat& second);
 
-    using Slice::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+    class Slice_cuda : public Slice
+    {
+    public:
+        Slice_cuda();
 
-private:
-    mutable std::mutex output_cache_lock;
-    mutable std::vector<std::unique_ptr<CudaMat> > output_cache;
-};
+        using Layer::forward;
+        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
 
-int slice_cuda_copy_generic(const CudaMat& bottom_blob, CudaMat& top_blob, int dims, int axis, int offset);
+    private:
+        mutable std::mutex output_cache_lock;
+        mutable std::vector<std::unique_ptr<CudaMat> > output_cache;
+    };
 
 } // namespace ncnn
 

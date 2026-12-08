@@ -7,6 +7,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <limits.h>
 
 namespace ncnn {
@@ -524,6 +525,66 @@ __global__ void convolution3d_cuda_im2col_3x3x3_kernel(
     }
 }
 
+// Each block projects 64 spatial positions to 32 channels. Adjacent lanes load
+// four consecutive values, including for the 64 independent Winograd transforms.
+template<bool Final>
+static __global__ void convolution3d_projection(const float* input, const float* weights, const float* bias,
+                                                float* output, int spatial, int inch, int outch,
+                                                int in_step, int out_step, int activation, float p0, float p1)
+{
+    __shared__ float4 src[8][16];
+    __shared__ __align__(16) float filter[32][8];
+    const int x = blockIdx.x * 64 + threadIdx.x * 4;
+    const int oc = blockIdx.y * 32 + threadIdx.y;
+    const int tid = threadIdx.y * 16 + threadIdx.x;
+    input += (size_t)blockIdx.z * inch * in_step;
+    weights += (size_t)blockIdx.z * outch * inch;
+    output += (size_t)blockIdx.z * outch * out_step;
+    float4 sums[4] = {};
+    for (int k = 0; k < inch; k += 8)
+    {
+        src[threadIdx.y][threadIdx.x] = x < spatial
+            ? *(const float4*)(input + (size_t)(k + threadIdx.y) * in_step + x) : make_float4(0, 0, 0, 0);
+        if (tid < 64)
+        {
+            const int channel = blockIdx.y * 32 + tid / 2;
+            const int offset = (tid % 2) * 4;
+            *(float4*)&filter[tid / 2][offset] = *(const float4*)(weights + (size_t)channel * inch + k + offset);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+        {
+            const float4 v = src[j][threadIdx.x];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                const float f = filter[threadIdx.y + 8 * i][j];
+                sums[i].x = fmaf(v.x, f, sums[i].x);
+                sums[i].y = fmaf(v.y, f, sums[i].y);
+                sums[i].z = fmaf(v.z, f, sums[i].z);
+                sums[i].w = fmaf(v.w, f, sums[i].w);
+            }
+        }
+        __syncthreads();
+    }
+    if (x >= spatial)
+        return;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        if (Final)
+        {
+            const float b = bias ? bias[oc + i * 8] : 0.f;
+            sums[i].x = convolution3d_cuda_activation(sums[i].x + b, activation, p0, p1);
+            sums[i].y = convolution3d_cuda_activation(sums[i].y + b, activation, p0, p1);
+            sums[i].z = convolution3d_cuda_activation(sums[i].z + b, activation, p0, p1);
+            sums[i].w = convolution3d_cuda_activation(sums[i].w + b, activation, p0, p1);
+        }
+        *(float4*)(output + (size_t)(oc + i * 8) * out_step + x) = sums[i];
+    }
+}
+
 __global__ void convolution3d_cuda_bias_activation_kernel(
     float* output,
     const float* bias,
@@ -549,6 +610,53 @@ __global__ void convolution3d_cuda_bias_activation_kernel(
         v += bias[oc];
 
     *p = convolution3d_cuda_activation(v, activation_type, param0, param1);
+}
+
+// One warp per input channel accumulates the 27 taps for 32 output positions.
+// A block reduces up to eight channels and writes the activated result once.
+static __global__ void convolution3d_downsample(const float* in, const float* weight, const float* bias, float* out,
+                                               int w, int h, int d, int channels, int in_step, int ow, int oh,
+                                               int count, int out_step, int left, int top, int front, float pad,
+                                               int activation, float p0, float p1)
+{
+    __shared__ float partial[8][32];
+    const int n = blockIdx.x * 32 + threadIdx.x;
+    const int q = threadIdx.y;
+    const int oc = blockIdx.y;
+    float sum = 0.f;
+    if (q < channels && n < count)
+    {
+        const int x = (n % ow) * 2 - left;
+        const int y = ((n / ow) % oh) * 2 - top;
+        const int z = (n / (ow * oh)) * 2 - front;
+        const float* f = weight + ((size_t)oc * channels + q) * 27;
+#pragma unroll
+        for (int kz = 0; kz < 3; kz++)
+        {
+#pragma unroll
+            for (int ky = 0; ky < 3; ky++)
+            {
+                const bool row_valid = (unsigned)(z + kz) < (unsigned)d && (unsigned)(y + ky) < (unsigned)h;
+#pragma unroll
+                for (int kx = 0; kx < 3; kx++)
+                {
+                    const float v = row_valid && (unsigned)(x + kx) < (unsigned)w
+                        ? in[(size_t)q * in_step + ((size_t)(z + kz) * h + y + ky) * w + x + kx] : pad;
+                    sum = fmaf(v, f[(kz * 3 + ky) * 3 + kx], sum);
+                }
+            }
+        }
+    }
+    partial[q][threadIdx.x] = sum;
+    __syncthreads();
+    if (q == 0 && n < count)
+    {
+        float value = bias ? bias[oc] : 0.f;
+#pragma unroll
+        for (int ic = 0; ic < 8; ic++)
+            value += partial[ic][threadIdx.x];
+        out[(size_t)oc * out_step + n] = convolution3d_cuda_activation(value, activation, p0, p1);
+    }
 }
 
 // Small reductions do not amortize im2col and a separate GEMM launch.
@@ -816,6 +924,205 @@ static int convolution3d_cuda_compute_output_size(
     return outw > 0 && outh > 0 && outd > 0 ? 0 : -100;
 }
 
+static __device__ __forceinline__ unsigned short pack16(float value, bool bf16)
+{
+    // NCNN rounds BF16 halfway cases up in unsigned bit representation.
+    return bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16)
+                : __half_as_ushort(__float2half_rn(value));
+}
+
+static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
+{
+    return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
+}
+
+static __global__ void pack_weights16(const float* weights, unsigned short* packed, int count, bool bf16)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)count)
+        packed[i] = pack16(weights[i], bf16);
+}
+
+static int prepare_weights16(const CudaMat& weights, CudaMat& packed, bool bf16)
+{
+    if (!packed.empty())
+        return 0;
+    CudaMat result;
+    result.create(weights.w, (size_t)2u);
+    if (result.empty())
+        return -100;
+    pack_weights16<<<(weights.w - 1) / 256 + 1, 256, 0, cudaStreamLegacy>>>(
+        (const float*)weights.gpu_data, (unsigned short*)result.gpu_data, weights.w, bf16);
+    if (cudaGetLastError() != cudaSuccess)
+        return -1;
+    packed = result;
+    return 0;
+}
+
+struct Convolution3DGeometry16
+{
+    int w, h, d, outw, outh, n, k, outch;
+    int kw, kh, kd, sw, sh, sd, dw, dh, dd, left, top, front;
+    int input_step, output_step, weight_step;
+    int activation;
+    float pad, param0, param1;
+};
+
+static __device__ __forceinline__ unsigned short sample16(const unsigned short* input, int pos, int k,
+                                                          const Convolution3DGeometry16& g, unsigned short pad)
+{
+    const int x = pos % g.outw * g.sw - g.left + k % g.kw * g.dw;
+    const int y = pos / g.outw % g.outh * g.sh - g.top + k / g.kw % g.kh * g.dh;
+    const int z = pos / (g.outw * g.outh) * g.sd - g.front + k / (g.kw * g.kh) % g.kd * g.dd;
+    if ((unsigned)x >= (unsigned)g.w || (unsigned)y >= (unsigned)g.h || (unsigned)z >= (unsigned)g.d)
+        return pad;
+    const int ic = k / (g.kw * g.kh * g.kd);
+    return input[(size_t)ic * g.input_step + ((size_t)z * g.h + y) * g.w + x];
+}
+
+static __global__ void im2col16(const unsigned short* in, unsigned short* cols, Convolution3DGeometry16 g, bool bf16, int start, int count)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= count)
+        return;
+    const unsigned short pad = pack16(g.pad, bf16);
+    for (int k = blockIdx.y; k < g.k; k += gridDim.y)
+        cols[(size_t)k * count + pos] = sample16(in, start + pos, k, g, pad);
+}
+
+static __global__ void finish16(const float* sums, const float* bias, unsigned short* out, Convolution3DGeometry16 g, bool bf16, int start, int count)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= count)
+        return;
+    for (int oc = blockIdx.y; oc < g.outch; oc += gridDim.y)
+    {
+        const float v = sums[(size_t)oc * count + pos] + (bias ? bias[oc] : 0.f);
+        out[(size_t)oc * g.output_step + start + pos] = pack16(convolution3d_cuda_activation(v, g.activation, g.param0, g.param1), bf16);
+    }
+}
+
+template<bool BF16, bool HalfProduct>
+static __global__ void direct16(const unsigned short* in, const unsigned short* weights, const float* bias, unsigned short* out,
+                                Convolution3DGeometry16 g)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= g.n)
+        return;
+    const unsigned short pad = pack16(g.pad, BF16);
+    for (int oc = blockIdx.y; oc < g.outch; oc += gridDim.y)
+    {
+        float sum = bias ? bias[oc] : 0.f;
+        for (int k = 0; k < g.k; k++)
+        {
+            const float a = unpack16(sample16(in, pos, k, g, pad), BF16);
+            const size_t i = (size_t)oc * g.weight_step + k;
+            const float b = unpack16(weights[i], BF16);
+            if (HalfProduct)
+                sum += __half2float(__hmul(__float2half_rn(a), __float2half_rn(b)));
+            else
+                sum = fmaf(a, b, sum);
+        }
+        out[(size_t)oc * g.output_step + pos] = pack16(convolution3d_cuda_activation(sum, g.activation, g.param0, g.param1), BF16);
+    }
+}
+
+static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
+                     const Convolution3DGeometry16& g, cublasHandle_t handle, CudaMat& columns, CudaMat& sums, const Option& opt)
+{
+    const bool bf16 = opt.use_bf16_storage;
+    const bool half_arithmetic = !bf16 && opt.use_fp16_arithmetic;
+    const unsigned short* in = (const unsigned short*)input.gpu_data;
+    unsigned short* out = (unsigned short*)output.gpu_data;
+    const dim3 grid((g.n - 1) / 128 + 1, g.outch < 65535 ? g.outch : 65535);
+    // Small convolutions can fuse bias and activation in one launch.
+    if (handle && (size_t)g.n * g.k * g.outch >= 128 * 1024)
+    {
+        const bool pointwise = g.kw * g.kh * g.kd == 1 && g.sw == 1 && g.sh == 1 && g.sd == 1 &&
+                               !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
+        // Bound im2col and accumulation scratch for long audio clips and video volumes.
+        const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
+        const size_t capacity = (2u * 1024 * 1024) / bytes_per_position;
+        int tile = g.n;
+        if (capacity < (size_t)tile)
+            tile = capacity >= 128 ? (int)(capacity / 128 * 128) : capacity ? (int)capacity : 1;
+        if (!pointwise && (columns.empty() || columns.w < g.k * tile))
+            columns.create(g.k * tile, (size_t)2u);
+        if (sums.empty() || sums.w < tile * g.outch)
+            sums.create(tile * g.outch, sizeof(float));
+        if ((!pointwise && columns.empty()) || sums.empty())
+            return -100;
+        const float alpha = 1.f, beta = 0.f;
+        const cudaDataType_t dtype = bf16 ? CUDA_R_16BF : CUDA_R_16F;
+        const cublasComputeType_t compute = half_arithmetic || bf16 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        for (int start = 0; start < g.n;)
+        {
+            const int count = tile < g.n - start ? tile : g.n - start;
+            const dim3 blocks((count - 1) / 128 + 1, grid.y);
+            if (!pointwise)
+            {
+                const dim3 gather(blocks.x, g.k < 65535 ? g.k : 65535);
+                im2col16<<<gather, 128, 0, cudaStreamLegacy>>>(in, (unsigned short*)columns.gpu_data, g, bf16, start, count);
+                if (cudaGetLastError() != cudaSuccess)
+                    return -1;
+            }
+            const cublasStatus_t status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, g.outch, g.k,
+                    &alpha, pointwise ? in + start : columns.gpu_data, dtype, pointwise ? g.input_step : count,
+                    weights.gpu_data, dtype, g.weight_step, &beta, sums.gpu_data, CUDA_R_32F, count, compute, CUBLAS_GEMM_DEFAULT);
+            if (status == CUBLAS_STATUS_ARCH_MISMATCH || status == CUBLAS_STATUS_NOT_SUPPORTED)
+                break;
+            if (status != CUBLAS_STATUS_SUCCESS)
+            {
+                NCNN_LOGE("  *  CUDA Convolution3D forward failed  cublasGemmEx status=%d", (int)status);
+                return -1;
+            }
+            finish16<<<blocks, 128, 0, cudaStreamLegacy>>>((const float*)sums.gpu_data, (const float*)bias.gpu_data,
+                                                         out, g, bf16, start, count);
+            if (cudaGetLastError() != cudaSuccess)
+                return -1;
+            start += count;
+            if (start == g.n)
+                return 0;
+        }
+    }
+    if (bf16)
+        direct16<true, false><<<grid, 128, 0, cudaStreamLegacy>>>(in, (const unsigned short*)weights.gpu_data, (const float*)bias.gpu_data, out, g);
+    else if (half_arithmetic)
+        direct16<false, true><<<grid, 128, 0, cudaStreamLegacy>>>(in, (const unsigned short*)weights.gpu_data, (const float*)bias.gpu_data, out, g);
+    else
+        direct16<false, false><<<grid, 128, 0, cudaStreamLegacy>>>(in, (const unsigned short*)weights.gpu_data, (const float*)bias.gpu_data, out, g);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int Convolution3D_cuda::forward16(const CudaMat& in, CudaMat& out, const Option& opt) const
+{
+    if (in.empty() || in.dims != 4 || &in == &out || (!opt.use_bf16_storage && !opt.use_fp16_storage) ||
+        weight_blob.empty() || (bias_term && bias_blob.empty()))
+        return -1;
+    const int k = weight_data_size / num_output;
+    if ((int64_t)in.c * kernel_w * kernel_h * kernel_d != k)
+        return -1;
+    int ow, oh, od, left, top, front;
+    if (convolution3d_cuda_compute_output_size(in.w, in.h, in.d, kernel_w, kernel_h, kernel_d,
+            stride_w, stride_h, stride_d, dilation_w, dilation_h, dilation_d, pad_left, pad_right,
+            pad_top, pad_bottom, pad_front, pad_behind, ow, oh, od, left, top, front))
+        return -100;
+    if (out.empty() || out.dims != 4 || out.w != ow || out.h != oh || out.d != od || out.c != num_output ||
+        out.elemsize != 2u || out.allocator != opt.blob_cudaallocator || NCNN_XADD(out.refcount, 0) != 1)
+        out.create(ow, oh, od, num_output, (size_t)2u, opt.blob_cudaallocator);
+    if (out.empty())
+        return -100;
+    CudaMat& packed = opt.use_bf16_storage ? weight_bf16 : weight_fp16;
+    const int ret = prepare_weights16(weight_blob, packed, opt.use_bf16_storage);
+    if (ret)
+        return ret;
+    const Convolution3DGeometry16 g = {in.w, in.h, in.d, ow, oh, ow * oh * od, k, num_output, kernel_w, kernel_h, kernel_d,
+        stride_w, stride_h, stride_d, dilation_w, dilation_h, dilation_d, left, top, front,
+        (int)in.cstep, (int)out.cstep, k, activation_type, pad_value,
+        activation_params.w > 0 ? activation_params[0] : 0.f, activation_params.w > 1 ? activation_params[1] : 0.f};
+    return execute16(in, packed, bias_blob, out, g, (cublasHandle_t)cublas_handle, columns16, sums16, opt);
+}
+
 int convolution3d_cuda_forward(
     const CudaMat& bottom_blob,
     const CudaMat& weight_blob,
@@ -938,6 +1245,16 @@ int convolution3d_cuda_forward(
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
 
+    if (kernel_w == 3 && kernel_h == 3 && kernel_d == 3 && stride_w == 2 && stride_h == 2 && stride_d == 2 &&
+        dilation_w == 1 && dilation_h == 1 && dilation_d == 1 && inch <= 8 && num_output <= 16 && outsize <= 512)
+    {
+        convolution3d_downsample<<<dim3((outsize - 1) / 32 + 1, num_output), dim3(32, 8), 0, cudaStreamLegacy>>>(
+            input, (const float*)weight_blob.gpu_data, bias_term ? (const float*)bias.gpu_data : 0, output,
+            inw, inh, ind, inch, in_cstep, outw, outh, outsize, out_cstep, effective_pad_left, effective_pad_top,
+            effective_pad_front, pad_value, activation_type, param0, param1);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
     if (!is_1x1x1s1d1 && !is_3x3x3s1d1 && K <= 128 && outsize <= 1024 && num_output <= 16)
     {
         const dim3 grid((outsize + 31) / 32, num_output);
@@ -1009,24 +1326,36 @@ int convolution3d_cuda_forward(
                 if (cudaGetLastError() != cudaSuccess)
                     return -1;
 
-                const cublasStatus_t status = cublasSgemmStridedBatched(
-                                                  cublas_handle,
-                                                  CUBLAS_OP_N, CUBLAS_OP_N,
-                                                  block_count, num_output, inch,
-                                                  &alpha,
-                                                  transformed_input,
-                                                  block_count,
-                                                  (long long)block_count * inch,
-                                                  static_cast<const float*>(weight_winograd_blob.gpu_data),
-                                                  inch,
-                                                  (long long)inch * num_output,
-                                                  &beta,
-                                                  transformed_output,
-                                                  block_count,
-                                                  (long long)block_count * num_output,
-                                                  CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM);
-                if (status != CUBLAS_STATUS_SUCCESS)
-                    return -233;
+                if (inch % 8 == 0 && num_output % 32 == 0 && num_output >= 64 && num_output / 32 <= 65535 && block_count % 4 == 0 && block_count <= 256)
+                {
+                    const dim3 grid((block_count + 63) / 64, num_output / 32, CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM);
+                    convolution3d_projection<false><<<grid, dim3(16, 8), 0, cudaStreamLegacy>>>(
+                        transformed_input, (const float*)weight_winograd_blob.gpu_data, 0, transformed_output,
+                        block_count, inch, num_output, block_count, block_count, 0, 0.f, 0.f);
+                    if (cudaGetLastError() != cudaSuccess)
+                        return -1;
+                }
+                else
+                {
+                    const cublasStatus_t status = cublasSgemmStridedBatched(
+                                                      cublas_handle,
+                                                      CUBLAS_OP_N, CUBLAS_OP_N,
+                                                      block_count, num_output, inch,
+                                                      &alpha,
+                                                      transformed_input,
+                                                      block_count,
+                                                      (long long)block_count * inch,
+                                                      static_cast<const float*>(weight_winograd_blob.gpu_data),
+                                                      inch,
+                                                      (long long)inch * num_output,
+                                                      &beta,
+                                                      transformed_output,
+                                                      block_count,
+                                                      (long long)block_count * num_output,
+                                                      CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM);
+                    if (status != CUBLAS_STATUS_SUCCESS)
+                        return -233;
+                }
 
                 const int output_total = num_output * block_count;
                 convolution3d_cuda_winograd_output_kernel<<<(output_total + threads - 1) / threads, threads, 0, cudaStreamLegacy>>>(
@@ -1046,6 +1375,14 @@ int convolution3d_cuda_forward(
 
     if (is_1x1x1s1d1 && no_padding)
     {
+        if (outsize % 4 == 0 && inch % 8 == 0 && inch <= 64 && num_output % 32 == 0 && num_output / 32 <= 65535)
+        {
+            const dim3 grid((outsize - 1) / 64 + 1, num_output / 32);
+            convolution3d_projection<true><<<grid, dim3(16, 8), 0, cudaStreamLegacy>>>(
+                input, (const float*)weight_blob.gpu_data, bias_term ? (const float*)bias.gpu_data : 0, output,
+                outsize, inch, num_output, in_cstep, out_cstep, activation_type, param0, param1);
+            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        }
         const cublasStatus_t status = cublasSgemm(
                                           cublas_handle,
                                           CUBLAS_OP_N, CUBLAS_OP_N,

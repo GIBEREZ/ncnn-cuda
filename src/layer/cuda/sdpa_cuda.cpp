@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = false;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
         cublas_handle_cuda = 0;
     }
 
@@ -24,6 +26,8 @@ namespace ncnn {
     {
         const int ret = SDPA::load_param(pd);
         support_cuda = ret == 0 && !int8_scale_term;
+        support_fp16_storage = support_cuda;
+        support_bf16_storage = support_cuda;
         return ret;
     }
 
@@ -48,11 +52,15 @@ namespace ncnn {
             return -1;
         }
 
+        const size_t elemsize = bottom_blobs[0].elemsize;
+        const bool low_storage = opt.use_bf16_storage || opt.use_fp16_storage;
         for (int i = 0; i < required_nonempty_bottom_blobs; i++)
         {
-            if (bottom_blobs[i].empty() || bottom_blobs[i].gpu_data == 0 || bottom_blobs[i].elemsize != 4u)
+            if (bottom_blobs[i].empty() || bottom_blobs[i].gpu_data == 0
+                    || (bottom_blobs[i].elemsize != 4u && !(low_storage && bottom_blobs[i].elemsize == 2u))
+                    || (i < 3 && bottom_blobs[i].elemsize != elemsize))
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: input_blob[%d] must be non-empty FP32", i);
+                NCNN_LOGE("  *  CUDA SDPA forward error: input_blob[%d] has invalid storage or mismatched Q/K/V type", i);
                 return -1;
             }
         }
@@ -64,10 +72,10 @@ namespace ncnn {
             if (past_key_empty != past_value_empty
                     || (!past_key_empty && (bottom_blobs[first_cache_blob].gpu_data == 0
                                             || bottom_blobs[first_cache_blob + 1].gpu_data == 0
-                                            || bottom_blobs[first_cache_blob].elemsize != 4u
-                                            || bottom_blobs[first_cache_blob + 1].elemsize != 4u)))
+                                            || bottom_blobs[first_cache_blob].elemsize != elemsize
+                                            || bottom_blobs[first_cache_blob + 1].elemsize != elemsize)))
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: past key and value must be both empty or both non-empty FP32");
+                NCNN_LOGE("  *  CUDA SDPA forward error: past key and value must match current K/V storage and be present together");
                 return -1;
             }
         }
@@ -78,10 +86,10 @@ namespace ncnn {
         const int num_heads = bottom_blobs[0].c;
         const bool reuse_output = top_blob.gpu_data && top_blob.dims == 3 && top_blob.w == out_embed_dim
                                   && top_blob.h == src_seqlen && top_blob.c == num_heads
-                                  && top_blob.elemsize == 4u;
+                                  && top_blob.elemsize == elemsize;
         if (!reuse_output)
         {
-            CudaMat output(out_embed_dim, src_seqlen, num_heads, (size_t)4u);
+            CudaMat output(out_embed_dim, src_seqlen, num_heads, elemsize);
             if (!output.gpu_data)
             {
                 NCNN_LOGE("  *  CUDA SDPA forward error: output allocation failed");

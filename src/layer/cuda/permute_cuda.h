@@ -11,6 +11,8 @@
 namespace ncnn {
     int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type);
 
+    int permute_cuda_16bit(const CudaMat& bottom_blob, CudaMat& top_blob, const int* axes);
+
     class Permute_cuda : public Permute
     {
     public:

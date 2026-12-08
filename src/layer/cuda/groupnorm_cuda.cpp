@@ -3,37 +3,92 @@
 
 #include "groupnorm_cuda.h"
 
+#if NCNN_CUDA
 namespace ncnn {
 
-GroupNorm_cuda::GroupNorm_cuda()
-{
-    support_cuda = true;
-}
+    int groupnorm_cuda_error(const char* path, const char* reason, int code)
+    {
+#if NCNN_STDIO && defined(NDEBUG)
+        // Release builds compile out NCNN_LOGE.
+        fprintf(stderr, "  *  CUDA GroupNorm %s failed: %s\n", path, reason);
+#else
+        NCNN_LOGE("  *  CUDA GroupNorm %s failed: %s", path, reason);
+#endif
+        return code;
+    }
 
-int GroupNorm_cuda::load_model(const ModelBin& mb)
-{
-    int ret = GroupNorm::load_model(mb);
-    if (ret != 0 || !affine)
-        return ret;
+    GroupNorm_cuda::GroupNorm_cuda()
+    {
+        support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+    }
 
-    gamma_data_cuda.release();
-    beta_data_cuda.release();
-    gamma_data_cuda.create(channels);
-    beta_data_cuda.create(channels);
-    if (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data)
-        return -100;
+    int GroupNorm_cuda::load_model(const ModelBin& mb)
+    {
+        int ret = GroupNorm::load_model(mb);
+        if (ret != 0 || !affine)
+            return ret;
 
-    const size_t bytes = channels * sizeof(float);
-    if (cudaMemcpy(gamma_data_cuda.gpu_data, gamma_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess
-        || cudaMemcpy(beta_data_cuda.gpu_data, beta_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-        return -1;
+        gamma_data_cuda.release();
+        beta_data_cuda.release();
+        gamma_data_cuda.create(channels);
+        beta_data_cuda.create(channels);
+        if (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data)
+            return groupnorm_cuda_error("load_model", "device weight allocation failed", -100);
 
-    return 0;
-}
+        const size_t bytes = channels * sizeof(float);
+        if (cudaMemcpy(gamma_data_cuda.gpu_data, gamma_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess
+            || cudaMemcpy(beta_data_cuda.gpu_data, beta_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return groupnorm_cuda_error("load_model", "weight upload failed");
 
-int GroupNorm_cuda::forward_inplace(CudaMat& bottom_top_blob, const Option& /*opt*/) const
-{
-    return forward_cuda(bottom_top_blob);
-}
+        return 0;
+    }
+
+    int GroupNorm_cuda::forward(const CudaMat& input, CudaMat& output, const Option& opt) const
+    {
+        return run(input, output, opt, false);
+    }
+
+    int GroupNorm_cuda::forward_inplace(CudaMat& blob, const Option& opt) const
+    {
+        return run(blob, blob, opt, true);
+    }
+
+    int GroupNorm_cuda::run(const CudaMat& input, CudaMat& output, const Option& opt, bool inplace) const
+    {
+        const char* path = inplace ? "inplace" : "forward";
+#if NCNN_GROUPNORM_CUDA_DEBUG
+        NCNN_LOGE("  *  Running CUDA GroupNorm %s  group=%d channels=%d eps=%g affine=%d elemsize=%zu bf16=%d fp16=%d fp16a=%d", path, group, channels, eps, affine, input.elemsize, opt.use_bf16_storage, opt.use_fp16_storage, opt.use_fp16_arithmetic);
+#endif
+        if (input.empty() || !input.gpu_data)
+            return groupnorm_cuda_error(path, "empty input");
+
+        CudaMat copy;
+        if (!inplace)
+        {
+            copy.create_like(input, opt.blob_cudaallocator);
+            if (copy.empty())
+                return groupnorm_cuda_error(path, "output allocation failed", -100);
+            const size_t channel_bytes = (size_t)input.w * input.h * input.d * input.elemsize;
+            const cudaError_t status = cudaMemcpy2DAsync(copy.gpu_data, copy.cstep * copy.elemsize,
+                                                         input.gpu_data, input.cstep * input.elemsize,
+                                                         channel_bytes, input.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+            if (status != cudaSuccess)
+                return groupnorm_cuda_error(path, cudaGetErrorString(status));
+        }
+
+        const int ret = forward_cuda(inplace ? output : copy, opt, path);
+        if (ret != 0)
+            return ret;
+        if (!inplace)
+            output = copy;
+#if NCNN_GROUPNORM_CUDA_DEBUG
+        NCNN_LOGE("  *  %s output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", path, output.w, output.h, output.d, output.c, output.dims);
+        NCNN_LOGE("  *  CUDA GroupNorm %s done", path);
+#endif
+        return 0;
+    }
 
 } // namespace ncnn
+#endif // NCNN_CUDA

@@ -8,6 +8,12 @@
 
 #if NCNN_CUDA
 
+#if NCNN_STDIO && defined(NDEBUG)
+#define NCNN_CROP_CUDA_LOG_ERROR(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#else
+#define NCNN_CROP_CUDA_LOG_ERROR(...) NCNN_LOGE(__VA_ARGS__)
+#endif
+
 namespace ncnn {
 
     int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset);

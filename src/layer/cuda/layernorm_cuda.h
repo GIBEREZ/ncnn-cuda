@@ -1,30 +1,38 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
 
-#ifndef LAYER_LAYERNORM_CUDA_H
-#define LAYER_LAYERNORM_CUDA_H
+#ifndef NCNN_LAYERNORM_CUDA_H
+#define NCNN_LAYERNORM_CUDA_H
 
 #include "layernorm.h"
 
+#if NCNN_CUDA
 namespace ncnn {
 
-class LayerNorm_cuda : public LayerNorm
-{
-public:
-    LayerNorm_cuda();
+    int layernorm_cuda_error(const char* path, const char* reason, int code = -1);
 
-    int load_model(const ModelBin& mb) override;
+    class LayerNorm_cuda : public LayerNorm
+    {
+    public:
+        LayerNorm_cuda();
 
-    using LayerNorm::forward_inplace;
-    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+        int load_model(const ModelBin& mb) override;
 
-private:
-    int forward_cuda(CudaMat& bottom_top_blob) const;
+        using Layer::forward;
+        int forward(const CudaMat& input, CudaMat& output, const Option& opt) const override;
 
-    CudaMat gamma_data_cuda;
-    CudaMat beta_data_cuda;
-};
+        using LayerNorm::forward_inplace;
+        int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+
+    private:
+        int run(const CudaMat& input, CudaMat& output, const Option& opt, bool inplace) const;
+        int forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const;
+
+        CudaMat gamma_data_cuda;
+        CudaMat beta_data_cuda;
+    };
 
 } // namespace ncnn
+#endif // NCNN_CUDA
 
-#endif // LAYER_LAYERNORM_CUDA_H
+#endif // NCNN_LAYERNORM_CUDA_H

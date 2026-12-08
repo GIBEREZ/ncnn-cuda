@@ -3,7 +3,26 @@
 
 #include "groupnorm_cuda.h"
 
+#if NCNN_CUDA
+#include <cuda_fp16.h>
+
 namespace ncnn {
+
+// Match float32_to_bfloat16(), including ties away from zero.
+struct GroupNormBFloat16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return __uint_as_float((unsigned int)bits << 16);
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16);
+    }
+};
 
 template<typename T>
 static __device__ T groupnorm_warp_sum(T value)
@@ -130,18 +149,53 @@ __global__ void groupnorm_small_kernel(const float* input, float* output, size_t
     }
 }
 
-int GroupNorm_cuda::forward_cuda(CudaMat& bottom_top_blob) const
+// Each block normalizes one group. Offset calculations skip channel padding.
+template<typename T>
+static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, int channels_g,
+                                               float eps, const float* gamma, const float* beta)
 {
-    if (!bottom_top_blob.gpu_data || bottom_top_blob.empty() || bottom_top_blob.elemsize != sizeof(float))
-        return -1;
+    __shared__ float warp_sums[8];
+    const int first_channel = blockIdx.x * channels_g;
+    T* group_data = data + first_channel * cstep;
+    const int count = size * channels_g;
+    const float anchor = group_data[0];
+    float sum = 0.f;
+    for (int t = threadIdx.x; t < count; t += 256)
+        sum += (float)group_data[(t / size) * cstep + t % size] - anchor;
+    const float mean = anchor + groupnorm_block_sum<256>(sum, warp_sums) / count;
+
+    float sqsum = 0.f;
+    for (int t = threadIdx.x; t < count; t += 256)
+    {
+        const float x = (float)group_data[(t / size) * cstep + t % size] - mean;
+        sqsum += x * x;
+    }
+    __syncthreads();
+    const float variance = groupnorm_block_sum<256>(sqsum, warp_sums) / count;
+    const float scale = 1.f / sqrtf(variance + eps);
+    for (int t = threadIdx.x; t < count; t += 256)
+    {
+        const int q = t / size;
+        T& value = group_data[q * cstep + t % size];
+        float result = ((float)value - mean) * scale;
+        if (gamma)
+            result = __fadd_rn(__fmul_rn(result, gamma[first_channel + q]), beta[first_channel + q]);
+        value = result;
+    }
+}
+
+int GroupNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const
+{
+    if (bottom_top_blob.elemsize != 4u && (bottom_top_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
+        return groupnorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (group <= 0 || channels <= 0 || channels % group != 0)
-        return -1;
+        return groupnorm_cuda_error(path, "incompatible normalization parameters or shape");
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data))
-        return -1;
+        return groupnorm_cuda_error(path, "missing device affine weights");
 
     const int actual_channels = bottom_top_blob.dims == 1 ? bottom_top_blob.w : bottom_top_blob.dims == 2 ? bottom_top_blob.h : bottom_top_blob.c;
     if (actual_channels != channels)
-        return -1;
+        return groupnorm_cuda_error(path, "incompatible normalization parameters or shape");
 
     const int size = bottom_top_blob.dims == 1 ? 1 : bottom_top_blob.dims == 2 ? bottom_top_blob.w : bottom_top_blob.w * bottom_top_blob.h * bottom_top_blob.d;
     const size_t cstep = bottom_top_blob.dims == 1 ? 1 : bottom_top_blob.dims == 2 ? bottom_top_blob.w : bottom_top_blob.cstep;
@@ -153,7 +207,15 @@ int GroupNorm_cuda::forward_cuda(CudaMat& bottom_top_blob) const
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
 
-    if (group_area <= 32)
+    // Both arithmetic settings retain FP32 mean, variance, and affine for 16-bit storage.
+    if (bottom_top_blob.elemsize == 2u)
+    {
+        if (opt.use_bf16_storage)
+            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<GroupNormBFloat16*>(bottom_top_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+        else
+            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<__half*>(bottom_top_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+    }
+    else if (group_area <= 32)
     {
         const int threads = 256;
         const int blocks = (group + threads - 1) / threads;
@@ -172,7 +234,11 @@ int GroupNorm_cuda::forward_cuda(CudaMat& bottom_top_blob) const
         groupnorm_kernel<256><<<group, 256>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess)
+        return groupnorm_cuda_error(path, cudaGetErrorString(status));
+    return 0;
 }
 
 } // namespace ncnn
+#endif // NCNN_CUDA

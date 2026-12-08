@@ -24,6 +24,7 @@ namespace ncnn {
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
         int forward(const std::vector<CudaMat>& inputs, std::vector<CudaMat>& outputs, const Option& opt) const override;
+        int forward16(const CudaMat& in, const CudaMat& weights, const CudaMat& bias, CudaMat& out, const Option& opt) const;
         int forward_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, const Option& opt) const;
         int Convolution_cuda_forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
 
@@ -59,6 +60,7 @@ namespace ncnn {
         int activation_type;
         Mat activation_params;
 
+        mutable CudaMat weight_fp16, weight_bf16, columns16, sums16;
         mutable CudaMat workspace_blob;
         mutable CudaMat winograd_weight_blob;
         mutable CudaMat winograd43_weight_blob;

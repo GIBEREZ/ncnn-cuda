@@ -10,6 +10,8 @@ namespace ncnn {
     ConvolutionDepthWise_cuda::ConvolutionDepthWise_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int ConvolutionDepthWise_cuda::load_param(const ParamDict& pd)
@@ -19,6 +21,8 @@ namespace ncnn {
             return ret;
 
         support_cuda = !dynamic_weight || !int8_scale_term;
+        support_fp16_storage = !int8_scale_term;
+        support_bf16_storage = !int8_scale_term;
         return 0;
     }
 
@@ -52,9 +56,12 @@ namespace ncnn {
             return -1;
 
         // A ModelBin view can end at the serialized array boundary.
-        Mat weights = weight_data;
-        if (weights.dims == 1)
-            weights.cstep = weights.w;
+        Mat weights = weight_data.dims == 1 ? weight_data : weight_data.reshape(weight_data_size);
+        if (weights.empty() || weights.w != weight_data_size)
+            return -100;
+        weights.cstep = weights.w;
+        weight_fp16.release();
+        weight_bf16.release();
         weight_blob = CudaMat(weights);
         if (weight_blob.empty())
             return -100;
@@ -64,13 +71,16 @@ namespace ncnn {
             if (bias_data.elemsize != sizeof(float))
                 return -1;
 
-            Mat bias = bias_data;
-            if (bias.dims == 1)
-                bias.cstep = bias.w;
+            Mat bias = bias_data.dims == 1 ? bias_data : bias_data.reshape(num_output);
+            if (bias.empty() || bias.w != num_output)
+                return -100;
+            bias.cstep = bias.w;
             bias_blob = CudaMat(bias);
             if (bias_blob.empty())
                 return -100;
         }
+        else
+            bias_blob.release();
 
         return 0;
     }
@@ -88,7 +98,22 @@ namespace ncnn {
             return -1;
         }
 
-        return convolutiondepthwise_cuda(*this, bottom_blob, weight_blob, bias_blob, descale_blob, top_blob, opt);
+        if (bottom_blob.elemsize != 2u || int8_scale_term || (!opt.use_fp16_storage && !opt.use_bf16_storage))
+            return convolutiondepthwise_cuda(*this, bottom_blob, weight_blob, bias_blob, descale_blob, top_blob, opt);
+
+        CudaMat weights;
+        {
+            MutexLockGuard guard(weight_mutex);
+            CudaMat& packed = opt.use_bf16_storage ? weight_bf16 : weight_fp16;
+            const int ret = convolutiondepthwise_prepare_weights16(weight_blob, packed, opt.use_bf16_storage);
+            if (ret)
+            {
+                NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed preparing 16-bit weights ret=%d", ret);
+                return ret;
+            }
+            weights = packed;
+        }
+        return convolutiondepthwise_cuda(*this, bottom_blob, weights, bias_blob, descale_blob, top_blob, opt);
     }
 
     int ConvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const

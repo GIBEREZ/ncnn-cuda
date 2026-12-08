@@ -3,6 +3,7 @@
 
 #include "reshape_cuda.h"
 
+#if NCNN_CUDA
 #include <cuda_runtime.h>
 
 namespace ncnn {
@@ -31,7 +32,7 @@ __global__ void reshape_cstep_copy_kernel(const unsigned char* src,
         dstptr[j] = srcptr[j];
 }
 
-int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, int outw, int outh, int outd, int outc) const
+int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
 {
     const size_t total = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c;
 
@@ -44,32 +45,33 @@ int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, 
     }
 
     size_t out_channel_size = total;
-    if (ndim >= 3)
-        out_channel_size = ndim == 3 ? (size_t)outw * outh : (size_t)outw * outh * outd;
+    if (rank >= 3)
+        out_channel_size = rank == 3 ? (size_t)outw * outh : (size_t)outw * outh * outd;
 
     const size_t out_cstep = alignSize(out_channel_size * input_blob.elemsize, 16) / input_blob.elemsize;
 
     const bool input_contiguous = input_blob.dims < 3 || in_cstep == in_channel_size;
-    const bool output_contiguous = ndim < 3 || out_cstep == out_channel_size;
+    const bool output_contiguous = rank < 3 || out_cstep == out_channel_size;
     const bool same_partition = in_channel_size == out_channel_size && in_cstep == out_cstep;
 
     if ((input_contiguous && output_contiguous) || same_partition)
     {
         output_blob = input_blob;
-        output_blob.dims = ndim;
+        output_blob.dims = rank;
         output_blob.w = outw;
         output_blob.h = outh;
-        output_blob.d = ndim == 4 ? outd : 1;
-        output_blob.c = ndim >= 3 ? outc : 1;
+        output_blob.d = rank == 4 ? outd : 1;
+        output_blob.c = rank >= 3 ? outc : 1;
         output_blob.cstep = out_cstep;
         return 0;
     }
 
-    const bool reuse_output = output_blob.dims == ndim
+    const bool reuse_output = output_blob.dims == rank
                               && output_blob.w == outw
                               && output_blob.h == outh
-                              && output_blob.d == (ndim == 4 ? outd : 1)
-                              && output_blob.c == (ndim >= 3 ? outc : 1)
+                              && output_blob.d == (rank == 4 ? outd : 1)
+                              && output_blob.c == (rank >= 3 ? outc : 1)
+                              && output_blob.allocator == opt.blob_cudaallocator
                               && output_blob.elemsize == input_blob.elemsize
                               && output_blob.gpu_data != input_blob.gpu_data;
 
@@ -80,14 +82,14 @@ int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, 
     }
     else
     {
-        if (ndim == 1)
-            copy_blob.create(outw, input_blob.elemsize);
-        if (ndim == 2)
-            copy_blob.create(outw, outh, input_blob.elemsize);
-        if (ndim == 3)
-            copy_blob.create(outw, outh, outc, input_blob.elemsize);
-        if (ndim == 4)
-            copy_blob.create(outw, outh, outd, outc, input_blob.elemsize);
+        if (rank == 1)
+            copy_blob.create(outw, input_blob.elemsize, opt.blob_cudaallocator);
+        if (rank == 2)
+            copy_blob.create(outw, outh, input_blob.elemsize, opt.blob_cudaallocator);
+        if (rank == 3)
+            copy_blob.create(outw, outh, outc, input_blob.elemsize, opt.blob_cudaallocator);
+        if (rank == 4)
+            copy_blob.create(outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator);
     }
 
     if (copy_blob.empty())
@@ -113,3 +115,4 @@ int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, 
 }
 
 } // namespace ncnn
+#endif // NCNN_CUDA

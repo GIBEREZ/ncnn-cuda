@@ -3,66 +3,78 @@
 
 #include "swish_cuda.h"
 
+#if NCNN_CUDA
+#include <cuda_fp16.h>
+
 namespace ncnn {
 
-__device__ __forceinline__ float swish_cuda_scalar(float x)
+static __device__ float swish_gate(float x)
+{
+    return __frcp_rn(1.f + __expf(-x));
+}
+static __device__ float activate(float x)
 {
     return __fdividef(x, 1.f + __expf(-x));
 }
 
-__global__ void swish_cuda_kernel(const float* input, float* output, int size)
+static __global__ void swish_fp32(const float4* input, float4* output, int count)
 {
-    const int vector_index = blockIdx.x * blockDim.x + threadIdx.x;
-    const int index = vector_index * 4;
-
-    if (index + 3 < size)
-    {
-        const float4 v = *reinterpret_cast<const float4*>(input + index);
-        float4 r;
-        r.x = swish_cuda_scalar(v.x);
-        r.y = swish_cuda_scalar(v.y);
-        r.z = swish_cuda_scalar(v.z);
-        r.w = swish_cuda_scalar(v.w);
-        *reinterpret_cast<float4*>(output + index) = r;
-    }
-    else
-    {
-        for (int i = 0; i < 4 && index + i < size; i++)
-        {
-            const int tail_index = index + i;
-            output[tail_index] = swish_cuda_scalar(input[tail_index]);
-        }
-    }
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    float4 v = input[i];
+    output[i] = make_float4(activate(v.x), activate(v.y), activate(v.z), activate(v.w));
 }
 
-static int swish_cuda_launch(const float* input, float* output, int size)
+template<bool bf16, bool half_math>
+static __device__ unsigned short activate16(unsigned short bits)
 {
-    if (size == 0)
-        return 0;
+    float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    // Evaluate the nonlinear gate in FP32, including the negative tail.
+    float gate = swish_gate(x);
+    if (half_math)
+        return __half_as_ushort(__hmul(__ushort_as_half(bits), __float2half_rn(gate)));
+    float y = x * gate;
+    if (bf16)
+        return (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16);
+    return __half_as_ushort(__float2half_rn(y));
+}
 
-    const int block_size = 256;
-    const int vector_count = (size + 3) / 4;
-    const int grid_size = (vector_count + block_size - 1) / block_size;
+template<bool bf16, bool half_math>
+static __global__ void swish_16(const ushort4* input, ushort4* output, int count)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    ushort4 v = input[i];
+    output[i] = make_ushort4(activate16<bf16, half_math>(v.x), activate16<bf16, half_math>(v.y),
+                             activate16<bf16, half_math>(v.z), activate16<bf16, half_math>(v.w));
+}
 
-    swish_cuda_kernel<<<grid_size, block_size>>>(input, output, size);
-
+int swish_cuda(const CudaMat& input, CudaMat& output, const Option& opt)
+{
+    if (input.empty() || !input.gpu_data || !output.gpu_data)
+        return -100;
+    // CudaMat aligns each channel to 16 bytes, including the last channel.
+    const int count = input.total() / 4;
+    const int blocks = (count + 255) / 256;
+    if (input.elemsize == 4u)
+        swish_fp32<<<blocks, count <= 32 ? 32 : 256>>>((const float4*)input.gpu_data, (float4*)output.gpu_data, count);
+    else if (input.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
+    {
+        const ushort4* src = (const ushort4*)input.gpu_data;
+        ushort4* dst = (ushort4*)output.gpu_data;
+        if (opt.use_bf16_storage)
+            swish_16<true, false><<<blocks, 256>>>(src, dst, count);
+        else if (opt.use_fp16_arithmetic)
+            swish_16<false, true><<<blocks, 256>>>(src, dst, count);
+        else
+            swish_16<false, false><<<blocks, 256>>>(src, dst, count);
+    }
+    else
+        return -100;
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-int swish_cuda(const CudaMat& input_blob, CudaMat& output_blob)
-{
-    if (output_blob.empty())
-        output_blob.create_like(input_blob);
-
-    return swish_cuda_launch(static_cast<const float*>(input_blob.gpu_data),
-                             static_cast<float*>(output_blob.gpu_data),
-                             input_blob.total());
-}
-
-int swish_cuda_inplace(CudaMat& input_blob)
-{
-    float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-    return swish_cuda_launch(gpu_data, gpu_data, input_blob.total());
-}
-
 } // namespace ncnn
+#endif // NCNN_CUDA

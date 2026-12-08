@@ -12,6 +12,8 @@ namespace ncnn {
     {
         one_blob_only = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
         pad_value = 0.f;
         int8_scale_term = 0;
         cublas_handle = 0;
@@ -47,6 +49,8 @@ namespace ncnn {
         activation_params = pd.get(10, Mat());
         int8_scale_term = pd.get(8, 0);
         one_blob_only = !dynamic_weight;
+        support_fp16_storage = !int8_scale_term;
+        support_bf16_storage = !int8_scale_term;
 #if NCNN_INT8
         support_int8_storage = int8_scale_term != 0;
 #else
@@ -171,6 +175,8 @@ namespace ncnn {
         input_scale = bottom_scale;
         output_scale = top_scale;
 #endif
+        weight_fp16.release();
+        weight_bf16.release();
         weight_blob = weights;
         bias_blob = bias;
         winograd_weight_blob.release();
@@ -195,9 +201,15 @@ namespace ncnn {
             ret = forward_int8(input_blob, output_blob, opt);
         else
 #endif
+        if (input_blob.elemsize == 2u)
+            ret = forward16(input_blob, weight_blob, bias_blob, output_blob, opt);
+        else
             ret = Convolution_cuda_forward(input_blob, output_blob, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  ret=%d", ret);
             return ret;
+        }
 
 #if !defined(NDEBUG)
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
@@ -217,7 +229,10 @@ namespace ncnn {
 #endif
         const int ret = forward_dynamic(inputs, outputs[0], opt);
         if (ret)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  dynamic ret=%d", ret);
             return ret;
+        }
 #if !defined(NDEBUG)
         const CudaMat& out = outputs[0];
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, out.dims);

@@ -1,47 +1,65 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
 
-#ifndef LAYER_DECONVOLUTION_CUDA_H
-#define LAYER_DECONVOLUTION_CUDA_H
+#ifndef NCNN_DECONVOLUTION_CUDA_H
+#define NCNN_DECONVOLUTION_CUDA_H
 
 #include "deconvolution.h"
 
+#if NCNN_CUDA
+#include <mutex>
+
 namespace ncnn {
 
-class Deconvolution_cuda : public Deconvolution
-{
-public:
-    Deconvolution_cuda();
-    ~Deconvolution_cuda() override;
+    inline int deconvolution_cuda_error(int code, const char* reason)
+    {
+#if NCNN_STDIO && defined(NDEBUG)
+        fprintf(stderr, "  *  CUDA Deconvolution forward failed: %s\n", reason);
+#else
+        NCNN_LOGE("  *  CUDA Deconvolution forward failed: %s", reason);
+#endif
+        return code;
+    }
 
-    int load_param(const ParamDict& pd) override;
-    int load_model(const ModelBin& mb) override;
-    int upload_model(const Option& opt) override;
+    void* deconvolution_cuda_create_cublas_handle();
+    void deconvolution_cuda_destroy_cublas_handle(void* handle);
 
-    using Deconvolution::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+    class Deconvolution_cuda : public Deconvolution
+    {
+    public:
+        Deconvolution_cuda();
+        ~Deconvolution_cuda() override;
 
-private:
-    int forward_cuda(
-        const CudaMat& bottom_blob,
-        const CudaMat& weight_blob,
-        const CudaMat& bias_blob,
-        int inch,
-        CudaMat& top_blob) const;
+        int load_param(const ParamDict& pd) override;
+        int load_model(const ModelBin& mb) override;
+        int upload_model(const Option& opt) override;
 
-    int forward_dynamic(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs) const;
+        using Deconvolution::forward;
+        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
 
-private:
-    CudaMat weight_blob;
-    CudaMat bias_blob;
-    mutable CudaMat col_blob;
-    void* cublas_handle;
-};
+    private:
+        int prepare_model16(bool bf16) const;
+        int forward_cuda(
+            const CudaMat& bottom_blob,
+            const CudaMat& weight_blob,
+            const CudaMat& bias_blob,
+            int inch,
+            CudaMat& top_blob, const Option& opt) const;
 
-void* deconvolution_cuda_create_cublas_handle();
-void deconvolution_cuda_destroy_cublas_handle(void* handle);
+        int forward_dynamic(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
+
+    private:
+        mutable std::mutex weight_mutex;
+        mutable CudaMat weight16[2];
+        mutable CudaMat bias16[2];
+        CudaMat weight_blob;
+        CudaMat bias_blob;
+        mutable CudaMat col_blob;
+        void* cublas_handle;
+    };
 
 } // namespace ncnn
+#endif // NCNN_CUDA
 
-#endif // LAYER_DECONVOLUTION_CUDA_H
+#endif // NCNN_DECONVOLUTION_CUDA_H

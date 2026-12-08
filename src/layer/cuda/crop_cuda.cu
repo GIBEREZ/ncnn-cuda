@@ -21,8 +21,9 @@ __global__ void crop_contiguous_kernel(const T* __restrict__ src, T* __restrict_
 }
 
 // For a full-width crop each retained plane is one contiguous run of rows.
-__global__ void crop_channel_rows_kernel(const float* __restrict__ src,
-                                         float* __restrict__ dst,
+template<typename T>
+__global__ void crop_channel_rows_kernel(const T* __restrict__ src,
+                                         T* __restrict__ dst,
                                          size_t in_cstep, size_t out_cstep,
                                          int plane_size, int skipped_rows_size, int channel_size)
 {
@@ -35,8 +36,9 @@ __global__ void crop_channel_rows_kernel(const float* __restrict__ src,
     dst[q * out_cstep + i] = src[q * in_cstep + i + z * skipped_rows_size];
 }
 
-__global__ void crop_3d_kernel(const float* __restrict__ bottom_blob,
-                               float* __restrict__ top_blob,
+template<typename T>
+__global__ void crop_3d_kernel(const T* __restrict__ bottom_blob,
+                               T* __restrict__ top_blob,
                                int in_w,
                                int in_h,
                                size_t in_cstep,
@@ -58,8 +60,9 @@ __global__ void crop_3d_kernel(const float* __restrict__ bottom_blob,
     top_blob[dst_index] = bottom_blob[src_index];
 }
 
-__global__ void crop_3d_vec4_kernel(const float* __restrict__ bottom_blob,
-                                    float* __restrict__ top_blob,
+template<typename T, typename V>
+__global__ void crop_3d_vec4_kernel(const T* __restrict__ bottom_blob,
+                                    T* __restrict__ top_blob,
                                     int in_w,
                                     int out_h,
                                     size_t in_cstep,
@@ -77,11 +80,12 @@ __global__ void crop_3d_vec4_kernel(const float* __restrict__ bottom_blob,
 
     const size_t src_index = ((size_t)coffset + q) * in_cstep + (size_t)(hoffset + y) * in_w + woffset + (size_t)x * 4;
     const size_t dst_index = q * out_cstep + (size_t)y * out_w_vectors * 4 + (size_t)x * 4;
-    reinterpret_cast<float4*>(top_blob + dst_index)[0] = reinterpret_cast<const float4*>(bottom_blob + src_index)[0];
+    reinterpret_cast<V*>(top_blob + dst_index)[0] = reinterpret_cast<const V*>(bottom_blob + src_index)[0];
 }
 
-__global__ void crop_4d_kernel(const float* __restrict__ bottom_blob,
-                               float* __restrict__ top_blob,
+template<typename T>
+__global__ void crop_4d_kernel(const T* __restrict__ bottom_blob,
+                               T* __restrict__ top_blob,
                                int in_w,
                                int in_h,
                                size_t in_cstep,
@@ -114,8 +118,9 @@ __global__ void crop_4d_kernel(const float* __restrict__ bottom_blob,
     top_blob[dst_index] = bottom_blob[src_index];
 }
 
-__global__ void crop_4d_vec4_kernel(const float* __restrict__ bottom_blob,
-                                    float* __restrict__ top_blob,
+template<typename T, typename V>
+__global__ void crop_4d_vec4_kernel(const T* __restrict__ bottom_blob,
+                                    T* __restrict__ top_blob,
                                     int in_w,
                                     int in_h,
                                     size_t in_cstep,
@@ -144,11 +149,12 @@ __global__ void crop_4d_vec4_kernel(const float* __restrict__ bottom_blob,
                              + (size_t)z * out_h * out_w_vectors * 4
                              + (size_t)y * out_w_vectors * 4
                              + (size_t)x * 4;
-    reinterpret_cast<float4*>(top_blob + dst_index)[0] = reinterpret_cast<const float4*>(bottom_blob + src_index)[0];
+    reinterpret_cast<V*>(top_blob + dst_index)[0] = reinterpret_cast<const V*>(bottom_blob + src_index)[0];
 }
 
-__global__ void crop_3d_flat_kernel(const float* __restrict__ bottom_blob,
-                                    float* __restrict__ top_blob,
+template<typename T>
+__global__ void crop_3d_flat_kernel(const T* __restrict__ bottom_blob,
+                                    T* __restrict__ top_blob,
                                     int in_w,
                                     int in_h,
                                     size_t in_cstep,
@@ -174,8 +180,9 @@ __global__ void crop_3d_flat_kernel(const float* __restrict__ bottom_blob,
     top_blob[index + (size_t)q * (out_cstep - (size_t)out_w * out_h)] = bottom_blob[src_index];
 }
 
-__global__ void crop_4d_flat_kernel(const float* __restrict__ bottom_blob,
-                                    float* __restrict__ top_blob,
+template<typename T>
+__global__ void crop_4d_flat_kernel(const T* __restrict__ bottom_blob,
+                                    T* __restrict__ top_blob,
                                     int in_w,
                                     int in_h,
                                     size_t in_cstep,
@@ -212,9 +219,8 @@ __global__ void crop_4d_flat_kernel(const float* __restrict__ bottom_blob,
     top_blob[dst_index] = bottom_blob[src_index];
 }
 
-} // namespace
-
-int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset)
+template<typename T, typename V>
+int copy_crop(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset)
 {
     const int dims = bottom_blob.dims;
     const int in_w = bottom_blob.w;
@@ -224,11 +230,11 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
     const int out_d = top_blob.d;
     const int out_c = top_blob.c;
 
-    const float* src = static_cast<const float*>(bottom_blob.gpu_data);
-    float* dst = static_cast<float*>(top_blob.gpu_data);
+    const T* src = static_cast<const T*>(bottom_blob.gpu_data);
+    T* dst = static_cast<T*>(top_blob.gpu_data);
     if (!src || !dst)
     {
-        NCNN_LOGE("  *  CUDA Crop forward error: missing device data");
+        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: missing device data");
         return -1;
     }
 
@@ -239,10 +245,10 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
 
     if (dims == 1)
     {
-        const cudaError_t err = cudaMemcpyAsync(dst, src + woffset, (size_t)out_w * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+        const cudaError_t err = cudaMemcpyAsync(dst, src + woffset, (size_t)out_w * sizeof(T), cudaMemcpyDeviceToDevice, 0);
         if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: cudaMemcpyAsync failed: %s", cudaGetErrorString(err));
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: cudaMemcpyAsync failed: %s", cudaGetErrorString(err));
             return -1;
         }
     }
@@ -251,18 +257,18 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
         cudaError_t err;
         if (woffset == 0 && out_w == in_w)
         {
-            err = cudaMemcpyAsync(dst, src + (size_t)hoffset * in_w, (size_t)out_w * out_h * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+            err = cudaMemcpyAsync(dst, src + (size_t)hoffset * in_w, (size_t)out_w * out_h * sizeof(T), cudaMemcpyDeviceToDevice, 0);
         }
         else
         {
-            err = cudaMemcpy2DAsync(dst, (size_t)out_w * sizeof(float),
-                                    src + (size_t)hoffset * in_w + woffset, (size_t)in_w * sizeof(float),
-                                    (size_t)out_w * sizeof(float), out_h,
+            err = cudaMemcpy2DAsync(dst, (size_t)out_w * sizeof(T),
+                                    src + (size_t)hoffset * in_w + woffset, (size_t)in_w * sizeof(T),
+                                    (size_t)out_w * sizeof(T), out_h,
                                     cudaMemcpyDeviceToDevice, 0);
         }
         if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: CUDA 2D copy failed: %s", cudaGetErrorString(err));
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: CUDA 2D copy failed: %s", cudaGetErrorString(err));
             return -1;
         }
     }
@@ -270,13 +276,13 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
     {
         // Copy complete channels together, including any padding between them.
         const unsigned int count = (unsigned int)((size_t)(out_c - 1) * top_blob.cstep + (size_t)out_w * out_h * out_d);
-        const float* first = src + (size_t)coffset * bottom_blob.cstep;
+        const T* first = src + (size_t)coffset * bottom_blob.cstep;
         const unsigned int threads = 128;
-        if (count % 4 == 0 && ((uintptr_t)first | (uintptr_t)dst) % sizeof(float4) == 0)
+        if (count % 4 == 0 && ((uintptr_t)first | (uintptr_t)dst) % sizeof(V) == 0)
         {
             const unsigned int vectors = count / 4;
             crop_contiguous_kernel<<<(vectors + threads - 1) / threads, threads>>>(
-                reinterpret_cast<const float4*>(first), reinterpret_cast<float4*>(dst), vectors);
+                reinterpret_cast<const V*>(first), reinterpret_cast<V*>(dst), vectors);
         }
         else
         {
@@ -287,7 +293,7 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
     {
         const int plane_size = out_w * out_h;
         const int channel_size = plane_size * out_d;
-        const float* first = src + (size_t)coffset * bottom_blob.cstep
+        const T* first = src + (size_t)coffset * bottom_blob.cstep
                              + ((size_t)doffset * in_h + hoffset) * in_w;
         const unsigned int threads = 128;
         const dim3 grid(((unsigned int)channel_size + threads - 1) / threads, out_c);
@@ -300,7 +306,7 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
         {
             const int out_w_vectors = out_w / 4;
             const dim3 grid((out_w_vectors + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, out_c);
-            crop_3d_vec4_kernel<<<grid, block>>>(src, dst, in_w, out_h, bottom_blob.cstep, out_w_vectors,
+            crop_3d_vec4_kernel<T, V><<<grid, block>>>(src, dst, in_w, out_h, bottom_blob.cstep, out_w_vectors,
                                                   top_blob.cstep, woffset, hoffset, coffset);
         }
         else if (tiled)
@@ -324,7 +330,7 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
         {
             const int out_w_vectors = out_w / 4;
             const dim3 grid((out_w_vectors + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, (int)planes);
-            crop_4d_vec4_kernel<<<grid, block>>>(src, dst, in_w, in_h, bottom_blob.cstep, out_w_vectors, out_h, out_d,
+            crop_4d_vec4_kernel<T, V><<<grid, block>>>(src, dst, in_w, in_h, bottom_blob.cstep, out_w_vectors, out_h, out_d,
                                                   top_blob.cstep, woffset, hoffset, doffset, coffset);
         }
         else if (tiled)
@@ -344,18 +350,29 @@ int crop_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int ho
     }
     else
     {
-        NCNN_LOGE("  *  CUDA Crop forward error: unsupported input dimensions");
+        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: unsupported input dimensions");
         return -1;
     }
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA Crop forward error: CUDA kernel launch failed: %s", cudaGetErrorString(err));
+        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: CUDA kernel launch failed: %s", cudaGetErrorString(err));
         return -1;
     }
 
     return 0;
+}
+
+} // namespace
+
+int crop_cuda(const CudaMat& input, CudaMat& output, int left, int top, int front, int channel)
+{
+    if (input.elemsize == 2u)
+        return copy_crop<unsigned short, ushort4>(input, output, left, top, front, channel);
+    if (input.elemsize == 1u)
+        return copy_crop<unsigned char, uchar4>(input, output, left, top, front, channel);
+    return copy_crop<float, float4>(input, output, left, top, front, channel);
 }
 
 } // namespace ncnn

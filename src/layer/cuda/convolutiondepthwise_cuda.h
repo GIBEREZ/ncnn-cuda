@@ -10,6 +10,8 @@
 
 namespace ncnn {
 
+    int convolutiondepthwise_prepare_weights16(const CudaMat& weights, CudaMat& packed, bool bf16);
+
     int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& bottom_blob,
                                  const CudaMat& weights, const CudaMat& bias, const CudaMat& descales,
                                  CudaMat& top_blob, const Option& opt);
@@ -31,6 +33,8 @@ namespace ncnn {
         CudaMat weight_blob;
         CudaMat bias_blob;
         CudaMat descale_blob;
+        mutable CudaMat weight_fp16, weight_bf16;
+        mutable Mutex weight_mutex;
     };
 
 } // namespace ncnn

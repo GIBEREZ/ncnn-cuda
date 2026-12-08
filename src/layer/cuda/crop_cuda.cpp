@@ -29,7 +29,7 @@ namespace ncnn {
 
     static int copy_reference_crop_params(const CudaMat& reference_blob, int required, int* param_data)
     {
-        if (reference_blob.gpu_data == 0 || reference_blob.elemsize != sizeof(int) || reference_blob.total() < required)
+        if (reference_blob.gpu_data == 0 || reference_blob.elemsize != sizeof(int) || (size_t)reference_blob.w * reference_blob.h * reference_blob.d < (size_t)required)
             return -1;
 
         if (cudaMemcpyAsync(param_data, reference_blob.gpu_data, (size_t)required * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -40,10 +40,20 @@ namespace ncnn {
         return 0;
     }
 
+    static bool supported_crop_storage(const CudaMat& input, const Option& opt)
+    {
+        // Crop copies payload bits and never performs floating-point arithmetic.
+        return input.elemsize == 4u || input.elemsize == 1u
+               || (input.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage));
+    }
+
     Crop_cuda::Crop_cuda()
     {
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int Crop_cuda::forward_crop(const CudaMat& bottom_blob, CudaMat& top_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaAllocator* allocator) const
@@ -52,7 +62,7 @@ namespace ncnn {
 
         if (woffset < 0 || hoffset < 0 || doffset < 0 || coffset < 0)
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: negative crop offset");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: negative crop offset");
             return -1;
         }
         if (outw <= 0 || outh <= 0 || outd <= 0 || outc <= 0
@@ -61,7 +71,7 @@ namespace ncnn {
                 || outd > bottom_blob.d - doffset
                 || outc > bottom_blob.c - coffset)
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: invalid crop bounds");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: invalid crop bounds");
             return -1;
         }
 
@@ -71,29 +81,36 @@ namespace ncnn {
             return 0;
         }
 
+        if (&bottom_blob == &top_blob)
+        {
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: crop requires a distinct output");
+            return -1;
+        }
+
         const bool reuse_top = top_blob.dims == dims
                                && top_blob.w == outw
                                && top_blob.h == outh
                                && top_blob.d == outd
                                && top_blob.c == outc
-                               && top_blob.elemsize == sizeof(float)
+                               && top_blob.elemsize == bottom_blob.elemsize
                                && top_blob.allocator == allocator
                                && top_blob.gpu_data != 0
-                               && top_blob.gpu_data != bottom_blob.gpu_data;
+                               && top_blob.gpu_data != bottom_blob.gpu_data
+                               && top_blob.refcount && NCNN_XADD(top_blob.refcount, 0) == 1;
         if (!reuse_top)
         {
             if (dims == 1)
-                top_blob.create(outw, sizeof(float), allocator);
+                top_blob.create(outw, bottom_blob.elemsize, allocator);
             else if (dims == 2)
-                top_blob.create(outw, outh, sizeof(float), allocator);
+                top_blob.create(outw, outh, bottom_blob.elemsize, allocator);
             else if (dims == 3)
-                top_blob.create(outw, outh, outc, sizeof(float), allocator);
+                top_blob.create(outw, outh, outc, bottom_blob.elemsize, allocator);
             else
-                top_blob.create(outw, outh, outd, outc, sizeof(float), allocator);
+                top_blob.create(outw, outh, outd, outc, bottom_blob.elemsize, allocator);
 
             if (top_blob.empty())
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: output allocation failed");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: output allocation failed");
                 return -100;
             }
         }
@@ -105,12 +122,12 @@ namespace ncnn {
     {
         if (bottom_blob.empty())
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: input is empty");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: input is empty");
             return -1;
         }
-        if (bottom_blob.elemsize != sizeof(float))
+        if (!supported_crop_storage(bottom_blob, opt))
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: only FP32 input is supported");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: unsupported input storage");
             return -1;
         }
 
@@ -129,7 +146,7 @@ namespace ncnn {
             bottom_shapes[0] = cuda_mat_shape(bottom_blob);
             if (eval_crop_expr(bottom_shapes, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc) != 0)
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: cannot evaluate crop expression");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: cannot evaluate crop expression");
                 return -1;
             }
         }
@@ -159,17 +176,17 @@ namespace ncnn {
     {
         if (bottom_blobs.empty() || bottom_blobs[0].empty())
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: input is empty");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: input is empty");
             return -1;
         }
         if (top_blobs.empty())
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: output blob is missing");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: output blob is missing");
             return -1;
         }
-        if (bottom_blobs[0].elemsize != sizeof(float))
+        if (!supported_crop_storage(bottom_blobs[0], opt))
         {
-            NCNN_LOGE("  *  CUDA Crop forward error: only FP32 input is supported");
+            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: unsupported input storage");
             return -1;
         }
 
@@ -193,7 +210,7 @@ namespace ncnn {
 
             if (eval_crop_expr(bottom_shapes, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc) != 0)
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: cannot evaluate crop expression");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: cannot evaluate crop expression");
                 return -1;
             }
         }
@@ -201,7 +218,7 @@ namespace ncnn {
         {
             if (bottom_blobs.size() < 2)
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: crop parameter blob is missing");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: crop parameter blob is missing");
                 return -1;
             }
 
@@ -209,7 +226,7 @@ namespace ncnn {
             int crop_params[8];
             if (copy_reference_crop_params(bottom_blobs[1], required_params, crop_params) != 0)
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: cannot read crop parameter blob");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: cannot read crop parameter blob");
                 return -1;
             }
 
@@ -219,7 +236,7 @@ namespace ncnn {
         {
             if (bottom_blobs.size() < 2)
             {
-                NCNN_LOGE("  *  CUDA Crop forward error: reference blob is missing");
+                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward error: reference blob is missing");
                 return -1;
             }
 

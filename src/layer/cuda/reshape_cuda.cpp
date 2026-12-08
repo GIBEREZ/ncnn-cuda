@@ -16,6 +16,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Reshape_cuda::load_param(const ParamDict& pd)
@@ -66,24 +68,50 @@ namespace ncnn {
             return -100;
         }
 
+        int rank = ndim;
         int outw = w;
         int outh = h;
         int outd = d;
         int outc = c;
 
-        if (!shape_expr.empty())
+        if (!shape_expr.empty()
+#if NCNN_BATCH
+                || support_batch
+#endif
+        )
         {
             std::vector<Mat> input_shapes(input_blobs.size());
             for (size_t i = 0; i < input_blobs.size(); i++)
                 input_shapes[i] = cuda_mat_shape(input_blobs[i]);
 
+#if NCNN_BATCH
+            if (support_batch)
+            {
+                Mat in_shape, out_shape;
+                int in_axis, out_axis;
+                size_t count;
+                if (resolve_batch_shape(input_shapes, in_shape, out_shape, in_axis, out_axis, count) != 0)
+                    return -1;
+                if (out_shape.n != 1)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  CudaMat cannot represent output batch %d", out_shape.n);
+                    return -1;
+                }
+                rank = out_shape.dims;
+                outw = out_shape.w;
+                outh = out_shape.h;
+                outd = out_shape.d;
+                outc = out_shape.c;
+            }
+            else
+#endif
             if (eval_shape_expr(input_shapes, outw, outh, outd, outc) != 0)
                 return -1;
         }
 
         const size_t total = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c;
 
-        if (ndim == 1)
+        if (rank == 1)
         {
             // The omitted height parameter is -233, but a vector tensor has height 1.
             outh = 1;
@@ -92,7 +120,7 @@ namespace ncnn {
             if (outw == -1)
                 outw = (int)total;
         }
-        else if (ndim == 2)
+        else if (rank == 2)
         {
             if (outw == 0)
                 outw = input_blob.w;
@@ -112,7 +140,7 @@ namespace ncnn {
                 outh = (int)(total / outw);
             }
         }
-        else if (ndim == 3)
+        else if (rank == 3)
         {
             if (outw == 0)
                 outw = input_blob.w;
@@ -143,7 +171,7 @@ namespace ncnn {
                 outc = (int)(total / denom);
             }
         }
-        else if (ndim == 4)
+        else if (rank == 4)
         {
             if (outw == 0)
                 outw = input_blob.w;
@@ -189,20 +217,20 @@ namespace ncnn {
         }
 
         size_t output_total = 0;
-        if (ndim == 1)
+        if (rank == 1)
             output_total = outw;
-        if (ndim == 2)
+        if (rank == 2)
             output_total = (size_t)outw * outh;
-        if (ndim == 3)
+        if (rank == 3)
             output_total = (size_t)outw * outh * outc;
-        if (ndim == 4)
+        if (rank == 4)
             output_total = (size_t)outw * outh * outd * outc;
 
         if (output_total != total)
             return -1;
 
         CudaMat& output = output_blobs[0];
-        const int ret = forward_cuda(input_blob, output, outw, outh, outd, outc);
+        const int ret = forward_cuda(input_blob, output, rank, outw, outh, outd, outc, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  %s", ret == -100 ? "output allocation failed" : "CUDA kernel launch failed");

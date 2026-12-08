@@ -13,6 +13,8 @@ namespace ncnn {
         one_blob_only = false;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Concat_cuda::load_param(const ParamDict& pd)
@@ -41,15 +43,22 @@ namespace ncnn {
             return -1;
         }
 
+        if (first.elemsize != sizeof(float)
+                && !(first.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+        {
+            NCNN_LOGE("  *  CUDA Concat forward error: unsupported input storage");
+            return -1;
+        }
+
         // Physical order is w,h,d,c. Rank three skips d.
         const int slot = dims == 3 && positive_axis == 0 ? 3 : dims - 1 - positive_axis;
         int shape[] = {first.w, first.h, first.d, first.c};
         shape[slot] = 0;
         for (const CudaMat& in : bottom_blobs)
         {
-            if (in.empty() || in.dims != dims || in.elemsize != sizeof(float))
+            if (in.empty() || in.dims != dims || in.elemsize != first.elemsize)
             {
-                NCNN_LOGE("  *  CUDA Concat forward error: expected nonempty FP32 inputs of equal rank");
+                NCNN_LOGE("  *  CUDA Concat forward error: inputs must be nonempty and have equal rank and element size");
                 return -1;
             }
 
@@ -71,17 +80,17 @@ namespace ncnn {
 
         CudaMat& out = top_blobs[0];
         if (out.empty() || !out.refcount || *out.refcount != 1 || out.allocator != opt.blob_cudaallocator
-                || out.dims != dims || out.elemsize != sizeof(float)
+                || out.dims != dims || out.elemsize != first.elemsize
                 || out.w != shape[0] || out.h != shape[1] || out.d != shape[2] || out.c != shape[3])
         {
             if (dims == 1)
-                out.create(shape[0], sizeof(float), opt.blob_cudaallocator);
+                out.create(shape[0], first.elemsize, opt.blob_cudaallocator);
             else if (dims == 2)
-                out.create(shape[0], shape[1], sizeof(float), opt.blob_cudaallocator);
+                out.create(shape[0], shape[1], first.elemsize, opt.blob_cudaallocator);
             else if (dims == 3)
-                out.create(shape[0], shape[1], shape[3], sizeof(float), opt.blob_cudaallocator);
+                out.create(shape[0], shape[1], shape[3], first.elemsize, opt.blob_cudaallocator);
             else
-                out.create(shape[0], shape[1], shape[2], shape[3], sizeof(float), opt.blob_cudaallocator);
+                out.create(shape[0], shape[1], shape[2], shape[3], first.elemsize, opt.blob_cudaallocator);
             if (out.empty())
             {
                 NCNN_LOGE("  *  CUDA Concat forward error: output allocation failed");

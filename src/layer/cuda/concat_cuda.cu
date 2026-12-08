@@ -23,8 +23,8 @@ __global__ void concat_channel_pair_kernel(const float4* first, const float4* se
 // The channel strides additionally account for NCNN's channel-end padding.
 struct CopyRegion
 {
-    const float* src;
-    float* dst;
+    const void* src;
+    void* dst;
     int count;
     int plane;
     int run;
@@ -40,11 +40,10 @@ struct CopyRegions
     CopyRegion inputs[max_regions];
 };
 
-template<typename T>
+template<typename T, int lanes>
 __global__ void concat_regions_kernel(CopyRegions regions)
 {
     const CopyRegion& r = regions.inputs[blockIdx.y];
-    const int lanes = sizeof(T) / sizeof(float);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= r.count / lanes)
         return;
@@ -71,16 +70,18 @@ bool aligned4(const void* ptr)
 
 } // namespace
 
-int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
+template<typename Word>
+static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
 {
-    float* output = static_cast<float*>(out.gpu_data);
+    Word* output = static_cast<Word*>(out.gpu_data);
+    const int lanes = 16 / sizeof(Word);
     const int plane = out.w * out.h * out.d;
-    if (slot == 3 && inputs.size() == 2 && plane % 4 == 0 && out.cstep == (size_t)plane
+    if (slot == 3 && inputs.size() == 2 && plane % lanes == 0 && out.cstep == (size_t)plane
             && inputs[0].cstep == out.cstep && inputs[1].cstep == out.cstep
             && aligned4(inputs[0].gpu_data) && aligned4(inputs[1].gpu_data) && aligned4(output))
     {
-        const int split = (plane / 4) * inputs[0].c;
-        const int total = (plane / 4) * out.c;
+        const int split = (plane / lanes) * inputs[0].c;
+        const int total = (plane / lanes) * out.c;
         concat_channel_pair_kernel<<<(total - 1) / threads + 1, threads>>>(
             static_cast<const float4*>(inputs[0].gpu_data), static_cast<const float4*>(inputs[1].gpu_data),
             reinterpret_cast<float4*>(output), split, total);
@@ -99,7 +100,7 @@ int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
         {
             const CudaMat& in = inputs[begin + count];
             CopyRegion& r = regions.inputs[count];
-            r.src = static_cast<const float*>(in.gpu_data);
+            r.src = in.gpu_data;
             r.dst = output + offset;
             r.plane = in.w * in.h * in.d;
             r.run = slot == 0 ? in.w : slot == 1 ? in.w * in.h : r.plane;
@@ -108,25 +109,31 @@ int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
             r.src_cstep = (int)in.cstep;
             r.dst_cstep = (int)out.cstep;
             r.contiguous = r.plane == r.run && (in.c == 1 || (r.src_cstep == r.plane && r.dst_cstep == r.plane));
-            vectorized = vectorized && (r.run % 4 == 0) && (out_run % 4 == 0)
-                         && (r.src_cstep % 4 == 0) && (r.dst_cstep % 4 == 0)
+            vectorized = vectorized && (r.run % lanes == 0) && (out_run % lanes == 0)
+                         && (r.src_cstep % lanes == 0) && (r.dst_cstep % lanes == 0)
                          && aligned4(r.src) && aligned4(r.dst);
             largest = std::max(largest, r.count);
             offset += slot == 3 ? in.c * r.dst_cstep : r.run;
         }
 
-        const int work = vectorized ? largest / 4 : largest;
+        const int work = vectorized ? largest / lanes : largest;
         const dim3 grid((work - 1) / threads + 1, count);
         if (vectorized)
-            concat_regions_kernel<float4><<<grid, threads>>>(regions);
+            concat_regions_kernel<float4, lanes><<<grid, threads>>>(regions);
         else
-            concat_regions_kernel<float><<<grid, threads>>>(regions);
+            concat_regions_kernel<Word, 1><<<grid, threads>>>(regions);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
             return err;
     }
 
     return cudaSuccess;
+}
+
+int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
+{
+    return out.elemsize == 2u ? concat_words<unsigned short>(inputs, out, slot)
+                              : concat_words<float>(inputs, out, slot);
 }
 
 } // namespace ncnn

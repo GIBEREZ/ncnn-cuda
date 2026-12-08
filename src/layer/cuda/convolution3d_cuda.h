@@ -12,59 +12,61 @@
 
 namespace ncnn {
 
-void* convolution3d_cuda_create_cublas_handle();
-void convolution3d_cuda_destroy_cublas_handle(void* handle);
+    void* convolution3d_cuda_create_cublas_handle();
+    void convolution3d_cuda_destroy_cublas_handle(void* handle);
 
-int convolution3d_cuda_forward(
-    const CudaMat& bottom_blob,
-    const CudaMat& weight_blob,
-    const CudaMat& bias_blob,
-    void* cublas_handle,
-    int num_output,
-    int kernel_w,
-    int kernel_h,
-    int kernel_d,
-    int dilation_w,
-    int dilation_h,
-    int dilation_d,
-    int stride_w,
-    int stride_h,
-    int stride_d,
-    int pad_left,
-    int pad_right,
-    int pad_top,
-    int pad_bottom,
-    int pad_front,
-    int pad_behind,
-    float pad_value,
-    int bias_term,
-    int activation_type,
-    const Mat& activation_params,
-    CudaMat& top_blob,
-    CudaMat& workspace_blob,
-    CudaMat& weight_winograd_blob);
+    int convolution3d_cuda_forward(
+        const CudaMat& bottom_blob,
+        const CudaMat& weight_blob,
+        const CudaMat& bias_blob,
+        void* cublas_handle,
+        int num_output,
+        int kernel_w,
+        int kernel_h,
+        int kernel_d,
+        int dilation_w,
+        int dilation_h,
+        int dilation_d,
+        int stride_w,
+        int stride_h,
+        int stride_d,
+        int pad_left,
+        int pad_right,
+        int pad_top,
+        int pad_bottom,
+        int pad_front,
+        int pad_behind,
+        float pad_value,
+        int bias_term,
+        int activation_type,
+        const Mat& activation_params,
+        CudaMat& top_blob,
+        CudaMat& workspace_blob,
+        CudaMat& weight_winograd_blob);
 
-class Convolution3D_cuda : public Convolution3D
-{
-public:
-    Convolution3D_cuda();
-    ~Convolution3D_cuda() override;
+    class Convolution3D_cuda : public Convolution3D
+    {
+    public:
+        Convolution3D_cuda();
+        ~Convolution3D_cuda() override;
 
-    int load_param(const ParamDict& pd) override;
-    int load_model(const ModelBin& mb) override;
-    int upload_model(const Option& opt) override;
+        int load_param(const ParamDict& pd) override;
+        int load_model(const ModelBin& mb) override;
+        int upload_model(const Option& opt) override;
 
-    using Convolution3D::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        using Convolution3D::forward;
+        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
 
-private:
-    CudaMat weight_blob;
-    CudaMat bias_blob;
-    mutable CudaMat workspace_blob;
-    mutable CudaMat weight_winograd_blob;
-    mutable std::mutex submission_mutex;
-    void* cublas_handle;
-};
+    private:
+        int forward16(const CudaMat& in, CudaMat& out, const Option& opt) const;
+        CudaMat weight_blob;
+        CudaMat bias_blob;
+        mutable CudaMat weight_fp16, weight_bf16, columns16, sums16;
+        mutable CudaMat workspace_blob;
+        mutable CudaMat weight_winograd_blob;
+        mutable std::mutex submission_mutex;
+        void* cublas_handle;
+    };
 
 } // namespace ncnn
 

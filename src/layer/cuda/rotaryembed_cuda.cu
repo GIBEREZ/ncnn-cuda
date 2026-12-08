@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 namespace ncnn {
 
 static __global__ void rotaryembed_half_vec4_kernel(const float* __restrict__ input, const float* __restrict__ cos_cache,
@@ -104,7 +106,67 @@ static dim3 rotaryembed_block(int work)
     return dim3(block_x, block_y);
 }
 
-int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& top_blob, int interleaved)
+template<bool bf16>
+static __device__ float rotary_load(const void* data, size_t offset, bool narrow)
+{
+    if (!narrow)
+        return static_cast<const float*>(data)[offset];
+    unsigned short bits = static_cast<const unsigned short*>(data)[offset];
+    return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+}
+
+template<bool bf16>
+static __device__ void rotary_store(void* data, size_t offset, bool narrow, float value)
+{
+    if (narrow)
+    {
+        // Match ncnn::float32_to_bfloat16, including ties away from zero.
+        static_cast<unsigned short*>(data)[offset] = bf16 ? (__float_as_uint(value) + 0x8000u) >> 16
+                                                         : __half_as_ushort(__float2half_rn(value));
+    }
+    else
+        static_cast<float*>(data)[offset] = value;
+}
+
+template<bool bf16, bool half_arithmetic>
+static __global__ void rotaryembed_storage_kernel(const void* input, const void* cosine, const void* sine, void* output,
+                                                   int width, int height, int heads, size_t cstep, int cos_w, int sin_w,
+                                                   bool narrow, bool narrow_cos, bool narrow_sin, bool interleaved)
+{
+    int half_width = width / 2;
+    int pair = blockIdx.y * blockDim.x + threadIdx.x;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (pair >= half_width || row >= height * heads)
+        return;
+    int head = row / height;
+    int y = row % height;
+    size_t a = head * cstep + (size_t)y * width + (interleaved ? 2 * pair : pair);
+    size_t b = a + (interleaved ? 1 : half_width);
+    size_t cos_index = (size_t)y * cos_w + pair;
+    size_t sin_index = (size_t)y * sin_w + pair;
+    int second = !interleaved && cos_w == width ? half_width : 0;
+    float x0 = rotary_load<bf16>(input, a, narrow);
+    float x1 = rotary_load<bf16>(input, b, narrow);
+    float c0 = rotary_load<bf16>(cosine, cos_index, narrow_cos);
+    float s0 = rotary_load<bf16>(sine, sin_index, narrow_sin);
+    float c1 = rotary_load<bf16>(cosine, cos_index + second, narrow_cos);
+    float s1 = rotary_load<bf16>(sine, sin_index + second, narrow_sin);
+    float y0, y1;
+    if (half_arithmetic)
+    {
+        y0 = __half2float(__hsub(__hmul_rn(__float2half(x0), __float2half(c0)), __hmul_rn(__float2half(x1), __float2half(s0))));
+        y1 = __half2float(__hadd(__hmul_rn(__float2half(x0), __float2half(s1)), __hmul_rn(__float2half(x1), __float2half(c1))));
+    }
+    else
+    {
+        y0 = __fmul_rn(x0, c0) - __fmul_rn(x1, s0);
+        y1 = __fmul_rn(x0, s1) + __fmul_rn(x1, c1);
+    }
+    rotary_store<bf16>(output, a, narrow, y0);
+    rotary_store<bf16>(output, b, narrow, y1);
+}
+
+int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& top_blob, int interleaved, const Option& opt)
 {
     const int embed_dim = bottom_blob.w;
     const int seqlen = bottom_blob.h;
@@ -114,7 +176,8 @@ int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const
         return -1;
 
     const int half = embed_dim >> 1;
-    if (cos_cache.w < half || sin_cache.w < half)
+    const int sin_columns = !interleaved && cos_cache.w == embed_dim ? embed_dim : half;
+    if (cos_cache.w < half || sin_cache.w < sin_columns)
         return -1;
     if (cos_cache.h < seqlen || sin_cache.h < seqlen)
         return -1;
@@ -128,7 +191,17 @@ int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const
     float* output = static_cast<float*>(top_blob.gpu_data);
     const int cache_w = cos_cache.w;
 
-    if (interleaved)
+    if (bottom_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w)
+    {
+        const dim3 block = rotaryembed_block(half);
+        const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
+        auto kernel = opt.use_bf16_storage ? rotaryembed_storage_kernel<true, false>
+                    : opt.use_fp16_arithmetic && bottom_blob.elemsize == 2u ? rotaryembed_storage_kernel<false, true>
+                                                                           : rotaryembed_storage_kernel<false, false>;
+        kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, bottom_blob.cstep, cache_w, sin_cache.w,
+                                bottom_blob.elemsize == 2u, cos_cache.elemsize == 2u, sin_cache.elemsize == 2u, interleaved != 0);
+    }
+    else if (interleaved)
     {
         const dim3 block = rotaryembed_block(half);
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
