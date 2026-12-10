@@ -1824,6 +1824,14 @@ int Net::load_param(const DataReader& dr)
     d->layers.resize((size_t)layer_count);
     d->blobs.resize((size_t)blob_count);
 
+#if NCNN_CUDA
+    if (opt.use_cuda && opt.use_vulkan_compute)
+    {
+        NCNN_LOGE("Select only one GPU backend per Net: CUDA or Vulkan.");
+        return -1;
+    }
+#endif
+
 #if NCNN_VULKAN
     if (opt.use_vulkan_compute)
     {

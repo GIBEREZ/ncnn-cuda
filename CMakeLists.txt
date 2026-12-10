@@ -80,7 +80,7 @@ option(NCNN_PIXEL_ROTATE "rotate image pixel orientation" ON)
 option(NCNN_PIXEL_AFFINE "warp affine image pixel" ON)
 option(NCNN_PIXEL_DRAWING "draw basic figure and text" ON)
 option(NCNN_CMAKE_VERBOSE "print verbose cmake messages" OFF)
-option(NCNN_VULKAN "vulkan compute support" OFF)
+option(NCNN_VULKAN "vulkan compute support" ON)
 option(NCNN_SIMPLEVK "minimal in-house vulkan loader" ON)
 option(NCNN_SYSTEM_GLSLANG "use system glslang library" OFF)
 option(NCNN_RUNTIME_CPU "runtime dispatch cpu routines" ON)
@@ -98,7 +98,7 @@ option(NCNN_CUDA "Enable NVIDIA-CUDA GPU backend" ON)
 
 # 检查互斥条件
 if(NCNN_CUDA AND NCNN_VULKAN)
-    message(FATAL_ERROR "NCNN_CUDA and NCNN_VULKAN cannot be ON at the same time. Please choose only one.")
+    message(WARNING "The current NCNN_CUDA and NCNN_VULKAN have been enabled simultaneously and do not yet support dual end mutual call inference")
 endif()
 
 if(ANDROID OR IOS OR NCNN_SIMPLESTL)
