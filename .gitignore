@@ -1,6 +1,9 @@
 # CMake build directory
 build*/
 
+# CUDA performance test logs
+/tests/CUDA/log/
+
 # Local agent instructions
 /AGENTS.md
 

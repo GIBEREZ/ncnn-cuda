@@ -1,0 +1,28 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
+// Compile a private copy of the original entry point with the comparison runner's measurements.
+#define main perf_main_@suite_id@
+#define perf_layer measure_perf_layer
+#include "@case_source@"
+#undef perf_layer
+#undef main
+
+namespace {
+inline int invoke_perf(int (*entry)(), char*)
+{
+    return entry();
+}
+
+inline int invoke_perf(int (*entry)(int, char**), char* name)
+{
+    char* args[] = {name, nullptr};
+    return entry(1, args);
+}
+} // namespace
+
+int run_suite_@suite_id@()
+{
+    char name[] = "perf_@suite_name@";
+    return invoke_perf(perf_main_@suite_id@, name);
+}
