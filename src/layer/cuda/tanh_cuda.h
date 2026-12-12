@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int tanh_cuda_inplace(CudaMat& input_blob);
+    int tanh_cuda_inplace(CudaMat& input_blob, const Option& opt);
 
     class TanH_cuda : public Layer
     {

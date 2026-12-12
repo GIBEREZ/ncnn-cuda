@@ -12,9 +12,11 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int TanH_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int TanH_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA TanH inplace");
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -23,7 +25,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = tanh_cuda_inplace(input_blob);
+        const int ret = tanh_cuda_inplace(input_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA TanH inplace failed  tanh_cuda_inplace returned %d", ret);
