@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value);
+    int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value, bool bf16);
 
     class Dequantize_cuda : public Dequantize
     {

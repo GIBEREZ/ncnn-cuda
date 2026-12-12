@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -110,10 +111,10 @@ static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& outp
     const float* scale_data = SCALE_MODE == 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
     const float* bias_data = BIAS_MODE == 2 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
 
-    const int thread_count = 256;
+    const int threads_per_block = 256;
     const int total_count = inner_size * rows;
-    const int block_count = (total_count + thread_count - 1) / thread_count;
-    dequantize_dims2_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
+    const int blocks_per_grid = (total_count + threads_per_block - 1) / threads_per_block;
+    dequantize_dims2_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
         static_cast<const int*>(input_blob.gpu_data),
         static_cast<float*>(output_blob.gpu_data),
         scale_data, bias_data, scale_value, bias_value,
@@ -135,13 +136,13 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
     const float* scale_data = SCALE_MODE == 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
     const float* bias_data = BIAS_MODE == 2 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
 
-    const int thread_count = 256;
+    const int threads_per_block = 256;
     if (inner_size <= 256)
     {
         const int vec_count = (inner_size + 3) / 4;
         const int total_count = vec_count * channels;
-        const int block_count = (total_count + thread_count - 1) / thread_count;
-        dequantize_linear_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
+        const int blocks_per_grid = (total_count + threads_per_block - 1) / threads_per_block;
+        dequantize_linear_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -150,11 +151,11 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
     else
     {
         const int vec_count = (inner_size + 3) / 4;
-        const int block_count_x = (vec_count + thread_count - 1) / thread_count;
+        const int block_count_x = (vec_count + threads_per_block - 1) / threads_per_block;
         const int block_count_y = std::min(channels, 65535);
         const int block_count_z = (channels + block_count_y - 1) / block_count_y;
-        const dim3 grid(block_count_x, block_count_y, block_count_z);
-        dequantize_channel_kernel<SCALE_MODE, BIAS_MODE><<<grid, thread_count>>>(
+        const dim3 blocks_per_grid(block_count_x, block_count_y, block_count_z);
+        dequantize_channel_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -171,19 +172,22 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
     return 0;
 }
 
-static bool dequantize_cuda_output_shape_matches(const CudaMat& output_blob, const CudaMat& input_blob)
+template<bool BF16>
+__global__ static void dequantize_storage_kernel(const int* input, unsigned short* output, const float* scales, const float* offsets,
+                                                 float scale, float bias, int count, int size, int in_stride, int out_stride)
 {
-    return output_blob.dims == input_blob.dims
-           && output_blob.w == input_blob.w
-           && output_blob.h == input_blob.h
-           && output_blob.d == input_blob.d
-           && output_blob.c == input_blob.c
-           && output_blob.elemsize == sizeof(float)
-           && output_blob.gpu_data != nullptr
-           && output_blob.gpu_data != input_blob.gpu_data;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    const int q = i / size;
+    const int offset = i - q * size;
+    const float value = dequantize_value(input[q * in_stride + offset], scales ? scales[q] : scale, offsets ? offsets[q] : bias);
+    // Match ncnn::float32_to_bfloat16 rounding for halfway values.
+    output[q * out_stride + offset] = BF16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16)
+                                          : __half_as_ushort(__float2half_rn(value));
 }
 
-int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value)
+int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value, bool bf16)
 {
     const int dims = input_blob.dims;
     if (dims < 1 || dims > 4)
@@ -224,30 +228,33 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
         return -100;
     }
 
-    if (!dequantize_cuda_output_shape_matches(output_blob, input_blob))
-    {
-        CudaMat output;
-        if (dims == 1)
-            output.create(w, sizeof(float));
-        if (dims == 2)
-            output.create(w, h, sizeof(float));
-        if (dims == 3)
-            output.create(w, h, input_blob.c, sizeof(float));
-        if (dims == 4)
-            output.create(w, h, d, input_blob.c, sizeof(float));
-
-        if (output.empty() || output.gpu_data == nullptr)
-        {
-            NCNN_LOGE("  *  CUDA Dequantize forward failed  output allocation failed");
-            return -100;
-        }
-
-        output_blob = output;
-    }
-
     const int inner_size = (int)inner_size_64;
     const int in_cstep = dims == 2 ? w : (int)input_blob.cstep;
     const int out_cstep = dims == 2 ? w : (int)output_blob.cstep;
+
+    if (output_blob.elemsize == 2u)
+    {
+        const int count = inner_size * channels;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        const int* input = static_cast<const int*>(input_blob.gpu_data);
+        const float* scales = scale_data_size > 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
+        const float* offsets = bias_data_size > 1 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
+        unsigned short* output = static_cast<unsigned short*>(output_blob.gpu_data);
+        if (bf16)
+            dequantize_storage_kernel<true><<<blocks_per_grid, threads_per_block>>>(
+                input, output, scales, offsets, scale_value, bias_value, count, inner_size, in_cstep, out_cstep);
+        else
+            dequantize_storage_kernel<false><<<blocks_per_grid, threads_per_block>>>(
+                input, output, scales, offsets, scale_value, bias_value, count, inner_size, in_cstep, out_cstep);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Dequantize forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
 
     if (dims == 2)
     {
