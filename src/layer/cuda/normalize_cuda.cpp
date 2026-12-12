@@ -10,6 +10,8 @@ namespace ncnn {
     Normalize_cuda::Normalize_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Normalize_cuda::load_model(const ModelBin& mb)
@@ -18,7 +20,7 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        if (scale_data.elemsize != sizeof(float))
+        if (scale_data.elemsize != sizeof(float) || scale_data.elempack != 1 || scale_data_size <= 0 || scale_data.w < scale_data_size)
             return -1;
 
         scale_data_cuda.release();
@@ -27,13 +29,17 @@ namespace ncnn {
             return -100;
 
         const size_t bytes = scale_data_size * sizeof(float);
-        if (cudaMemcpy(scale_data_cuda.gpu_data, scale_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+        const cudaError_t error = cudaMemcpy(scale_data_cuda.gpu_data, scale_data.data, bytes, cudaMemcpyHostToDevice);
+        if (error != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Normalize load_model failed  scale upload failed  %s", cudaGetErrorString(error));
             return -1;
+        }
 
         return 0;
     }
 
-    int Normalize_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int Normalize_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Normalize inplace  across_spatial=%d across_channel=%d channel_shared=%d eps=%g eps_mode=%d", across_spatial, across_channel, channel_shared, eps, eps_mode);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -42,7 +48,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = normalize_cuda_inplace(input_blob);
+        const int ret = normalize_cuda_inplace(input_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Normalize inplace failed  normalize_cuda_inplace returned %d", ret);

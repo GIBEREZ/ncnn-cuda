@@ -21,7 +21,10 @@ namespace ncnn {
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
     private:
-        int normalize_cuda_inplace(CudaMat& input_blob) const;
+        int normalize_cuda_inplace(CudaMat& input_blob, const Option& opt) const;
+
+        template<class T>
+        int normalize_cuda_launch(CudaMat& input_blob) const;
 
         CudaMat scale_data_cuda;
         mutable CudaMat coeff_cuda;
