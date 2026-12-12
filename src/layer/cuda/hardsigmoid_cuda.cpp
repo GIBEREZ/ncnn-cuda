@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <cstdlib>
-
 namespace ncnn {
-
-    static bool hardsigmoid_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     static bool hardsigmoid_cuda_shapes_match(const CudaMat& input_blob, const CudaMat& output_blob)
     {
@@ -28,6 +20,8 @@ namespace ncnn {
     HardSigmoid_cuda::HardSigmoid_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int HardSigmoid_cuda::load_param(const ParamDict& pd)
@@ -35,25 +29,23 @@ namespace ncnn {
         return HardSigmoid::load_param(pd);
     }
 
-    int HardSigmoid_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int HardSigmoid_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = hardsigmoid_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA HardSigmoid forward  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
+        NCNN_LOGE("  *  Running CUDA HardSigmoid forward  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
             NCNN_LOGE("  *  CUDA HardSigmoid forward failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != 4)
+        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
-            NCNN_LOGE("  *  CUDA HardSigmoid forward failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA HardSigmoid forward failed  expected FP32, FP16 or BF16 input with matching storage options");
             return -100;
         }
 
         if (output_blob.empty())
-            output_blob.create_like(input_blob);
+            output_blob.create_like(input_blob, opt.blob_cudaallocator);
 
         if (output_blob.empty() || output_blob.gpu_data == 0)
         {
@@ -71,51 +63,43 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = hardsigmoid_cuda(input_blob, output_blob, alpha, beta, lower, upper);
+        int ret = hardsigmoid_cuda(input_blob, output_blob, alpha, beta, lower, upper, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA HardSigmoid forward failed  kernel launch failed");
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA HardSigmoid forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA HardSigmoid forward done");
 
         return 0;
     }
 
-    int HardSigmoid_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int HardSigmoid_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        const bool debug = hardsigmoid_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA HardSigmoid inplace  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
+        NCNN_LOGE("  *  Running CUDA HardSigmoid inplace  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
             NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != 4)
+        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
-            NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  expected FP32, FP16 or BF16 input with matching storage options");
             return -100;
         }
 
-        int ret = hardsigmoid_cuda(input_blob, input_blob, alpha, beta, lower, upper);
+        int ret = hardsigmoid_cuda(input_blob, input_blob, alpha, beta, lower, upper, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  kernel launch failed");
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA HardSigmoid inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA HardSigmoid inplace done");
 
         return 0;
     }

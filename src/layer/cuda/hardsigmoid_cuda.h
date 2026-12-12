@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper);
+    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, const Option& opt);
 
     class HardSigmoid_cuda : public HardSigmoid
     {

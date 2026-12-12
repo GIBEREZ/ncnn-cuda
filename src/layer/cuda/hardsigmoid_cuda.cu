@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -65,8 +66,42 @@ static bool hardsigmoid_cuda_pointer_aligned(const void* ptr)
     return (reinterpret_cast<uintptr_t>(ptr) & 15) == 0;
 }
 
-int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper)
+template<bool bf16>
+static __global__ void hardsigmoid_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
+                                      int input_padding, int output_padding, float alpha, float beta, float lower, float upper)
 {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = input_padding || output_padding ? i / channel_size : 0;
+    const unsigned short bits = input[i + q * input_padding];
+    const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    const float y = hardsigmoid_cuda_apply(x, alpha, beta, lower, upper);
+    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
+                                          : __half_as_ushort(__float2half_rn(y));
+}
+
+int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, const Option& opt)
+{
+    if (input_blob.elemsize != sizeof(float))
+    {
+        const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+        const int count = channel_size * input_blob.c;
+        const int input_padding = (int)input_blob.cstep - channel_size;
+        const int output_padding = (int)output_blob.cstep - channel_size;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
+        unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
+        if (opt.use_bf16_storage)
+            hardsigmoid_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, beta, lower, upper);
+        else
+            hardsigmoid_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, beta, lower, upper);
+        return hardsigmoid_check_launch(path);
+    }
+
     const int number = input_blob.total();
     if (number <= 0)
         return 0;
