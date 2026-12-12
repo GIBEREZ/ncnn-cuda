@@ -25,7 +25,8 @@ namespace ncnn {
                       int flip,
                       int clip,
                       int center_mmdetection,
-                      bool mxnet_style);
+                      bool mxnet_style,
+                      bool bf16);
 
     class PriorBox_cuda : public PriorBox
     {
