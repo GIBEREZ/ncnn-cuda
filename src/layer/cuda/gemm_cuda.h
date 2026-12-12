@@ -23,7 +23,7 @@ namespace ncnn {
 
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
-                  int broadcast_type_C, float alpha, float beta);
+                  int broadcast_type_C, float alpha, float beta, const Option& opt);
 
     class Gemm_cuda : public Gemm
     {
@@ -37,7 +37,7 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        int run(const CudaMat* inputs, size_t input_count, CudaMat& output) const;
+        int run(const CudaMat* inputs, size_t input_count, CudaMat& output, const Option& opt) const;
 
         CudaMat model_A;
         CudaMat model_B;

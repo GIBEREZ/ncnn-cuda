@@ -5,10 +5,30 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+    // Storage only. Match NCNN BF16 rounding, including halfway values.
+    template<bool bf16>
+    struct GemmStorage16
+    {
+        unsigned short bits;
+
+        __device__ operator float() const
+        {
+            return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+        }
+
+        __device__ void operator=(float value)
+        {
+            bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+        }
+    };
+
     static int gemm_cuda_check(cudaError_t status, const char* operation)
     {
         if (status == cudaSuccess)
@@ -78,7 +98,8 @@ namespace ncnn {
         std::vector<cublasHandle_t> handles;
     };
 
-    static __device__ float gemm_cuda_bias(const float* C, int broadcast, int i, int j, int N)
+    template<typename CPtr>
+    static __device__ float gemm_cuda_bias(CPtr C, int broadcast, int i, int j, int N)
     {
         if (broadcast == 1 || broadcast == 2)
             return C[i];
@@ -129,7 +150,130 @@ namespace ncnn {
         output[offset] = alpha * sum;
     }
 
-    int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+    template<typename T>
+    struct GemmOperand
+    {
+        const void* data;
+        bool narrow;
+
+        __device__ __forceinline__ float operator[](size_t index) const
+        {
+            return narrow ? (float)static_cast<const T*>(data)[index] : static_cast<const float*>(data)[index];
+        }
+    };
+
+    // Each thread accumulates a square of FP32 outputs. Stage A and B in
+    // their contiguous directions, including transposed and padded matrices.
+    template<int R, typename T>
+    static __global__ void gemm_narrow_kernel(GemmOperand<T> A, GemmOperand<T> B, GemmOperand<T> C,
+                                              void* output, bool fp32_output, int M, int N, int K, int tiles_n,
+                                              int stride_A, int stride_B, int stride_out, bool transA, bool transB,
+                                              bool trans_output, int broadcast, float alpha, float beta)
+    {
+        const int tile = 16 * R;
+        __shared__ float a[16][tile + 1];
+        __shared__ float b[16][tile + 1];
+        const int x = threadIdx.x;
+        const int y = threadIdx.y;
+        const int row = (blockIdx.x / tiles_n) * tile;
+        const int col = (blockIdx.x % tiles_n) * tile;
+        float sum[R][R] = {};
+        if (broadcast >= 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < R; r++)
+            {
+                const int i = row + y + 16 * r;
+                #pragma unroll
+                for (int s = 0; s < R; s++)
+                {
+                    const int j = col + x + 16 * s;
+                    if (i < M && j < N)
+                        sum[r][s] = beta * gemm_cuda_bias(C, broadcast, i, j, N);
+                }
+            }
+        }
+
+        for (int base = 0; base < K; base += 16)
+        {
+            const int ka = transA ? y : x;
+            const int kb = transB ? x : y;
+            #pragma unroll
+            for (int t = 0; t < R; t++)
+            {
+                const int ai = (transA ? x : y) + 16 * t;
+                const int bj = (transB ? y : x) + 16 * t;
+                const int i = row + ai;
+                const int j = col + bj;
+                const int k_a = base + ka;
+                const int k_b = base + kb;
+                const size_t ia = transA ? (size_t)k_a * stride_A + i : (size_t)i * stride_A + k_a;
+                const size_t ib = transB ? (size_t)j * stride_B + k_b : (size_t)k_b * stride_B + j;
+                a[ka][ai] = i < M && k_a < K ? A[ia] : 0.f;
+                b[kb][bj] = j < N && k_b < K ? B[ib] : 0.f;
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int k = 0; k < 16; k++)
+            {
+                #pragma unroll
+                for (int r = 0; r < R; r++)
+                {
+                    #pragma unroll
+                    for (int s = 0; s < R; s++)
+                        sum[r][s] += a[k][y + 16 * r] * b[k][x + 16 * s];
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int r = 0; r < R; r++)
+        {
+            const int i = row + y + 16 * r;
+            #pragma unroll
+            for (int s = 0; s < R; s++)
+            {
+                const int j = col + x + 16 * s;
+                if (i < M && j < N)
+                {
+                    const size_t offset = trans_output ? (size_t)j * stride_out + i : (size_t)i * stride_out + j;
+                    const float value = alpha * sum[r][s];
+                    if (fp32_output)
+                        static_cast<float*>(output)[offset] = value;
+                    else
+                        static_cast<T*>(output)[offset] = value;
+                }
+            }
+        }
+    }
+
+    template<typename T>
+    static int launch_gemm_narrow(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                                  int M, int N, int K, int stride_A, int stride_B, int stride_out, bool transA,
+                                  bool transB, bool trans_output, int broadcast, float alpha, float beta)
+    {
+        const GemmOperand<T> a = {A.gpu_data, A.elemsize == 2u};
+        const GemmOperand<T> b = {B.gpu_data, B.elemsize == 2u};
+        const GemmOperand<T> c = {C.gpu_data, C.elemsize == 2u};
+        const dim3 threads_per_block(16, 16);
+        const bool small = M <= 16 || N <= 16 || M * N <= 4096;
+        const int tile = small ? 16 : 64;
+        const int tiles_n = (N - 1) / tile + 1;
+        const int blocks_per_grid = tiles_n * ((M - 1) / tile + 1);
+        if (small)
+            gemm_narrow_kernel<1><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                a, b, c, output.gpu_data, output.elemsize == 4u, M, N, K, tiles_n, stride_A, stride_B,
+                stride_out, transA, transB, trans_output, broadcast, alpha, beta);
+        else
+            gemm_narrow_kernel<4><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                a, b, c, output.gpu_data, output.elemsize == 4u, M, N, K, tiles_n, stride_A, stride_B,
+                stride_out, transA, transB, trans_output, broadcast, alpha, beta);
+        return gemm_cuda_check(cudaGetLastError(), "launch FP32-accumulating 16-bit GEMM");
+    }
+
+    static int gemm_cuda_fp32(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta)
     {
@@ -190,6 +334,105 @@ namespace ncnn {
             return gemm_cuda_check(cudaGetLastError(), "launch GEMM epilogue");
         }
         return 0;
+    }
+
+    template<typename Src, typename Dst>
+    static __global__ void gemm_convert_kernel(const Src* src, Dst* dst, int count)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < count)
+            dst[i] = (float)src[i];
+    }
+
+    template<typename T>
+    static int gemm_expand(const CudaMat& src, CudaMat& dst, CudaAllocator* allocator)
+    {
+        if (src.elemsize == 4u)
+        {
+            dst = src;
+            return 0;
+        }
+        dst.create(src.w, src.h, (size_t)4u, allocator);
+        if (!dst.gpu_data)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  FP32 input workspace allocation failed");
+            return -100;
+        }
+        const int count = src.w * src.h;
+        gemm_convert_kernel<<<(count + 255) / 256, 256, 0, cudaStreamLegacy>>>(
+            static_cast<const T*>(src.gpu_data), static_cast<float*>(dst.gpu_data), count);
+        return gemm_cuda_check(cudaGetLastError(), "expand 16-bit matrix");
+    }
+
+    // For large dense products, widen each operand once instead of once per
+    // output tile. Keep model coefficients and cuBLAS multiplication in FP32.
+    template<typename T>
+    static int gemm_dense_narrow(const CudaMat& A, const CudaMat& B, CudaMat& output, int M, int N, int K,
+                                 bool transA, bool transB, bool trans_output, float alpha, const Option& opt)
+    {
+        CudaAllocator* allocator = opt.workspace_cudaallocator;
+        if (!allocator && opt.use_local_pool_allocator)
+        {
+            int device;
+            if (gemm_cuda_check(cudaGetDevice(&device), "query workspace device"))
+                return -1;
+            allocator = CudaAllocator::get_device_pool(device);
+        }
+        CudaMat a, b, product;
+        int ret = gemm_expand<T>(A, a, allocator);
+        if (ret)
+            return ret;
+        ret = gemm_expand<T>(B, b, allocator);
+        if (ret)
+            return ret;
+        product.create(output.w, output.h, (size_t)4u, allocator);
+        if (!product.gpu_data)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  FP32 product workspace allocation failed");
+            return -100;
+        }
+        ret = gemm_cuda_fp32(a, b, CudaMat(), product, M, N, K, transA, transB, trans_output, -1, alpha, 0.f);
+        if (ret)
+            return ret;
+        const int count = M * N;
+        gemm_convert_kernel<<<(count + 255) / 256, 256, 0, cudaStreamLegacy>>>(
+            static_cast<const float*>(product.gpu_data), static_cast<T*>(output.gpu_data), count);
+        return gemm_cuda_check(cudaGetLastError(), "store 16-bit product");
+    }
+
+    int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                  int M, int N, int K, bool transA, bool transB, bool trans_output,
+                  int broadcast_type_C, float alpha, float beta, const Option& opt)
+    {
+        if (A.elemsize != 2u && B.elemsize != 2u && C.elemsize != 2u)
+            return gemm_cuda_fp32(A, B, C, output, M, N, K, transA, transB, trans_output, broadcast_type_C, alpha, beta);
+
+        if (!opt.use_bf16_storage && !opt.use_fp16_storage)
+        {
+            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  expected FP16 or BF16 storage");
+            return -1;
+        }
+
+        // Bound temporary storage to 64 MiB. Padded layouts and bias fusion
+        // stay on the strided kernel, which needs no conversion workspace.
+        const size_t workspace = (size_t)M * N + (A.elemsize == 2u ? (size_t)M * K : 0)
+                                 + (B.elemsize == 2u ? (size_t)K * N : 0);
+        if (A.dims == 2 && B.dims == 2 && output.dims == 2 && output.elemsize == 2u && broadcast_type_C < 0
+            && M >= 256 && N >= 256 && K >= 256 && workspace <= 16u * 1024u * 1024u)
+        {
+            if (opt.use_bf16_storage)
+                return gemm_dense_narrow<GemmStorage16<true>>(A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
+            return gemm_dense_narrow<GemmStorage16<false>>(A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
+        }
+
+        const int stride_A = A.dims == 3 ? (int)A.cstep : A.w;
+        const int stride_B = B.dims == 3 ? (int)B.cstep : B.w;
+        const int stride_out = output.dims == 3 ? (int)output.cstep : output.w;
+        if (opt.use_bf16_storage)
+            return launch_gemm_narrow<GemmStorage16<true>>(A, B, C, output, M, N, K, stride_A, stride_B, stride_out,
+                                                          transA, transB, trans_output, broadcast_type_C, alpha, beta);
+        return launch_gemm_narrow<GemmStorage16<false>>(A, B, C, output, M, N, K, stride_A, stride_B, stride_out,
+                                                       transA, transB, trans_output, broadcast_type_C, alpha, beta);
     }
 } // namespace ncnn
 
