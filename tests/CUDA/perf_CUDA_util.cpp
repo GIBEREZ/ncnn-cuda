@@ -337,6 +337,15 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
     Pipeline p{std::unique_ptr<Layer>(create_layer_cuda(c.layer)), fp32_options()};
     if (!p.op) return skip("no CUDA layer");
     p.opt.use_cuda = true;
+    // Direct layer calls bypass the allocator setup in Extractor::extract.
+    if (!p.opt.blob_cudaallocator && p.opt.use_local_pool_allocator)
+    {
+        int device;
+        if (cudaGetDevice(&device) != cudaSuccess) return fail("CUDA device query");
+        p.opt.blob_cudaallocator = CudaAllocator::get_device_pool(device);
+    }
+    if (!p.opt.workspace_cudaallocator)
+        p.opt.workspace_cudaallocator = p.opt.blob_cudaallocator;
     p.opt.use_fp16_storage = c.precision == Precision::fp16;
     p.opt.use_bf16_storage = c.precision == Precision::bf16;
     p.opt.use_int8_storage = c.precision == Precision::int8;
