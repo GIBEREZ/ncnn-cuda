@@ -13,16 +13,16 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Reduction_cuda::forward(const CudaMat& input, CudaMat& output, const Option& opt) const
+    int Reduction_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Reduction forward  operation=%d reduce_all=%d keepdims=%d coeff=%g", operation, reduce_all, keepdims, coeff);
-        int ret = forward_cuda(input, output, opt);
+        int ret = reduction_cuda(input_blob, output_blob, opt);
         if (ret)
         {
-            NCNN_LOGE("  *  CUDA Reduction forward execution failed (%d)", ret);
+            NCNN_LOGE("  *  CUDA Reduction forward failed  execution failed (%d)", ret);
             return ret;
         }
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output.w, output.h, output.d, output.c, output.dims);
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Reduction forward done");
         return 0;
     }

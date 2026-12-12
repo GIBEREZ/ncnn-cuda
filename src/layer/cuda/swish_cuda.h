@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int swish_cuda(const CudaMat& input, CudaMat& output, const Option& opt);
+    int swish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
 
     class Swish_cuda : public Layer
     {
@@ -17,10 +17,10 @@ namespace ncnn {
         Swish_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input, CudaMat& output, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
     };
 
 } // namespace ncnn

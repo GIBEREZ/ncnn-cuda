@@ -206,7 +206,131 @@ struct Events
     }
 };
 
-Timing measure_cuda(const PerfCase& c)
+const char* cast_type(int type)
+{
+    switch (type)
+    {
+    case 1: return "FP32";
+    case 2: return "FP16";
+    case 3: return "INT8";
+    case 4: return "BF16";
+    default: return "-";
+    }
+}
+
+std::string requested_storage(std::string_view layer, Precision precision, const ParamDict& pd)
+{
+    if (layer == "Cast")
+        return std::string(cast_type(pd.get(0, 0))) + ">" + cast_type(pd.get(1, 0));
+
+    const char* floating = precision == Precision::int8 ? "FP32" : precision_name(precision);
+    if (layer == "Quantize") return std::string(floating) + ">INT8";
+    if (layer == "Dequantize") return std::string("INT32>") + floating;
+    if (layer == "Requantize") return "INT32>INT8";
+    return precision_name(precision);
+}
+
+const char* activation_storage(int bits, const Option& opt)
+{
+    if (bits == 32) return "FP32";
+    if (bits == 8) return "INT8";
+    if (bits == 16 && opt.use_fp16_storage != opt.use_bf16_storage)
+        return opt.use_bf16_storage ? "BF16" : "FP16";
+    return "-";
+}
+
+// Mirror CUDA dispatch after checking the uploaded inputs and validating the
+// outputs. This is independent of exact_output(), which only controls comparison.
+// Accumulation covers sums, products over a reduction axis, scans and dot
+// products, not min/max comparisons or fixed elementwise expressions.
+PrecisionInfo cuda_precision(const PerfCase& c, const Option& opt, bool inplace)
+{
+    const std::string_view layer(c.layer);
+    const ParamDict& pd = c.params;
+    const Mat& output = c.reference.front();
+    const Mat& input = c.inputs.empty() ? output : c.inputs.front();
+    const int bits = input.elembits();
+    const bool narrow = bits == 16;
+    const bool int8_dot = named(layer, {"Convolution", "ConvolutionDepthWise", "InnerProduct"})
+                          && pd.get(8, 0) && opt.use_int8_inference;
+
+    std::string storage = activation_storage(bits, opt);
+    if (layer == "Cast" || native_quantization(layer))
+        storage = requested_storage(layer, c.precision, pd);
+    else if (output.elembits() != bits)
+        storage += std::string(">") + activation_storage(output.elembits(), opt);
+
+    if (int8_dot)
+        return {storage, "INT8", "INT32", "weights=INT8 scale_type=FP32"};
+
+    if (storage.find('-') != std::string::npos)
+        return {storage};
+
+    // Cast converts representations. Index arithmetic for copies, nearest
+    // sampling and layout changes does not operate on the values themselves.
+    if (named(layer, {"Cast", "Concat", "Crop", "DeepCopy", "Flatten", "MemoryData", "Noop", "Packing",
+                      "Padding", "Permute", "PixelShuffle", "Reorg", "Reshape", "ShuffleChannel", "Slice", "Split", "Tile"}))
+        return {storage, "N/A", "N/A"};
+    if (layer == "Dropout" && inplace && pd.get(0, 1.f) == 1.f)
+        return {storage, "N/A", "N/A"};
+    if (layer == "Interp")
+    {
+        if (input.dims == 1 || pd.get(0, 0) == 1 || (input.w == output.w && input.h == output.h))
+            return {storage, "N/A", "N/A"};
+        return {storage, "FP32", "FP32"};
+    }
+    if (native_quantization(layer))
+        return {storage, "FP32", "N/A", "scale_type=FP32"};
+
+    // Other INT8 arithmetic requires an explicit kernel rule.
+    if (bits != 32 && !narrow)
+        return {storage};
+
+    if (layer == "GroupNorm")
+    {
+        // Both FP32 kernels compute mean and variance in double. The 16-bit
+        // kernel widens values to float, including the affine transform.
+        return {storage, narrow ? "FP32" : "FP32/FP64", narrow ? "FP32" : "FP64",
+                narrow && !c.weights.empty() ? "weights=FP32" : ""};
+    }
+
+    // The benchmark requests storage only. Do not infer half arithmetic from
+    // 16-bit storage or claim FP32 for an unclassified arithmetic mode.
+    if (narrow && opt.use_fp16_arithmetic)
+        return {storage};
+
+    if (layer == "Pooling")
+        return {storage, "FP32", pd.get(0, 0) == 0 ? "N/A" : "FP32"};
+    if (layer == "Reduction")
+    {
+        const int op = pd.get(0, 0);
+        return {storage, "FP32", op == 4 || op == 5 ? "N/A" : "FP32"}; // MAX, MIN
+    }
+    if (layer == "Eltwise")
+        return {storage, "FP32", pd.get(0, 0) == 1 ? "FP32" : "N/A"}; // SUM
+
+    if (named(layer, {"Convolution", "Convolution3D", "ConvolutionDepthWise"}))
+    {
+        // Static 16-bit convolutions pack the filter but retain FP32 bias.
+        const bool fp32_bias = narrow && c.weights.size() > 1 && pd.get(5, 0);
+        return {storage, "FP32", "FP32", fp32_bias ? "bias=FP32" : ""};
+    }
+    if (named(layer, {"LayerNorm", "RMSNorm"}))
+        return {storage, "FP32", "FP32", narrow && !c.weights.empty() ? "weights=FP32" : ""};
+    if (named(layer, {"Convolution1D", "ConvolutionDepthWise1D", "CumulativeSum", "Deconvolution", "Deconvolution1D",
+                      "DeconvolutionDepthWise", "Gemm", "InnerProduct", "InstanceNorm", "LRN", "Normalize", "SDPA", "Softmax"}))
+        return {storage, "FP32", "FP32"};
+
+    if (named(layer, {"AbsVal", "ArgMax", "BatchNorm", "Bias", "BinaryOp", "BNLL", "CELU", "Clip", "Dropout",
+                      "ELU", "Erf", "Exp", "GELU", "HardSigmoid", "HardSwish", "Mish", "PReLU", "PriorBox",
+                      "ReLU", "RotaryEmbed", "Scale", "SELU", "Sigmoid", "SwiGLU", "Swish", "TanH", "UnaryOp"}))
+        return {storage, "FP32", "N/A"};
+
+    // A new layer needs a reviewed rule before it can claim a precision.
+    return {storage};
+}
+
+Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
 {
     const std::vector<Mat>& inputs = c.inputs;
     const std::vector<Mat>& reference = c.reference;
@@ -283,23 +407,9 @@ Timing measure_cuda(const PerfCase& c)
             if (!matches(host, ref, c)) return fail("CUDA output differs from CPU");
         }
     }
+    if (!reference.empty())
+        info = cuda_precision(c, p.opt, inplace);
     return {Status::passed, total / repeats, nullptr};
-}
-
-const char* accumulation_type(const std::string& layer, const ParamDict& pd)
-{
-    if (layer == "Sigmoid" || layer == "ReLU" || layer == "BinaryOp" || layer == "BatchNorm" ||
-        layer == "Permute" || layer == "Concat" || (layer == "Pooling" && pd.get(0, 0) == 0))
-        return "N/A";
-    if (layer == "Reduction" && (pd.get(0, 0) == 4 || pd.get(0, 0) == 5)) return "N/A";
-    if (layer == "Pooling" || layer == "Reduction" || layer == "InnerProduct" || layer == "Softmax" ||
-        layer == "SDPA" || layer == "Normalize" || layer == "InstanceNorm" || layer == "GroupNorm" ||
-        layer == "LayerNorm" || layer == "RMSNorm" || layer == "Deconvolution" || layer.compare(0, 11, "Convolution") == 0)
-        return "FP32";
-    if (named(layer, {"Gemm", "LRN", "CumulativeSum", "Deconvolution1D", "DeconvolutionDepthWise", "Interp", "RotaryEmbed"}))
-        return "FP32";
-    if (layer == "Eltwise" && pd.get(0, 1) == 1) return "FP32";
-    return "N/A";
 }
 
 // The CUDA classes for some FP32 kernels inherit CPU feature flags. Only select
@@ -416,22 +526,9 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
     const bool quant = native_quantization(layer);
     const bool cast = std::string_view(layer) == "Cast";
     const bool memory = std::string_view(layer) == "MemoryData";
-    const char* storage = precision_name(precision);
     const bool narrow = precision == Precision::fp16 || precision == Precision::bf16;
     const std::string_view name(layer);
-    std::string mixed_storage;
-    if (quant)
-    {
-        const char* floating = narrow ? precision_name(precision) : "FP32";
-        mixed_storage = name == "Quantize" ? std::string(floating) + ">INT8" :
-                        name == "Dequantize" ? std::string("INT32>") + floating : "INT32>INT8";
-        storage = mixed_storage.c_str();
-    }
-    if (cast) storage = pd.get(0, 1) == 1 ? "FP32>FP16" : pd.get(0, 1) == 2 ? "FP16>FP32" :
-                        pd.get(0, 1) == 4 ? "BF16>FP32" : "INT8>FP32";
-    const char* operation = exact_output(layer) && !cast && !quant ? "N/A" : "FP32";
-    if (cast) operation = "Cast";
-    const char* accumulation = accumulation_type(layer, pd);
+    PrecisionInfo info{requested_storage(name, precision, pd)};
 
     std::vector<Mat> inputs = prototypes, oracle_inputs = prototypes, weights = model;
     const bool convert_inputs = precision != Precision::fp32 && (!quant || (name == "Quantize" && narrow));
@@ -466,7 +563,7 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
     if (reference.status != Status::passed)
     {
         const Timing pending = unmeasured("no valid CPU reference");
-        record_case(layer, description.c_str(), input_pack, storage, operation, accumulation, reference, pending, pending, pending);
+        record_case(layer, description.c_str(), input_pack, info, reference, pending, pending, pending);
         return;
     }
 
@@ -488,14 +585,14 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
     if (supports_cuda_case(layer, precision))
     {
         std::fprintf(stderr, "CUDA validation and first measurement\n");
-        cuda = measure_cuda(c);
+        cuda = measure_cuda(c, info);
         if (cuda.status == Status::passed && vulkan.status == Status::passed && same_device)
         {
             std::fprintf(stderr, "CUDA repeat measurement\n");
-            cuda_repeat = measure_cuda(c);
+            cuda_repeat = measure_cuda(c, info);
         }
     }
-    record_case(layer, description.c_str(), input_pack, storage, operation, accumulation, cpu_time, cuda, vulkan, cuda_repeat);
+    record_case(layer, description.c_str(), input_pack, info, cpu_time, cuda, vulkan, cuda_repeat);
 }
 #endif // NCNN_CUDA
 

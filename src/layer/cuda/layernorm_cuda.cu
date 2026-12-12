@@ -120,9 +120,9 @@ static void layernorm_dispatch(T* data, size_t cstep, int groups, int group_size
         layernorm_kernel<1024><<<groups, 1024>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
 }
 
-int LayerNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const
+int LayerNorm_cuda::layernorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
 {
-    if (bottom_top_blob.elemsize != 4u && (bottom_top_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
+    if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return layernorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data))
         return layernorm_cuda_error(path, "missing device affine weights");
@@ -132,53 +132,53 @@ int LayerNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, co
     int groups_per_channel;
     int group_size;
 
-    const int dims = bottom_top_blob.dims;
+    const int dims = input_blob.dims;
     if (dims == 1)
     {
         channels = 1;
-        cstep = bottom_top_blob.w;
+        cstep = input_blob.w;
         groups_per_channel = 1;
-        group_size = bottom_top_blob.w;
+        group_size = input_blob.w;
     }
     else if (dims == 2)
     {
         channels = 1;
-        cstep = bottom_top_blob.w * bottom_top_blob.h;
-        group_size = bottom_top_blob.w;
-        groups_per_channel = bottom_top_blob.h;
+        cstep = input_blob.w * input_blob.h;
+        group_size = input_blob.w;
+        groups_per_channel = input_blob.h;
     }
     else if (dims == 3)
     {
-        channels = bottom_top_blob.c;
-        cstep = bottom_top_blob.cstep;
-        if (affine_size == bottom_top_blob.w)
+        channels = input_blob.c;
+        cstep = input_blob.cstep;
+        if (affine_size == input_blob.w)
         {
-            group_size = bottom_top_blob.w;
-            groups_per_channel = bottom_top_blob.h;
+            group_size = input_blob.w;
+            groups_per_channel = input_blob.h;
         }
         else
         {
-            group_size = bottom_top_blob.w * bottom_top_blob.h;
+            group_size = input_blob.w * input_blob.h;
             groups_per_channel = 1;
         }
     }
     else if (dims == 4)
     {
-        channels = bottom_top_blob.c;
-        cstep = bottom_top_blob.cstep;
-        if (affine_size == bottom_top_blob.w)
+        channels = input_blob.c;
+        cstep = input_blob.cstep;
+        if (affine_size == input_blob.w)
         {
-            group_size = bottom_top_blob.w;
-            groups_per_channel = bottom_top_blob.h * bottom_top_blob.d;
+            group_size = input_blob.w;
+            groups_per_channel = input_blob.h * input_blob.d;
         }
-        else if (affine_size == bottom_top_blob.w * bottom_top_blob.h)
+        else if (affine_size == input_blob.w * input_blob.h)
         {
-            group_size = bottom_top_blob.w * bottom_top_blob.h;
-            groups_per_channel = bottom_top_blob.d;
+            group_size = input_blob.w * input_blob.h;
+            groups_per_channel = input_blob.d;
         }
         else
         {
-            group_size = bottom_top_blob.w * bottom_top_blob.h * bottom_top_blob.d;
+            group_size = input_blob.w * input_blob.h * input_blob.d;
             groups_per_channel = 1;
         }
     }
@@ -194,12 +194,12 @@ int LayerNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, co
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
 
-    if (bottom_top_blob.elemsize == 4u)
-        layernorm_dispatch(static_cast<float*>(bottom_top_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+    if (input_blob.elemsize == 4u)
+        layernorm_dispatch(static_cast<float*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
     else if (opt.use_bf16_storage)
-        layernorm_dispatch(static_cast<LayerNormBFloat16*>(bottom_top_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_dispatch(static_cast<LayerNormBFloat16*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
     else
-        layernorm_dispatch(static_cast<__half*>(bottom_top_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_dispatch(static_cast<__half*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
 
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)

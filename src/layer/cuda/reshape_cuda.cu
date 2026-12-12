@@ -32,7 +32,7 @@ __global__ void reshape_cstep_copy_kernel(const unsigned char* src,
         dstptr[j] = srcptr[j];
 }
 
-int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
+int Reshape_cuda::reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
 {
     const size_t total = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c;
 
@@ -107,8 +107,12 @@ int Reshape_cuda::forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, 
         out_cstep,
         input_blob.elemsize);
 
-    if (cudaGetLastError() != cudaSuccess)
+    const cudaError_t launch_error = cudaGetLastError();
+    if (launch_error != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Reshape forward failed  channel copy launch failed  %s", cudaGetErrorString(launch_error));
         return -1;
+    }
 
     output_blob = copy_blob;
     return 0;

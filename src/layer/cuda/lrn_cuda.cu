@@ -249,7 +249,7 @@ static int lrn_check_cuda(cudaError_t error, const char* path, const char* opera
     if (error == cudaSuccess)
         return 0;
 
-    LRN_CUDA_ERROR_LOG("  *  CUDA LRN %s failed: %s: %s", path, operation, cudaGetErrorString(error));
+    LRN_CUDA_ERROR_LOG("  *  CUDA LRN %s failed  %s: %s", path, operation, cudaGetErrorString(error));
     return ret;
 }
 

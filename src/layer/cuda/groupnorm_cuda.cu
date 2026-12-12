@@ -184,36 +184,36 @@ static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, i
     }
 }
 
-int GroupNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const
+int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
 {
-    if (bottom_top_blob.elemsize != 4u && (bottom_top_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
+    if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return groupnorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (group <= 0 || channels <= 0 || channels % group != 0)
         return groupnorm_cuda_error(path, "incompatible normalization parameters or shape");
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data))
         return groupnorm_cuda_error(path, "missing device affine weights");
 
-    const int actual_channels = bottom_top_blob.dims == 1 ? bottom_top_blob.w : bottom_top_blob.dims == 2 ? bottom_top_blob.h : bottom_top_blob.c;
+    const int actual_channels = input_blob.dims == 1 ? input_blob.w : input_blob.dims == 2 ? input_blob.h : input_blob.c;
     if (actual_channels != channels)
         return groupnorm_cuda_error(path, "incompatible normalization parameters or shape");
 
-    const int size = bottom_top_blob.dims == 1 ? 1 : bottom_top_blob.dims == 2 ? bottom_top_blob.w : bottom_top_blob.w * bottom_top_blob.h * bottom_top_blob.d;
-    const size_t cstep = bottom_top_blob.dims == 1 ? 1 : bottom_top_blob.dims == 2 ? bottom_top_blob.w : bottom_top_blob.cstep;
+    const int size = input_blob.dims == 1 ? 1 : input_blob.dims == 2 ? input_blob.w : input_blob.w * input_blob.h * input_blob.d;
+    const size_t cstep = input_blob.dims == 1 ? 1 : input_blob.dims == 2 ? input_blob.w : input_blob.cstep;
     const int channels_g = channels / group;
     const int group_area = size * channels_g;
 
-    const float* input = static_cast<const float*>(bottom_top_blob.gpu_data);
-    float* output = static_cast<float*>(bottom_top_blob.gpu_data);
+    const float* input = static_cast<const float*>(input_blob.gpu_data);
+    float* output = static_cast<float*>(input_blob.gpu_data);
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
 
     // Both arithmetic settings retain FP32 mean, variance, and affine for 16-bit storage.
-    if (bottom_top_blob.elemsize == 2u)
+    if (input_blob.elemsize == 2u)
     {
         if (opt.use_bf16_storage)
-            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<GroupNormBFloat16*>(bottom_top_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
         else
-            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<__half*>(bottom_top_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<__half*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
     }
     else if (group_area <= 32)
     {

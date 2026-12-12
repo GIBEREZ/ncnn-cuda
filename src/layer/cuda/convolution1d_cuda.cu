@@ -151,24 +151,24 @@ static int convolution1d_compute_output_width(
     return (inw - kernel_extent_w) / stride_w + 1;
 }
 
-int Convolution1D_cuda::forward_cuda(
-    const CudaMat& bottom_blob,
+int Convolution1D_cuda::convolution1d_cuda(
+    const CudaMat& input_blob,
     const CudaMat& weight_blob,
     const CudaMat& bias_blob,
     int output_channels,
     int kernel_size,
-    CudaMat& top_blob) const
+    CudaMat& output_blob) const
 {
-    if (bottom_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
+    if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
         return -100;
-    if (bottom_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
+    if (input_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
         return -100;
-    if (bottom_blob.dims != 1 && bottom_blob.dims != 2)
+    if (input_blob.dims != 1 && input_blob.dims != 2)
         return -100;
 
-    const int inw = bottom_blob.w;
-    const int inch = bottom_blob.dims == 2 ? bottom_blob.h : 1;
-    const int in_cstep = bottom_blob.dims == 2 ? inw : 1;
+    const int inw = input_blob.w;
+    const int inch = input_blob.dims == 2 ? input_blob.h : 1;
+    const int in_cstep = input_blob.dims == 2 ? inw : 1;
 
     int effective_pad_left = 0;
     const int outw = convolution1d_compute_output_width(inw, kernel_size, dilation_w, stride_w, pad_left, pad_right, effective_pad_left);
@@ -177,14 +177,14 @@ int Convolution1D_cuda::forward_cuda(
 
     const int K = inch * kernel_size;
 
-    if (top_blob.empty() || top_blob.dims != 2 || top_blob.w != outw || top_blob.h != output_channels || top_blob.elemsize != sizeof(float) || top_blob.gpu_data == bottom_blob.gpu_data)
+    if (output_blob.empty() || output_blob.dims != 2 || output_blob.w != outw || output_blob.h != output_channels || output_blob.elemsize != sizeof(float) || output_blob.gpu_data == input_blob.gpu_data)
     {
         CudaMat output;
         output.create(outw, output_channels, sizeof(float));
         if (output.empty())
             return -100;
 
-        top_blob = output;
+        output_blob = output;
     }
 
     if (workspace_blob.empty() || workspace_blob.dims != 2 || workspace_blob.w != outw || workspace_blob.h != K)
@@ -200,7 +200,7 @@ int Convolution1D_cuda::forward_cuda(
     const int col_tiles = (outw + 3) / 4;
     const dim3 im2col_grid((col_tiles + 127) / 128, K);
     convolution1d_im2col_kernel<<<im2col_grid, 128>>>(
-        static_cast<const float*>(bottom_blob.gpu_data),
+        static_cast<const float*>(input_blob.gpu_data),
         static_cast<float*>(workspace_blob.gpu_data),
         inch,
         inw,
@@ -213,8 +213,12 @@ int Convolution1D_cuda::forward_cuda(
         pad_value,
         col_tiles);
 
-    if (cudaGetLastError() != cudaSuccess)
+    const cudaError_t im2col_error = cudaGetLastError();
+    if (im2col_error != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Convolution1D forward failed  im2col launch failed  %s", cudaGetErrorString(im2col_error));
         return -1;
+    }
 
     cublasHandle_t handle = (cublasHandle_t)cublas_handle;
     if (!handle)
@@ -245,7 +249,7 @@ int Convolution1D_cuda::forward_cuda(
                                        static_cast<const float*>(weight_blob.gpu_data),
                                        weight_ld,
                                        &beta,
-                                       static_cast<float*>(top_blob.gpu_data),
+                                       static_cast<float*>(output_blob.gpu_data),
                                        outw);
     if (status != CUBLAS_STATUS_SUCCESS)
         return -233;
@@ -259,7 +263,7 @@ int Convolution1D_cuda::forward_cuda(
 
     const int total = outw * output_channels;
     convolution1d_bias_activation_kernel<<<(total + 255) / 256, 256>>>(
-        static_cast<float*>(top_blob.gpu_data),
+        static_cast<float*>(output_blob.gpu_data),
         bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
         outw,
         output_channels,
@@ -268,7 +272,13 @@ int Convolution1D_cuda::forward_cuda(
         param0,
         param1);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Convolution1D forward failed  bias and activation launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace ncnn

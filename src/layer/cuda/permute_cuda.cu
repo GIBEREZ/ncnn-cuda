@@ -43,7 +43,7 @@ static int check_permute_launch()
     if (err == cudaSuccess)
         return 0;
 
-    NCNN_LOGE("  *  CUDA Permute forward error: kernel launch failed: %s", cudaGetErrorString(err));
+    NCNN_LOGE("  *  CUDA Permute forward failed  kernel launch failed  %s", cudaGetErrorString(err));
     return -1;
 }
 
@@ -335,31 +335,31 @@ __global__ void permute_4d_hdwc_kernel(const float* __restrict__ bottom,
 }
 
 template<int DIMS, int ORDER>
-static int launch_permute_direct(const CudaMat& bottom_blob, CudaMat& top_blob)
+static int launch_permute_direct(const CudaMat& input_blob, CudaMat& output_blob)
 {
     const dim3 block(32, 8);
-    const dim3 grid((top_blob.w + block.x - 1) / block.x,
-                    (top_blob.h + block.y - 1) / block.y,
-                    top_blob.d * top_blob.c);
+    const dim3 grid((output_blob.w + block.x - 1) / block.x,
+                    (output_blob.h + block.y - 1) / block.y,
+                    output_blob.d * output_blob.c);
 
     permute_direct_kernel<DIMS, ORDER><<<grid, block>>>(
-        static_cast<const float*>(bottom_blob.gpu_data),
-        static_cast<float*>(top_blob.gpu_data),
-        bottom_blob.w,
-        bottom_blob.h,
-        bottom_blob.c,
-        bottom_blob.cstep,
-        top_blob.w,
-        top_blob.h,
-        top_blob.d,
-        top_blob.c,
-        top_blob.cstep);
+        static_cast<const float*>(input_blob.gpu_data),
+        static_cast<float*>(output_blob.gpu_data),
+        input_blob.w,
+        input_blob.h,
+        input_blob.c,
+        input_blob.cstep,
+        output_blob.w,
+        output_blob.h,
+        output_blob.d,
+        output_blob.c,
+        output_blob.cstep);
 
     return check_permute_launch();
 }
 
 // order 2 exchanges the row and channel axes but preserves contiguous rows.
-static __global__ void permute_row_vectors(const uint4* src, uint4* dst, int w, int h, int c,
+static __global__ void permute_row_vectors_kernel(const uint4* src, uint4* dst, int w, int h, int c,
                                           size_t in_cstep, size_t out_cstep, int count)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -385,7 +385,7 @@ static int permute_contiguous_rows(const CudaMat& input, CudaMat& output)
     const int lanes = 16 / (int)input.elemsize;
     const int w = input.w / lanes;
     const int count = w * input.h * input.c;
-    permute_row_vectors<<<1 + (count - 1) / 256, 256>>>(static_cast<const uint4*>(input.gpu_data),
+    permute_row_vectors_kernel<<<1 + (count - 1) / 256, 256>>>(static_cast<const uint4*>(input.gpu_data),
         static_cast<uint4*>(output.gpu_data), w, input.h, input.c, input.cstep / lanes, output.cstep / lanes, count);
     return check_permute_launch();
 }
@@ -422,47 +422,47 @@ int permute_cuda_16bit(const CudaMat& input, CudaMat& output, const int* axes)
     return check_permute_launch();
 }
 
-int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
+int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, int order_type)
 {
-    const int dims = bottom_blob.dims;
+    const int dims = input_blob.dims;
 
     if (dims == 2)
     {
-        if (bottom_blob.w == 1 || bottom_blob.h == 1)
+        if (input_blob.w == 1 || input_blob.h == 1)
         {
-            const size_t bytes = (size_t)bottom_blob.w * bottom_blob.h * bottom_blob.elemsize;
-            const cudaError_t err = cudaMemcpyAsync(top_blob.gpu_data, bottom_blob.gpu_data, bytes, cudaMemcpyDeviceToDevice);
+            const size_t bytes = (size_t)input_blob.w * input_blob.h * input_blob.elemsize;
+            const cudaError_t err = cudaMemcpyAsync(output_blob.gpu_data, input_blob.gpu_data, bytes, cudaMemcpyDeviceToDevice);
             if (err != cudaSuccess)
                 NCNN_LOGE("  *  CUDA Permute forward failed  %s", cudaGetErrorString(err));
             return err == cudaSuccess ? 0 : -1;
         }
-        const unsigned int tiles_x = ((unsigned int)bottom_blob.w + 31) / 32;
-        const unsigned int tiles_y = ((unsigned int)bottom_blob.h + 31) / 32;
+        const unsigned int tiles_x = ((unsigned int)input_blob.w + 31) / 32;
+        const unsigned int tiles_y = ((unsigned int)input_blob.h + 31) / 32;
         permute_2d_transpose_kernel<<<tiles_x * tiles_y, dim3(32, 8)>>>(
-            static_cast<const float*>(bottom_blob.gpu_data), static_cast<float*>(top_blob.gpu_data),
-            bottom_blob.w, bottom_blob.h, tiles_x);
+            static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data),
+            input_blob.w, input_blob.h, tiles_x);
         return check_permute_launch();
     }
 
     if (dims == 3)
     {
-        if (order_type == 2 && vector_rows_aligned(bottom_blob, top_blob))
-            return permute_contiguous_rows(bottom_blob, top_blob);
+        if (order_type == 2 && vector_rows_aligned(input_blob, output_blob))
+            return permute_contiguous_rows(input_blob, output_blob);
 
         if (order_type == 1)
         {
             const dim3 block(32, 32);
-            const dim3 grid((bottom_blob.w + 31) / 32,
-                            (bottom_blob.h + 31) / 32,
-                            bottom_blob.c);
+            const dim3 grid((input_blob.w + 31) / 32,
+                            (input_blob.h + 31) / 32,
+                            input_blob.c);
 
             permute_3d_hwc_tile_kernel<<<grid, block>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                bottom_blob.h,
-                bottom_blob.cstep,
-                top_blob.cstep);
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                input_blob.h,
+                input_blob.cstep,
+                output_blob.cstep);
 
             return check_permute_launch();
         }
@@ -470,65 +470,65 @@ int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
         if (order_type == 4)
         {
             const dim3 block(32, 8);
-            const dim3 grid((bottom_blob.h + block.x - 1) / block.x,
-                            (bottom_blob.c + block.y - 1) / block.y,
-                            (bottom_blob.w + 7) / 8);
+            const dim3 grid((input_blob.h + block.x - 1) / block.x,
+                            (input_blob.c + block.y - 1) / block.y,
+                            (input_blob.w + 7) / 8);
 
             permute_3d_hcw_kernel<<<grid, block>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                bottom_blob.h,
-                bottom_blob.c,
-                bottom_blob.cstep,
-                top_blob.cstep);
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                input_blob.h,
+                input_blob.c,
+                input_blob.cstep,
+                output_blob.cstep);
 
             return check_permute_launch();
         }
 
-        if (order_type == 5 && bottom_blob.c % 4 == 0 && bottom_blob.w >= 8 && bottom_blob.w % 4 == 0)
+        if (order_type == 5 && input_blob.c % 4 == 0 && input_blob.w >= 8 && input_blob.w % 4 == 0)
         {
             const dim3 block(8, 32);
-            const dim3 grid(((bottom_blob.c / 4) + block.x - 1) / block.x,
-                            (bottom_blob.h + block.y - 1) / block.y,
-                            (bottom_blob.w + 7) / 8);
+            const dim3 grid(((input_blob.c / 4) + block.x - 1) / block.x,
+                            (input_blob.h + block.y - 1) / block.y,
+                            (input_blob.w + 7) / 8);
 
             permute_3d_chw_vec4_kernel<<<grid, block>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                bottom_blob.h,
-                bottom_blob.c,
-                bottom_blob.cstep,
-                top_blob.cstep);
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                input_blob.h,
+                input_blob.c,
+                input_blob.cstep,
+                output_blob.cstep);
 
             return check_permute_launch();
         }
 
-        if (order_type == 5 && bottom_blob.w <= 128)
+        if (order_type == 5 && input_blob.w <= 128)
         {
             const dim3 block(32, 8);
-            const dim3 grid((bottom_blob.c + block.x - 1) / block.x,
-                            (bottom_blob.h + block.y - 1) / block.y,
-                            (bottom_blob.w + 7) / 8);
+            const dim3 grid((input_blob.c + block.x - 1) / block.x,
+                            (input_blob.h + block.y - 1) / block.y,
+                            (input_blob.w + 7) / 8);
 
             permute_3d_chw_kernel<<<grid, block>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                bottom_blob.h,
-                bottom_blob.c,
-                bottom_blob.cstep,
-                top_blob.cstep);
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                input_blob.h,
+                input_blob.c,
+                input_blob.cstep,
+                output_blob.cstep);
 
             return check_permute_launch();
         }
 
         switch (order_type)
         {
-        case 2: return launch_permute_direct<3, 2>(bottom_blob, top_blob);
-        case 3: return launch_permute_direct<3, 3>(bottom_blob, top_blob);
-        case 5: return launch_permute_direct<3, 5>(bottom_blob, top_blob);
+        case 2: return launch_permute_direct<3, 2>(input_blob, output_blob);
+        case 3: return launch_permute_direct<3, 3>(input_blob, output_blob);
+        case 5: return launch_permute_direct<3, 5>(input_blob, output_blob);
         default: return -1;
         }
     }
@@ -538,47 +538,47 @@ int permute_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int order_type)
         if (order_type == 4)
         {
             const dim3 block(32, 8);
-            const dim3 grid((bottom_blob.h + block.x - 1) / block.x,
-                            (bottom_blob.d + block.y - 1) / block.y,
-                            bottom_blob.c * ((bottom_blob.w + 7) / 8));
+            const dim3 grid((input_blob.h + block.x - 1) / block.x,
+                            (input_blob.d + block.y - 1) / block.y,
+                            input_blob.c * ((input_blob.w + 7) / 8));
 
             permute_4d_hdwc_kernel<<<grid, block>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                bottom_blob.h,
-                bottom_blob.d,
-                bottom_blob.c,
-                bottom_blob.cstep,
-                top_blob.cstep);
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                input_blob.h,
+                input_blob.d,
+                input_blob.c,
+                input_blob.cstep,
+                output_blob.cstep);
 
             return check_permute_launch();
         }
 
         switch (order_type)
         {
-        case 1: return launch_permute_direct<4, 1>(bottom_blob, top_blob);
-        case 2: return launch_permute_direct<4, 2>(bottom_blob, top_blob);
-        case 3: return launch_permute_direct<4, 3>(bottom_blob, top_blob);
-        case 5: return launch_permute_direct<4, 5>(bottom_blob, top_blob);
-        case 6: return launch_permute_direct<4, 6>(bottom_blob, top_blob);
-        case 7: return launch_permute_direct<4, 7>(bottom_blob, top_blob);
-        case 8: return launch_permute_direct<4, 8>(bottom_blob, top_blob);
-        case 9: return launch_permute_direct<4, 9>(bottom_blob, top_blob);
-        case 10: return launch_permute_direct<4, 10>(bottom_blob, top_blob);
-        case 11: return launch_permute_direct<4, 11>(bottom_blob, top_blob);
-        case 12: return launch_permute_direct<4, 12>(bottom_blob, top_blob);
-        case 13: return launch_permute_direct<4, 13>(bottom_blob, top_blob);
-        case 14: return launch_permute_direct<4, 14>(bottom_blob, top_blob);
-        case 15: return launch_permute_direct<4, 15>(bottom_blob, top_blob);
-        case 16: return launch_permute_direct<4, 16>(bottom_blob, top_blob);
-        case 17: return launch_permute_direct<4, 17>(bottom_blob, top_blob);
-        case 18: return launch_permute_direct<4, 18>(bottom_blob, top_blob);
-        case 19: return launch_permute_direct<4, 19>(bottom_blob, top_blob);
-        case 20: return launch_permute_direct<4, 20>(bottom_blob, top_blob);
-        case 21: return launch_permute_direct<4, 21>(bottom_blob, top_blob);
-        case 22: return launch_permute_direct<4, 22>(bottom_blob, top_blob);
-        case 23: return launch_permute_direct<4, 23>(bottom_blob, top_blob);
+        case 1: return launch_permute_direct<4, 1>(input_blob, output_blob);
+        case 2: return launch_permute_direct<4, 2>(input_blob, output_blob);
+        case 3: return launch_permute_direct<4, 3>(input_blob, output_blob);
+        case 5: return launch_permute_direct<4, 5>(input_blob, output_blob);
+        case 6: return launch_permute_direct<4, 6>(input_blob, output_blob);
+        case 7: return launch_permute_direct<4, 7>(input_blob, output_blob);
+        case 8: return launch_permute_direct<4, 8>(input_blob, output_blob);
+        case 9: return launch_permute_direct<4, 9>(input_blob, output_blob);
+        case 10: return launch_permute_direct<4, 10>(input_blob, output_blob);
+        case 11: return launch_permute_direct<4, 11>(input_blob, output_blob);
+        case 12: return launch_permute_direct<4, 12>(input_blob, output_blob);
+        case 13: return launch_permute_direct<4, 13>(input_blob, output_blob);
+        case 14: return launch_permute_direct<4, 14>(input_blob, output_blob);
+        case 15: return launch_permute_direct<4, 15>(input_blob, output_blob);
+        case 16: return launch_permute_direct<4, 16>(input_blob, output_blob);
+        case 17: return launch_permute_direct<4, 17>(input_blob, output_blob);
+        case 18: return launch_permute_direct<4, 18>(input_blob, output_blob);
+        case 19: return launch_permute_direct<4, 19>(input_blob, output_blob);
+        case 20: return launch_permute_direct<4, 20>(input_blob, output_blob);
+        case 21: return launch_permute_direct<4, 21>(input_blob, output_blob);
+        case 22: return launch_permute_direct<4, 22>(input_blob, output_blob);
+        case 23: return launch_permute_direct<4, 23>(input_blob, output_blob);
         default: return -1;
         }
     }

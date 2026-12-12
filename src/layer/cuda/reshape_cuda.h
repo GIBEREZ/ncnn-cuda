@@ -8,6 +8,7 @@
 
 #if NCNN_CUDA
 namespace ncnn {
+
     class Reshape_cuda : public Reshape
     {
     public:
@@ -17,8 +18,9 @@ namespace ncnn {
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
-        int forward_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const;
+        int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const;
     };
+
 } // namespace ncnn
 #endif // NCNN_CUDA
 

@@ -10,6 +10,17 @@
 
 namespace ncnn {
 
+static int hardsigmoid_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA HardSigmoid %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 __device__ __forceinline__ float hardsigmoid_cuda_apply(float value, float alpha, float beta, float lower, float upper)
 {
     if (value < lower)
@@ -19,7 +30,7 @@ __device__ __forceinline__ float hardsigmoid_cuda_apply(float value, float alpha
     return value * alpha + beta;
 }
 
-__global__ void hardsigmoid_cuda_vector_kernel(const float* input, float* output, int number,
+__global__ void hardsigmoid_vector_kernel(const float* input, float* output, int number,
                                                 float alpha, float beta, float lower, float upper)
 {
     const int vector_index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -41,7 +52,7 @@ __global__ void hardsigmoid_cuda_vector_kernel(const float* input, float* output
     }
 }
 
-__global__ void hardsigmoid_cuda_scalar_kernel(const float* input, float* output, int number,
+__global__ void hardsigmoid_scalar_kernel(const float* input, float* output, int number,
                                                 float alpha, float beta, float lower, float upper)
 {
     const int index_stride = blockDim.x * gridDim.x;
@@ -68,15 +79,15 @@ int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alph
     {
         const int vector_count = (number + 3) / 4;
         const int grid_size = (vector_count + block_size - 1) / block_size;
-        hardsigmoid_cuda_vector_kernel<<<grid_size, block_size>>>(input, output, number, alpha, beta, lower, upper);
+        hardsigmoid_vector_kernel<<<grid_size, block_size>>>(input, output, number, alpha, beta, lower, upper);
     }
     else
     {
         const int grid_size = (number + block_size - 1) / block_size;
-        hardsigmoid_cuda_scalar_kernel<<<grid_size, block_size>>>(input, output, number, alpha, beta, lower, upper);
+        hardsigmoid_scalar_kernel<<<grid_size, block_size>>>(input, output, number, alpha, beta, lower, upper);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return hardsigmoid_check_launch(input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
 }
 
 } // namespace ncnn

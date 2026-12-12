@@ -51,8 +51,7 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        if (weight_data.elemsize != sizeof(float) ||
-                (bias_term && bias_data.elemsize != sizeof(float)))
+        if (weight_data.elemsize != sizeof(float) || (bias_term && bias_data.elemsize != sizeof(float)))
             return -1;
 
         const int maxk = kernel_w * kernel_h;
@@ -107,23 +106,23 @@ namespace ncnn {
         return 0;
     }
 
-    int Deconvolution_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const
+    int Deconvolution_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         DECONVOLUTION_DEBUG("  *  Running CUDA Deconvolution forward  kernel=%dx%d stride=%dx%d bias=%d activation=%d",
                             kernel_w, kernel_h, stride_w, stride_h, bias_term, activation_type);
         if (dynamic_weight)
             return deconvolution_cuda_error(-1, "dynamic model requires the vector input overload");
-        const bool low_precision = bottom_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
-        if (bottom_blob.empty() || (!low_precision && bottom_blob.elemsize != sizeof(float)))
+        const bool low_precision = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        if (input_blob.empty() || (!low_precision && input_blob.elemsize != sizeof(float)))
             return deconvolution_cuda_error(-100, "empty input or unsupported storage");
         if (weight_blob.empty() || (bias_term && bias_blob.empty()) || !cublas_handle)
             return deconvolution_cuda_error(-100, "weights, bias or cuBLAS handle unavailable");
 
-        const int inch = bottom_blob.dims == 3 ? bottom_blob.c : 1;
-        if (bottom_blob.dims != 2 && bottom_blob.dims != 3)
+        const int inch = input_blob.dims == 3 ? input_blob.c : 1;
+        if (input_blob.dims != 2 && input_blob.dims != 3)
             return deconvolution_cuda_error(-100, "unsupported input dimensions");
         if ((size_t)weight_data_size != (size_t)inch * num_output * kernel_w * kernel_h)
-            return -100;
+            return deconvolution_cuda_error(-100, "weights do not match the input channels");
 
         if (low_precision)
         {
@@ -135,39 +134,39 @@ namespace ncnn {
         const CudaMat& weights = low_precision ? weight16[slot] : weight_blob;
         const CudaMat& bias = low_precision ? bias16[slot] : bias_blob;
 
-        const int ret = forward_cuda(bottom_blob, weights, bias, inch, top_blob, opt);
+        const int ret = deconvolution_cuda(input_blob, weights, bias, inch, output_blob, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Deconvolution forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Deconvolution forward failed  ret=%d", ret);
             return ret;
         }
         DECONVOLUTION_DEBUG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                            top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
+                            output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         DECONVOLUTION_DEBUG("  *  CUDA Deconvolution forward done");
         return 0;
     }
 
-    int Deconvolution_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int Deconvolution_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
         if (!dynamic_weight)
         {
-            if (bottom_blobs.empty())
+            if (input_blobs.empty())
                 return deconvolution_cuda_error(-100, "missing input");
 
-            top_blobs.resize(1);
-            return forward(bottom_blobs[0], top_blobs[0], opt);
+            output_blobs.resize(1);
+            return forward(input_blobs[0], output_blobs[0], opt);
         }
 
         DECONVOLUTION_DEBUG("  *  Running CUDA Deconvolution forward  dynamic=1 stride=%dx%d bias=%d activation=%d",
                             stride_w, stride_h, bias_term, activation_type);
-        const int ret = forward_dynamic(bottom_blobs, top_blobs, opt);
+        const int ret = deconvolution_cuda_dynamic(input_blobs, output_blobs, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Deconvolution forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Deconvolution forward failed  ret=%d", ret);
             return ret;
         }
         DECONVOLUTION_DEBUG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                            top_blobs[0].w, top_blobs[0].h, top_blobs[0].d, top_blobs[0].c, top_blobs[0].dims);
+                            output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
         DECONVOLUTION_DEBUG("  *  CUDA Deconvolution forward done");
         return 0;
     }

@@ -10,16 +10,16 @@
 
 namespace ncnn {
 
-int flatten_cuda(const CudaMat& bottom_blob, CudaMat& top_blob);
+    int flatten_cuda(const CudaMat& input_blob, CudaMat& output_blob);
 
-class Flatten_cuda : public Flatten
-{
-public:
-    Flatten_cuda();
+    class Flatten_cuda : public Flatten
+    {
+    public:
+        Flatten_cuda();
 
-    using Flatten::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-};
+        using Flatten::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

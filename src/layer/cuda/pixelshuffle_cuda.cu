@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int pixelshuffle_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA PixelShuffle forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 namespace {
 
 template<int UPSCALE_FACTOR, int MODE>
@@ -117,41 +128,41 @@ __global__ void pixelshuffle_scalar_kernel(const float* __restrict__ bottom,
 }
 
 template<int MODE>
-static int launch_vec_kernel(const CudaMat& bottom_blob, CudaMat& top_blob, int upscale_factor)
+static int launch_vec_kernel(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor)
 {
     const dim3 block(128);
-    const dim3 grid((bottom_blob.w + block.x - 1) / block.x, top_blob.h, top_blob.c);
-    const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
-    float* top = static_cast<float*>(top_blob.gpu_data);
+    const dim3 grid((input_blob.w + block.x - 1) / block.x, output_blob.h, output_blob.c);
+    const float* bottom = static_cast<const float*>(input_blob.gpu_data);
+    float* top = static_cast<float*>(output_blob.gpu_data);
 
     if (upscale_factor == 2)
     {
         pixelshuffle_vec2_kernel<2, MODE><<<grid, block>>>(
-            bottom, top, bottom_blob.w, top_blob.h, top_blob.c,
-            bottom_blob.cstep, top_blob.cstep);
+            bottom, top, input_blob.w, output_blob.h, output_blob.c,
+            input_blob.cstep, output_blob.cstep);
     }
     else
     {
         pixelshuffle_vec4_kernel<MODE><<<grid, block>>>(
-            bottom, top, bottom_blob.w, top_blob.h, top_blob.c,
-            bottom_blob.cstep, top_blob.cstep);
+            bottom, top, input_blob.w, output_blob.h, output_blob.c,
+            input_blob.cstep, output_blob.cstep);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return pixelshuffle_check_launch();
 }
 
-int launch_pixelshuffle(const CudaMat& bottom_blob, CudaMat& top_blob, int upscale_factor, int mode)
+int launch_pixelshuffle(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor, int mode)
 {
-    const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
-    float* top = static_cast<float*>(top_blob.gpu_data);
+    const float* bottom = static_cast<const float*>(input_blob.gpu_data);
+    float* top = static_cast<float*>(output_blob.gpu_data);
 
     if (upscale_factor == 1)
     {
-        const size_t bytes = bottom_blob.c * bottom_blob.cstep * sizeof(float);
+        const size_t bytes = input_blob.c * input_blob.cstep * sizeof(float);
         const cudaError_t err = cudaMemcpyAsync(top, bottom, bytes, cudaMemcpyDeviceToDevice, 0);
         if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  PixelShuffle forward error: CUDA device copy failed: %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  CUDA device copy failed: %s", cudaGetErrorString(err));
             return -1;
         }
         return 0;
@@ -159,32 +170,30 @@ int launch_pixelshuffle(const CudaMat& bottom_blob, CudaMat& top_blob, int upsca
 
     int ret;
     if (upscale_factor == 2)
-        ret = mode == 0 ? launch_vec_kernel<0>(bottom_blob, top_blob, 2) : launch_vec_kernel<1>(bottom_blob, top_blob, 2);
+        ret = mode == 0 ? launch_vec_kernel<0>(input_blob, output_blob, 2) : launch_vec_kernel<1>(input_blob, output_blob, 2);
     else if (upscale_factor == 4)
-        ret = mode == 0 ? launch_vec_kernel<0>(bottom_blob, top_blob, 4) : launch_vec_kernel<1>(bottom_blob, top_blob, 4);
+        ret = mode == 0 ? launch_vec_kernel<0>(input_blob, output_blob, 4) : launch_vec_kernel<1>(input_blob, output_blob, 4);
     else
     {
         const dim3 block(32, 8);
-        const dim3 grid((top_blob.w + block.x - 1) / block.x,
-                        (top_blob.h + block.y - 1) / block.y,
-                        top_blob.c);
+        const dim3 grid((output_blob.w + block.x - 1) / block.x,
+                        (output_blob.h + block.y - 1) / block.y,
+                        output_blob.c);
         pixelshuffle_scalar_kernel<<<grid, block>>>(
-            bottom, top, bottom_blob.w, bottom_blob.h, upscale_factor,
-            top_blob.w, top_blob.h, top_blob.c,
-            bottom_blob.cstep, top_blob.cstep, mode);
-        ret = cudaGetLastError() == cudaSuccess ? 0 : -1;
+            bottom, top, input_blob.w, input_blob.h, upscale_factor,
+            output_blob.w, output_blob.h, output_blob.c,
+            input_blob.cstep, output_blob.cstep, mode);
+        ret = pixelshuffle_check_launch();
     }
 
-    if (ret != 0)
-        NCNN_LOGE("  *  PixelShuffle forward error: CUDA kernel launch failed");
     return ret;
 }
 
 } // namespace
 
-int pixelshuffle_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int upscale_factor, int mode)
+int pixelshuffle_cuda(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor, int mode)
 {
-    return launch_pixelshuffle(bottom_blob, top_blob, upscale_factor, mode);
+    return launch_pixelshuffle(input_blob, output_blob, upscale_factor, mode);
 }
 
 } // namespace ncnn

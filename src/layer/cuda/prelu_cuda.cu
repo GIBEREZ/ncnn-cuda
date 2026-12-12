@@ -9,12 +9,23 @@
 
 namespace ncnn {
 
+static int prelu_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA PReLU %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 __device__ __forceinline__ float prelu_cuda_apply(float value, float slope)
 {
     return value < 0.f ? value * slope : value;
 }
 
-__global__ void prelu_cuda_segment_vector_kernel(const float* input, float* output, const float* slope_data, float slope_value,
+__global__ void prelu_segment_vector_kernel(const float* input, float* output, const float* slope_data, float slope_value,
                                                   int segment_size, size_t input_stride, size_t output_stride,
                                                   int blocks_per_segment)
 {
@@ -47,7 +58,7 @@ __global__ void prelu_cuda_segment_vector_kernel(const float* input, float* outp
     }
 }
 
-__global__ void prelu_cuda_segment_scalar_kernel(const float* input, float* output, const float* slope_data, float slope_value,
+__global__ void prelu_segment_scalar_kernel(const float* input, float* output, const float* slope_data, float slope_value,
                                                   int segment_size, size_t input_stride, size_t output_stride,
                                                   int blocks_per_segment)
 {
@@ -62,7 +73,7 @@ __global__ void prelu_cuda_segment_scalar_kernel(const float* input, float* outp
         segment_output[index] = prelu_cuda_apply(segment_input[index], slope);
 }
 
-__global__ void prelu_cuda_element_vector_kernel(const float* input, float* output, const float* slope_data, int size)
+__global__ void prelu_element_vector_kernel(const float* input, float* output, const float* slope_data, int size)
 {
     const int vector_count = (size + 3) / 4;
     const int vector_stride = blockDim.x * gridDim.x;
@@ -87,7 +98,7 @@ __global__ void prelu_cuda_element_vector_kernel(const float* input, float* outp
     }
 }
 
-__global__ void prelu_cuda_element_scalar_kernel(const float* input, float* output, const float* slope_data, int size)
+__global__ void prelu_element_scalar_kernel(const float* input, float* output, const float* slope_data, int size)
 {
     const int index_stride = blockDim.x * gridDim.x;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < size; index += index_stride)
@@ -121,16 +132,16 @@ static int prelu_cuda_launch_segment_kernel(const float* input, float* output, c
 
     if (vector_safe)
     {
-        prelu_cuda_segment_vector_kernel<<<(int)grid_size, block_size>>>(
+        prelu_segment_vector_kernel<<<(int)grid_size, block_size>>>(
             input, output, slope_data, slope_value, segment_size, input_stride, output_stride, blocks_per_segment);
     }
     else
     {
-        prelu_cuda_segment_scalar_kernel<<<(int)grid_size, block_size>>>(
+        prelu_segment_scalar_kernel<<<(int)grid_size, block_size>>>(
             input, output, slope_data, slope_value, segment_size, input_stride, output_stride, blocks_per_segment);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return prelu_check_launch(input == output ? "inplace" : "forward");
 }
 
 static int prelu_cuda_launch_element_kernel(const float* input, float* output, const float* slope_data, int size)
@@ -144,11 +155,11 @@ static int prelu_cuda_launch_element_kernel(const float* input, float* output, c
     const int grid_size = (work_size + block_size - 1) / block_size;
 
     if (vector_safe)
-        prelu_cuda_element_vector_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
+        prelu_element_vector_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
     else
-        prelu_cuda_element_scalar_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
+        prelu_element_scalar_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return prelu_check_launch(input == output ? "inplace" : "forward");
 }
 
 static bool prelu_cuda_output_shape_matches(const CudaMat& input_blob, const CudaMat& output_blob)

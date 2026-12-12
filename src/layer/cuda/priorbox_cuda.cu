@@ -16,16 +16,16 @@ __device__ __forceinline__ float priorbox_clip_value(float value, int clip)
     return clip ? fminf(fmaxf(value, 0.f), 1.f) : value;
 }
 
-__device__ __forceinline__ void priorbox_write_box(float* top_blob, float* variance_blob, int box_index,
+__device__ __forceinline__ void priorbox_write_box(float* output_blob, float* variance_blob, int box_index,
                                                    float x1, float y1, float x2, float y2,
                                                    float variance0, float variance1, float variance2, float variance3)
 {
-    reinterpret_cast<float4*>(top_blob)[box_index] = make_float4(x1, y1, x2, y2);
+    reinterpret_cast<float4*>(output_blob)[box_index] = make_float4(x1, y1, x2, y2);
     if (variance_blob)
         reinterpret_cast<float4*>(variance_blob)[box_index] = make_float4(variance0, variance1, variance2, variance3);
 }
 
-__global__ void priorbox_caffe_kernel(float* top_blob,
+__global__ void priorbox_caffe_kernel(float* output_blob,
                                       const float* min_sizes,
                                       const float* max_sizes,
                                       const float* aspect_ratios,
@@ -64,8 +64,8 @@ __global__ void priorbox_caffe_kernel(float* top_blob,
 
     const int group_prior_count = 1 + (num_max_size ? 1 : 0) + num_aspect_ratio * (flip ? 2 : 1);
     const int first_box_index = position_index * num_prior + min_size_index * group_prior_count;
-    float* anchor_data = top_blob + (size_t)first_box_index * 4;
-    float* variance_data = top_blob + (size_t)w * h * num_prior * 4 + (size_t)first_box_index * 4;
+    float* anchor_data = output_blob + (size_t)first_box_index * 4;
+    float* variance_data = output_blob + (size_t)w * h * num_prior * 4 + (size_t)first_box_index * 4;
     int box_index = 0;
 
     const float min_size = min_sizes[min_size_index];
@@ -122,7 +122,7 @@ __global__ void priorbox_caffe_kernel(float* top_blob,
     }
 }
 
-__global__ void priorbox_mxnet_kernel(float* top_blob,
+__global__ void priorbox_mxnet_kernel(float* output_blob,
                                       const float* min_sizes,
                                       const float* aspect_ratios,
                                       int w,
@@ -143,7 +143,7 @@ __global__ void priorbox_mxnet_kernel(float* top_blob,
     const int y = position_index / w;
     const float center_x = (x + offset) * step_w;
     const float center_y = (y + offset) * step_h;
-    float* anchor_data = top_blob + (size_t)position_index * num_prior * 4;
+    float* anchor_data = output_blob + (size_t)position_index * num_prior * 4;
 
     for (int k = 0; k < num_sizes; k++)
     {
@@ -178,7 +178,7 @@ __global__ void priorbox_mxnet_kernel(float* top_blob,
 int priorbox_cuda(const CudaMat& min_sizes,
                   const CudaMat& max_sizes,
                   const CudaMat& aspect_ratios,
-                  CudaMat& top_blob,
+                  CudaMat& output_blob,
                   int w,
                   int h,
                   int image_w,
@@ -195,7 +195,7 @@ int priorbox_cuda(const CudaMat& min_sizes,
     const float* min_sizes_ptr = static_cast<const float*>(min_sizes.gpu_data);
     const float* max_sizes_ptr = max_sizes.empty() ? 0 : static_cast<const float*>(max_sizes.gpu_data);
     const float* aspect_ratios_ptr = aspect_ratios.empty() ? 0 : static_cast<const float*>(aspect_ratios.gpu_data);
-    float* top_blob_ptr = static_cast<float*>(top_blob.gpu_data);
+    float* top_blob_ptr = static_cast<float*>(output_blob.gpu_data);
     if (!min_sizes_ptr || !top_blob_ptr)
         return -1;
     if (!max_sizes.empty() && !max_sizes_ptr)
@@ -210,7 +210,7 @@ int priorbox_cuda(const CudaMat& min_sizes,
         const int num_ratios = aspect_ratios.w;
         const int num_prior = num_sizes - 1 + num_ratios;
         if (num_sizes <= 0 || num_prior <= 0
-                || top_blob.dims != 1 || top_blob.w != 4 * w * h * num_prior)
+                || output_blob.dims != 1 || output_blob.w != 4 * w * h * num_prior)
             return -1;
 
         const int position_count = w * h;
@@ -228,7 +228,7 @@ int priorbox_cuda(const CudaMat& min_sizes,
             num_prior += num_min_size * num_aspect_ratio;
 
         if (num_min_size <= 0 || (num_max_size && num_max_size != num_min_size) || num_prior <= 0
-                || top_blob.dims != 2 || top_blob.w != 4 * w * h * num_prior || top_blob.h != 2)
+                || output_blob.dims != 2 || output_blob.w != 4 * w * h * num_prior || output_blob.h != 2)
             return -1;
 
         const float4 variances_gpu = make_float4(variances[0], variances[1], variances[2], variances[3]);
@@ -242,7 +242,7 @@ int priorbox_cuda(const CudaMat& min_sizes,
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA PriorBox forward error: kernel launch failed: %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA PriorBox forward failed  kernel launch failed  %s", cudaGetErrorString(err));
         return -1;
     }
 

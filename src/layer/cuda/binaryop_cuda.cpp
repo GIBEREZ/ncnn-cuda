@@ -56,31 +56,31 @@ namespace ncnn {
 
         if (!binaryop_cuda_supported(op_type, with_scalar) || !with_scalar)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: unsupported scalar operation op_type=%d", op_type);
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  unsupported scalar operation op_type=%d", op_type);
             return -100;
         }
 
         if (input_blob.empty() || input_blob.gpu_data == nullptr || (input_blob.elemsize != 4u && input_blob.elemsize != 2u))
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: input_blob must be non-empty FP32 or 16-bit");
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  input_blob must be non-empty FP32 or 16-bit");
             return -100;
         }
 
         CudaMat output;
         if (output_blob.empty()
-                || output_blob.dims != input_blob.dims
-                || output_blob.w != input_blob.w
-                || output_blob.h != input_blob.h
-                || output_blob.d != input_blob.d
-                || output_blob.c != input_blob.c
-                || output_blob.elemsize != input_blob.elemsize
-                || output_blob.allocator != opt.blob_cudaallocator
-                || output_blob.gpu_data == input_blob.gpu_data)
+            || output_blob.dims != input_blob.dims
+            || output_blob.w != input_blob.w
+            || output_blob.h != input_blob.h
+            || output_blob.d != input_blob.d
+            || output_blob.c != input_blob.c
+            || output_blob.elemsize != input_blob.elemsize
+            || output_blob.allocator != opt.blob_cudaallocator
+            || output_blob.gpu_data == input_blob.gpu_data)
         {
             output.create_like(input_blob, opt.blob_cudaallocator);
             if (output.empty())
             {
-                NCNN_LOGE("  *  CUDA BinaryOp forward error: output allocation failed");
+                NCNN_LOGE("  *  CUDA BinaryOp forward failed  output allocation failed");
                 return -100;
             }
         }
@@ -93,83 +93,83 @@ namespace ncnn {
         const cudaError_t copy_error = cudaMemcpyAsync(output.gpu_data, input_blob.gpu_data, bytes, cudaMemcpyDeviceToDevice);
         if (copy_error != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: input copy failed: %s", cudaGetErrorString(copy_error));
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  input copy failed: %s", cudaGetErrorString(copy_error));
             return -1;
         }
 
-        const int ret = binaryop_inplace_cuda(output, b, op_type, opt);
+        const int ret = binaryop_cuda_inplace(output, b, op_type, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  CUDA execution failed ret=%d", ret);
             return ret;
         }
 
         output_blob = output;
-        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp forward done");
         return 0;
     }
 
-    int BinaryOp_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int BinaryOp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
         BINARYOP_CUDA_DEBUG_LOG("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
-        if (!binaryop_cuda_supported(op_type, with_scalar) || with_scalar || bottom_blobs.size() != 2)
+        if (!binaryop_cuda_supported(op_type, with_scalar) || with_scalar || input_blobs.size() != 2)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: expected two inputs for a supported non-scalar operation");
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  expected two inputs for a supported non-scalar operation");
             return -100;
         }
 
-        top_blobs.resize(1);
-        const int ret = binaryop_cuda(bottom_blobs[0], bottom_blobs[1], top_blobs[0], op_type, opt);
+        output_blobs.resize(1);
+        const int ret = binaryop_cuda(input_blobs[0], input_blobs[1], output_blobs[0], op_type, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  CUDA execution failed ret=%d", ret);
             return ret;
         }
 
-        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", top_blobs[0].w, top_blobs[0].h, top_blobs[0].d, top_blobs[0].c, top_blobs[0].dims);
+        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
         BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp forward done");
         return 0;
     }
 
-    int BinaryOp_cuda::forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const
+    int BinaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         BINARYOP_CUDA_DEBUG_LOG("  *  Running CUDA BinaryOp inplace  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
         if (!binaryop_cuda_supported(op_type, with_scalar) || !with_scalar)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp inplace error: unsupported scalar operation op_type=%d", op_type);
+            NCNN_LOGE("  *  CUDA BinaryOp inplace failed  unsupported scalar operation op_type=%d", op_type);
             return -100;
         }
 
-        if (bottom_top_blob.empty() || bottom_top_blob.gpu_data == nullptr || (bottom_top_blob.elemsize != 4u && bottom_top_blob.elemsize != 2u))
+        if (input_blob.empty() || input_blob.gpu_data == nullptr || (input_blob.elemsize != 4u && input_blob.elemsize != 2u))
         {
-            NCNN_LOGE("  *  CUDA BinaryOp inplace error: blob must be non-empty FP32 or 16-bit");
+            NCNN_LOGE("  *  CUDA BinaryOp inplace failed  blob must be non-empty FP32 or 16-bit");
             return -100;
         }
 
-        const int ret = binaryop_inplace_cuda(bottom_top_blob, b, op_type, opt);
+        const int ret = binaryop_cuda_inplace(input_blob, b, op_type, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp inplace error: CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA BinaryOp inplace failed  CUDA execution failed ret=%d", ret);
             return ret;
         }
 
-        BINARYOP_CUDA_DEBUG_LOG("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", bottom_top_blob.w, bottom_top_blob.h, bottom_top_blob.d, bottom_top_blob.c, bottom_top_blob.dims);
+        BINARYOP_CUDA_DEBUG_LOG("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
         BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp inplace done");
         return 0;
     }
 
-    int BinaryOp_cuda::forward_inplace(std::vector<CudaMat>& bottom_top_blobs, const Option& opt) const
+    int BinaryOp_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const
     {
-        if (bottom_top_blobs.size() != 1)
+        if (input_blobs.size() != 1)
         {
-            NCNN_LOGE("  *  CUDA BinaryOp inplace error: expected exactly one blob");
+            NCNN_LOGE("  *  CUDA BinaryOp inplace failed  expected exactly one blob");
             return -100;
         }
 
-        return forward_inplace(bottom_top_blobs[0], opt);
+        return forward_inplace(input_blobs[0], opt);
     }
 
 } // namespace ncnn

@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int unaryop_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA UnaryOp %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 template<int OpType>
 __device__ __forceinline__ float unaryop_apply(float x)
 {
@@ -73,7 +84,7 @@ __device__ __forceinline__ float unaryop_apply(float x)
 }
 
 template<int OpType>
-__global__ void unaryop_kernel_fp32(const float* input, float* output, int size)
+__global__ void unaryop_fp32_kernel(const float* input, float* output, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (index + 7 < size)
@@ -121,7 +132,7 @@ template<int OpType>
 static void unaryop_launch(const float* input, float* output, int size)
 {
     const int blocks = unaryop_launch_blocks((size + 7) / 8);
-    unaryop_kernel_fp32<OpType><<<blocks, 256>>>(input, output, size);
+    unaryop_fp32_kernel<OpType><<<blocks, 256>>>(input, output, size);
 }
 
 static int unaryop_cuda_launch(const float* input, float* output, int size, int op_type)
@@ -216,7 +227,7 @@ static int unaryop_cuda_launch(const float* input, float* output, int size, int 
         return -100;
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return unaryop_check_launch(input == output ? "inplace" : "forward");
 }
 
 int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type)
@@ -225,7 +236,6 @@ int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type)
         || input_blob.elemsize != sizeof(float) || output_blob.elemsize != sizeof(float))
         return -100;
 
-    cudaGetLastError();
     return unaryop_cuda_launch(
                static_cast<const float*>(input_blob.gpu_data),
                static_cast<float*>(output_blob.gpu_data),
@@ -233,14 +243,13 @@ int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type)
                op_type);
 }
 
-int unaryop_cuda_inplace(CudaMat& bottom_top_blob, int op_type)
+int unaryop_cuda_inplace(CudaMat& input_blob, int op_type)
 {
-    if (bottom_top_blob.empty() || !bottom_top_blob.gpu_data || bottom_top_blob.elemsize != sizeof(float))
+    if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(float))
         return -100;
 
-    float* data = static_cast<float*>(bottom_top_blob.gpu_data);
-    cudaGetLastError();
-    return unaryop_cuda_launch(data, data, bottom_top_blob.total(), op_type);
+    float* data = static_cast<float*>(input_blob.gpu_data);
+    return unaryop_cuda_launch(data, data, input_blob.total(), op_type);
 }
 
 } // namespace ncnn

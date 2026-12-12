@@ -3,6 +3,8 @@
 
 #include "normalize_cuda.h"
 
+#if NCNN_CUDA
+
 #include <cooperative_groups.h>
 
 namespace ncnn {
@@ -269,22 +271,22 @@ __global__ void normalize_channel_per_spatial_kernel(const float* input, float* 
     }
 }
 
-int Normalize_cuda::forward_cuda(CudaMat& bottom_top_blob) const
+int Normalize_cuda::normalize_cuda_inplace(CudaMat& input_blob) const
 {
-    if (bottom_top_blob.empty() || !bottom_top_blob.gpu_data || bottom_top_blob.elemsize != sizeof(float))
+    if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(float))
         return -1;
 
     if (!across_spatial && !across_channel)
         return 0;
 
-    if (!scale_data_cuda.gpu_data || scale_data_size < (channel_shared ? 1 : bottom_top_blob.c))
+    if (!scale_data_cuda.gpu_data || scale_data_size < (channel_shared ? 1 : input_blob.c))
         return -1;
 
-    const int size = bottom_top_blob.w * bottom_top_blob.h * bottom_top_blob.d;
-    const int channels = bottom_top_blob.c;
-    const size_t cstep = bottom_top_blob.cstep;
-    const float* input = static_cast<const float*>(bottom_top_blob.gpu_data);
-    float* output = static_cast<float*>(bottom_top_blob.gpu_data);
+    const int size = input_blob.w * input_blob.h * input_blob.d;
+    const int channels = input_blob.c;
+    const size_t cstep = input_blob.cstep;
+    const float* input = static_cast<const float*>(input_blob.gpu_data);
+    float* output = static_cast<float*>(input_blob.gpu_data);
     const float* scale = static_cast<const float*>(scale_data_cuda.gpu_data);
 
     if (across_spatial && !across_channel)
@@ -377,7 +379,15 @@ int Normalize_cuda::forward_cuda(CudaMat& bottom_top_blob) const
         }
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Normalize %s failed  kernel launch failed  %s", "inplace", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

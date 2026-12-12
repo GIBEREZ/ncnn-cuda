@@ -24,67 +24,67 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int RotaryEmbed_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int RotaryEmbed_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
         const bool debug = rotaryembed_cuda_debug_enabled();
         if (debug)
             NCNN_LOGE("  *  Running CUDA RotaryEmbed forward  interleaved=%d", interleaved);
 
-        if (bottom_blobs.size() != 3)
+        if (input_blobs.size() != 3)
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed: expected 3 inputs, got %zu", bottom_blobs.size());
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  expected 3 inputs, got %zu", input_blobs.size());
             return -1;
         }
 
-        const CudaMat& bottom_blob = bottom_blobs[0];
-        const CudaMat& cos_cache = bottom_blobs[1];
-        const CudaMat& sin_cache = bottom_blobs[2];
+        const CudaMat& input_blob = input_blobs[0];
+        const CudaMat& cos_cache = input_blobs[1];
+        const CudaMat& sin_cache = input_blobs[2];
         const bool low_storage = opt.use_bf16_storage || opt.use_fp16_storage;
-        if (bottom_blob.empty() || !bottom_blob.gpu_data || bottom_blob.dims < 1 || bottom_blob.dims > 4
-            || (bottom_blob.dims == 4 && bottom_blob.d != 1) || (bottom_blob.elemsize != 4u && !(low_storage && bottom_blob.elemsize == 2u)))
+        if (input_blob.empty() || !input_blob.gpu_data || input_blob.dims < 1 || input_blob.dims > 4
+            || (input_blob.dims == 4 && input_blob.d != 1) || (input_blob.elemsize != 4u && !(low_storage && input_blob.elemsize == 2u)))
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed: invalid input tensor");
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  invalid input tensor");
             return -1;
         }
         if (cos_cache.empty() || sin_cache.empty() || !cos_cache.gpu_data || !sin_cache.gpu_data
             || (cos_cache.elemsize != 4u && !(low_storage && cos_cache.elemsize == 2u))
             || (sin_cache.elemsize != 4u && !(low_storage && sin_cache.elemsize == 2u)))
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed: invalid cos/sin cache");
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  invalid cos/sin cache");
             return -1;
         }
-        if (top_blobs.empty())
-            top_blobs.resize(1);
+        if (output_blobs.empty())
+            output_blobs.resize(1);
 
-        CudaMat& top_blob = top_blobs[0];
-        const bool output_matches = !top_blob.empty() && top_blob.gpu_data
-                                    && top_blob.dims == bottom_blob.dims
-                                    && top_blob.w == bottom_blob.w
-                                    && top_blob.h == bottom_blob.h
-                                    && top_blob.d == bottom_blob.d
-                                    && top_blob.c == bottom_blob.c
-                                    && top_blob.elemsize == bottom_blob.elemsize;
+        CudaMat& output_blob = output_blobs[0];
+        const bool output_matches = !output_blob.empty() && output_blob.gpu_data
+                                    && output_blob.dims == input_blob.dims
+                                    && output_blob.w == input_blob.w
+                                    && output_blob.h == input_blob.h
+                                    && output_blob.d == input_blob.d
+                                    && output_blob.c == input_blob.c
+                                    && output_blob.elemsize == input_blob.elemsize;
         if (!output_matches)
         {
-            top_blob.release();
-            top_blob.create_like(bottom_blob);
+            output_blob.release();
+            output_blob.create_like(input_blob);
         }
-        if (top_blob.empty() || !top_blob.gpu_data)
+        if (output_blob.empty() || !output_blob.gpu_data)
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed: cannot allocate output tensor");
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  cannot allocate output tensor");
             return -100;
         }
 
-        const int ret = rotaryembed_cuda(bottom_blob, cos_cache, sin_cache, top_blob, interleaved, opt);
+        const int ret = rotaryembed_cuda(input_blob, cos_cache, sin_cache, output_blob, interleaved, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed: kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  kernel launch error %d", ret);
             return ret;
         }
 
         if (debug)
         {
-            NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
+            NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
             NCNN_LOGE("  *  CUDA RotaryEmbed forward done");
         }
 

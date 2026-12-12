@@ -3,9 +3,22 @@
 
 #include "packing_cuda.h"
 
+#if NCNN_CUDA
+
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+static int packing_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Packing forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
 
 template<int DIMS>
 __global__ void packing_pack1to4_kernel(const float* __restrict__ bottom,
@@ -194,160 +207,162 @@ __global__ void packing_generic_kernel(const float* __restrict__ bottom,
         bottom[((size_t)packed_q * in_cstep + spatial) * in_elempack + source_lane];
 }
 
-static int launch_packing(const CudaMat& bottom_blob, CudaMat& top_blob, int in_elempack, int out_elempack)
+static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack)
 {
-    const int dims = bottom_blob.dims;
-    const int w = bottom_blob.w;
-    const int h = bottom_blob.dims >= 2 ? bottom_blob.h : 1;
-    const int d = bottom_blob.dims == 4 ? bottom_blob.d : 1;
-    const int channels = bottom_blob.dims >= 3 ? bottom_blob.c : 1;
+    const int dims = input_blob.dims;
+    const int w = input_blob.w;
+    const int h = input_blob.dims >= 2 ? input_blob.h : 1;
+    const int d = input_blob.dims == 4 ? input_blob.d : 1;
+    const int channels = input_blob.dims >= 3 ? input_blob.c : 1;
     const int block_size = 256;
 
-    const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
-    float* top = static_cast<float*>(top_blob.gpu_data);
+    const float* bottom = static_cast<const float*>(input_blob.gpu_data);
+    float* top = static_cast<float*>(output_blob.gpu_data);
 
     const bool pack1to4 = in_elempack == 1 && out_elempack == 4
-                          && ((dims == 1 && bottom_blob.w % 4 == 0)
-                              || (dims == 2 && bottom_blob.h % 4 == 0)
-                              || ((dims == 3 || dims == 4) && bottom_blob.c % 4 == 0));
+                          && ((dims == 1 && input_blob.w % 4 == 0)
+                              || (dims == 2 && input_blob.h % 4 == 0)
+                              || ((dims == 3 || dims == 4) && input_blob.c % 4 == 0));
     const bool pack4to1 = in_elempack == 4 && out_elempack == 1;
 
     if (pack1to4)
     {
         int total = 0;
         if (dims == 1)
-            total = top_blob.w;
+            total = output_blob.w;
         if (dims == 2)
-            total = top_blob.w * top_blob.h;
+            total = output_blob.w * output_blob.h;
         if (dims == 3 || dims == 4)
-            total = top_blob.c * (int)top_blob.cstep;
+            total = output_blob.c * (int)output_blob.cstep;
 
         const int grid_size = (total + block_size - 1) / block_size;
         if (dims == 1)
-            packing_pack1to4_kernel<1><<<grid_size, block_size>>>(bottom, top, w, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack1to4_kernel<1><<<grid_size, block_size>>>(bottom, top, w, input_blob.cstep, output_blob.cstep, total);
         if (dims == 2)
-            packing_pack1to4_kernel<2><<<grid_size, block_size>>>(bottom, top, w, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack1to4_kernel<2><<<grid_size, block_size>>>(bottom, top, w, input_blob.cstep, output_blob.cstep, total);
         if (dims == 3)
-            packing_pack1to4_kernel<3><<<grid_size, block_size>>>(bottom, top, w, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack1to4_kernel<3><<<grid_size, block_size>>>(bottom, top, w, input_blob.cstep, output_blob.cstep, total);
         if (dims == 4)
-            packing_pack1to4_kernel<4><<<grid_size, block_size>>>(bottom, top, w, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack1to4_kernel<4><<<grid_size, block_size>>>(bottom, top, w, input_blob.cstep, output_blob.cstep, total);
     }
     else if (pack4to1)
     {
         int total = 0;
         if (dims == 1)
-            total = bottom_blob.w;
+            total = input_blob.w;
         if (dims == 2)
-            total = ((bottom_blob.w + 3) / 4) * bottom_blob.h;
+            total = ((input_blob.w + 3) / 4) * input_blob.h;
         if (dims == 3 || dims == 4)
-            total = bottom_blob.c * ((w * h * d + 3) / 4);
+            total = input_blob.c * ((w * h * d + 3) / 4);
 
         const int grid_size = (total + block_size - 1) / block_size;
         if (dims == 1)
-            packing_pack4to1_kernel<1><<<grid_size, block_size>>>(bottom, top, w, w, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack4to1_kernel<1><<<grid_size, block_size>>>(bottom, top, w, w, input_blob.cstep, output_blob.cstep, total);
         if (dims == 2)
-            packing_pack4to1_kernel<2><<<grid_size, block_size>>>(bottom, top, w, w * h, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack4to1_kernel<2><<<grid_size, block_size>>>(bottom, top, w, w * h, input_blob.cstep, output_blob.cstep, total);
         if (dims == 3)
-            packing_pack4to1_kernel<3><<<grid_size, block_size>>>(bottom, top, w, w * h * d, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack4to1_kernel<3><<<grid_size, block_size>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
         if (dims == 4)
-            packing_pack4to1_kernel<4><<<grid_size, block_size>>>(bottom, top, w, w * h * d, bottom_blob.cstep, top_blob.cstep, total);
+            packing_pack4to1_kernel<4><<<grid_size, block_size>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
     }
     else
     {
         const int spatial_size = w * h * d;
         size_t total_units = 0;
         if (dims == 1)
-            total_units = (size_t)top_blob.w;
+            total_units = (size_t)output_blob.w;
         if (dims == 2)
-            total_units = (size_t)top_blob.w * top_blob.h;
+            total_units = (size_t)output_blob.w * output_blob.h;
         if (dims == 3 || dims == 4)
-            total_units = (size_t)top_blob.c * spatial_size;
+            total_units = (size_t)output_blob.c * spatial_size;
         const size_t total_scalars = total_units * out_elempack;
         const dim3 grid_size((unsigned int)((total_scalars + block_size - 1) / block_size), 1, 1);
 
         if (dims == 1)
-            packing_generic_kernel<1><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, bottom_blob.cstep, top_blob.cstep, total_scalars);
+            packing_generic_kernel<1><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 2)
-            packing_generic_kernel<2><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, bottom_blob.cstep, top_blob.cstep, total_scalars);
+            packing_generic_kernel<2><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 3)
-            packing_generic_kernel<3><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, bottom_blob.cstep, top_blob.cstep, total_scalars);
+            packing_generic_kernel<3><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 4)
-            packing_generic_kernel<4><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, bottom_blob.cstep, top_blob.cstep, total_scalars);
+            packing_generic_kernel<4><<<grid_size, block_size>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return packing_check_launch();
 }
 
-int packing_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int out_elempack, bool use_padding)
+int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int out_elempack, bool use_padding)
 {
-    if (bottom_blob.empty() || bottom_blob.gpu_data == nullptr)
+    if (input_blob.empty() || input_blob.gpu_data == nullptr)
         return -100;
-    if (bottom_blob.elemsize % 4u != 0)
+    if (input_blob.elemsize % 4u != 0)
         return -1;
 
-    const int in_elempack = (int)(bottom_blob.elemsize / 4u);
+    const int in_elempack = (int)(input_blob.elemsize / 4u);
     if (in_elempack < 1 || out_elempack < 1)
         return -1;
 
     if (in_elempack == out_elempack)
     {
-        top_blob = bottom_blob;
+        output_blob = input_blob;
         return 0;
     }
 
-    const int dims = bottom_blob.dims;
+    const int dims = input_blob.dims;
     if (!use_padding)
     {
-        if (dims == 1 && bottom_blob.w * in_elempack % out_elempack != 0)
+        if (dims == 1 && input_blob.w * in_elempack % out_elempack != 0)
         {
-            top_blob = bottom_blob;
+            output_blob = input_blob;
             return 0;
         }
-        if (dims == 2 && bottom_blob.h * in_elempack % out_elempack != 0)
+        if (dims == 2 && input_blob.h * in_elempack % out_elempack != 0)
         {
-            top_blob = bottom_blob;
+            output_blob = input_blob;
             return 0;
         }
-        if ((dims == 3 || dims == 4) && bottom_blob.c * in_elempack % out_elempack != 0)
+        if ((dims == 3 || dims == 4) && input_blob.c * in_elempack % out_elempack != 0)
         {
-            top_blob = bottom_blob;
+            output_blob = input_blob;
             return 0;
         }
     }
 
     const size_t out_elemsize = (size_t)out_elempack * 4u;
-    const int outc = (dims == 3 || dims == 4) ? (bottom_blob.c * in_elempack + out_elempack - 1) / out_elempack : bottom_blob.c;
+    const int outc = (dims == 3 || dims == 4) ? (input_blob.c * in_elempack + out_elempack - 1) / out_elempack : input_blob.c;
 
     if (dims == 1)
     {
-        const int outw = (bottom_blob.w * in_elempack + out_elempack - 1) / out_elempack;
-        if (top_blob.dims != 1 || top_blob.w != outw || top_blob.elemsize != out_elemsize || top_blob.gpu_data == bottom_blob.gpu_data)
-            top_blob.create(outw, out_elemsize);
+        const int outw = (input_blob.w * in_elempack + out_elempack - 1) / out_elempack;
+        if (output_blob.dims != 1 || output_blob.w != outw || output_blob.elemsize != out_elemsize || output_blob.gpu_data == input_blob.gpu_data)
+            output_blob.create(outw, out_elemsize);
     }
     if (dims == 2)
     {
-        const int outh = (bottom_blob.h * in_elempack + out_elempack - 1) / out_elempack;
-        if (top_blob.dims != 2 || top_blob.w != bottom_blob.w || top_blob.h != outh
-            || top_blob.elemsize != out_elemsize || top_blob.gpu_data == bottom_blob.gpu_data)
-            top_blob.create(bottom_blob.w, outh, out_elemsize);
+        const int outh = (input_blob.h * in_elempack + out_elempack - 1) / out_elempack;
+        if (output_blob.dims != 2 || output_blob.w != input_blob.w || output_blob.h != outh
+            || output_blob.elemsize != out_elemsize || output_blob.gpu_data == input_blob.gpu_data)
+            output_blob.create(input_blob.w, outh, out_elemsize);
     }
     if (dims == 3)
     {
-        if (top_blob.dims != 3 || top_blob.w != bottom_blob.w || top_blob.h != bottom_blob.h || top_blob.c != outc
-            || top_blob.elemsize != out_elemsize || top_blob.gpu_data == bottom_blob.gpu_data)
-            top_blob.create(bottom_blob.w, bottom_blob.h, outc, out_elemsize);
+        if (output_blob.dims != 3 || output_blob.w != input_blob.w || output_blob.h != input_blob.h || output_blob.c != outc
+            || output_blob.elemsize != out_elemsize || output_blob.gpu_data == input_blob.gpu_data)
+            output_blob.create(input_blob.w, input_blob.h, outc, out_elemsize);
     }
     if (dims == 4)
     {
-        if (top_blob.dims != 4 || top_blob.w != bottom_blob.w || top_blob.h != bottom_blob.h || top_blob.d != bottom_blob.d
-            || top_blob.c != outc || top_blob.elemsize != out_elemsize || top_blob.gpu_data == bottom_blob.gpu_data)
-            top_blob.create(bottom_blob.w, bottom_blob.h, bottom_blob.d, outc, out_elemsize);
+        if (output_blob.dims != 4 || output_blob.w != input_blob.w || output_blob.h != input_blob.h || output_blob.d != input_blob.d
+            || output_blob.c != outc || output_blob.elemsize != out_elemsize || output_blob.gpu_data == input_blob.gpu_data)
+            output_blob.create(input_blob.w, input_blob.h, input_blob.d, outc, out_elemsize);
     }
 
-    if (dims < 1 || dims > 4 || top_blob.empty())
+    if (dims < 1 || dims > 4 || output_blob.empty())
         return -100;
 
-    return launch_packing(bottom_blob, top_blob, in_elempack, out_elempack);
+    return launch_packing(input_blob, output_blob, in_elempack, out_elempack);
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

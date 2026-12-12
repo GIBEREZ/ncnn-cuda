@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int convolutiondepthwise1d_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 static __device__ __forceinline__ float convolutiondepthwise1d_activation(float v, int activation_type, float param0, float param1)
 {
     if (activation_type == 1)
@@ -214,8 +225,8 @@ static void convolutiondepthwise1d_compute_output_width(
     outw = (padded_w - kernel_extent_w) / stride_w + 1;
 }
 
-int convolutiondepthwise1d_cuda_forward(
-    const CudaMat& bottom_blob,
+int convolutiondepthwise1d_cuda(
+    const CudaMat& input_blob,
     const CudaMat& weight_blob,
     const CudaMat& bias_blob,
     int num_output,
@@ -229,19 +240,19 @@ int convolutiondepthwise1d_cuda_forward(
     int group,
     int activation_type,
     const Mat& activation_params,
-    CudaMat& top_blob)
+    CudaMat& output_blob)
 {
-    if (bottom_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
+    if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
         return -100;
-    if (bottom_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
+    if (input_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
         return -100;
-    if ((bottom_blob.dims != 1 && bottom_blob.dims != 2) || bottom_blob.w <= 0)
+    if ((input_blob.dims != 1 && input_blob.dims != 2) || input_blob.w <= 0)
         return -100;
     if (num_output <= 0 || kernel_w <= 0 || stride_w <= 0 || dilation_w <= 0 || group <= 0)
         return -100;
 
-    const int inw = bottom_blob.w;
-    const int inch = bottom_blob.dims == 2 ? bottom_blob.h : 1;
+    const int inw = input_blob.w;
+    const int inch = input_blob.dims == 2 ? input_blob.h : 1;
     if (inch <= 0 || inch % group != 0 || num_output % group != 0)
         return -100;
 
@@ -267,12 +278,12 @@ int convolutiondepthwise1d_cuda_forward(
     if (outw <= 0 || padded_w <= 0)
         return -100;
 
-    const bool reuse_top_blob = !top_blob.empty()
-                                && top_blob.gpu_data != bottom_blob.gpu_data
-                                && top_blob.elemsize == sizeof(float)
-                                && top_blob.dims == 2
-                                && top_blob.w == outw
-                                && top_blob.h == num_output;
+    const bool reuse_top_blob = !output_blob.empty()
+                                && output_blob.gpu_data != input_blob.gpu_data
+                                && output_blob.elemsize == sizeof(float)
+                                && output_blob.dims == 2
+                                && output_blob.w == outw
+                                && output_blob.h == num_output;
     if (!reuse_top_blob)
     {
         CudaMat output;
@@ -280,7 +291,7 @@ int convolutiondepthwise1d_cuda_forward(
         if (output.empty())
             return -100;
 
-        top_blob = output;
+        output_blob = output;
     }
 
     float act_param0 = 0.f;
@@ -290,8 +301,8 @@ int convolutiondepthwise1d_cuda_forward(
     if (activation_type == 3 || activation_type == 6)
         act_param1 = activation_params[1];
 
-    const float* input_ptr = static_cast<const float*>(bottom_blob.gpu_data);
-    float* output_ptr = static_cast<float*>(top_blob.gpu_data);
+    const float* input_ptr = static_cast<const float*>(input_blob.gpu_data);
+    float* output_ptr = static_cast<float*>(output_blob.gpu_data);
     const float* weight_ptr = static_cast<const float*>(weight_blob.gpu_data);
     const float* bias_ptr = bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0;
 
@@ -353,7 +364,7 @@ int convolutiondepthwise1d_cuda_forward(
             act_param1);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return convolutiondepthwise1d_check_launch();
 }
 
 } // namespace ncnn

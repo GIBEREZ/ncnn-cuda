@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-__global__ void flatten_cuda_channel_copy_fp32_kernel(const float* __restrict__ bottom_blob_data,
+__global__ void flatten_channel_copy_fp32_kernel(const float* __restrict__ bottom_blob_data,
                                                       float* __restrict__ top_blob_data,
                                                       int channel_size,
                                                       size_t bottom_cstep,
@@ -44,7 +44,7 @@ __global__ void flatten_cuda_channel_copy_fp32_kernel(const float* __restrict__ 
     }
 }
 
-__global__ void flatten_cuda_channel_copy_u8_kernel(const unsigned char* __restrict__ bottom_blob_data,
+__global__ void flatten_channel_copy_u8_kernel(const unsigned char* __restrict__ bottom_blob_data,
                                                     unsigned char* __restrict__ top_blob_data,
                                                     int channel_size,
                                                     size_t bottom_cstep,
@@ -77,81 +77,81 @@ __global__ void flatten_cuda_channel_copy_u8_kernel(const unsigned char* __restr
     }
 }
 
-int flatten_cuda(const CudaMat& bottom_blob, CudaMat& top_blob)
+int flatten_cuda(const CudaMat& input_blob, CudaMat& output_blob)
 {
-    if (bottom_blob.empty() || bottom_blob.gpu_data == nullptr)
+    if (input_blob.empty() || input_blob.gpu_data == nullptr)
         return -100;
 
-    if ((bottom_blob.elemsize != 1u && bottom_blob.elemsize != 4u) || bottom_blob.dims < 1 || bottom_blob.dims > 4)
+    if ((input_blob.elemsize != 1u && input_blob.elemsize != 4u) || input_blob.dims < 1 || input_blob.dims > 4)
     {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  unsupported dims=%d elemsize=%zu", bottom_blob.dims, bottom_blob.elemsize);
+        NCNN_LOGE("  *  CUDA Flatten forward failed  unsupported dims=%d elemsize=%zu", input_blob.dims, input_blob.elemsize);
         return -1;
     }
 
-    if (bottom_blob.dims == 1)
+    if (input_blob.dims == 1)
     {
-        top_blob = bottom_blob;
+        output_blob = input_blob;
         return 0;
     }
 
-    const size_t channel_size = (size_t)bottom_blob.w * bottom_blob.h * bottom_blob.d;
-    const size_t total = channel_size * bottom_blob.c;
+    const size_t channel_size = (size_t)input_blob.w * input_blob.h * input_blob.d;
+    const size_t total = channel_size * input_blob.c;
     if (channel_size == 0 || total > INT_MAX)
     {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  invalid shape w=%d,h=%d,d=%d,c=%d", bottom_blob.w, bottom_blob.h, bottom_blob.d, bottom_blob.c);
+        NCNN_LOGE("  *  CUDA Flatten forward failed  invalid shape w=%d,h=%d,d=%d,c=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c);
         return -1;
     }
 
-    const size_t out_cstep = alignSize(total * bottom_blob.elemsize, 16) / bottom_blob.elemsize;
+    const size_t out_cstep = alignSize(total * input_blob.elemsize, 16) / input_blob.elemsize;
 
-    if (bottom_blob.c == 1 || bottom_blob.cstep == channel_size)
+    if (input_blob.c == 1 || input_blob.cstep == channel_size)
     {
-        top_blob = bottom_blob;
-        top_blob.dims = 1;
-        top_blob.w = (int)total;
-        top_blob.h = 1;
-        top_blob.d = 1;
-        top_blob.c = 1;
-        top_blob.cstep = out_cstep;
+        output_blob = input_blob;
+        output_blob.dims = 1;
+        output_blob.w = (int)total;
+        output_blob.h = 1;
+        output_blob.d = 1;
+        output_blob.c = 1;
+        output_blob.cstep = out_cstep;
         return 0;
     }
 
-    const bool reuse_output = top_blob.dims == 1
-                              && top_blob.w == (int)total
-                              && top_blob.elemsize == bottom_blob.elemsize
-                              && top_blob.cstep == out_cstep
-                              && top_blob.gpu_data != nullptr
-                              && top_blob.gpu_data != bottom_blob.gpu_data;
+    const bool reuse_output = output_blob.dims == 1
+                              && output_blob.w == (int)total
+                              && output_blob.elemsize == input_blob.elemsize
+                              && output_blob.cstep == out_cstep
+                              && output_blob.gpu_data != nullptr
+                              && output_blob.gpu_data != input_blob.gpu_data;
 
     if (!reuse_output)
     {
-        top_blob.create((int)total, bottom_blob.elemsize);
-        if (top_blob.empty() || top_blob.gpu_data == nullptr)
+        output_blob.create((int)total, input_blob.elemsize);
+        if (output_blob.empty() || output_blob.gpu_data == nullptr)
             return -100;
     }
 
     const int block_size = 256;
     const int vector_count = (int)(channel_size >> 2);
     const int grid_x = std::max(1, (vector_count + block_size - 1) / block_size);
-    const int grid_y = std::min(bottom_blob.c, 65535);
+    const int grid_y = std::min(input_blob.c, 65535);
 
-    if (bottom_blob.elemsize == 4u)
+    if (input_blob.elemsize == 4u)
     {
-        flatten_cuda_channel_copy_fp32_kernel<<<dim3(grid_x, grid_y), block_size>>>(
-            static_cast<const float*>(bottom_blob.gpu_data),
-            static_cast<float*>(top_blob.gpu_data),
+        flatten_channel_copy_fp32_kernel<<<dim3(grid_x, grid_y), block_size>>>(
+            static_cast<const float*>(input_blob.gpu_data),
+            static_cast<float*>(output_blob.gpu_data),
             (int)channel_size,
-            bottom_blob.cstep,
-            bottom_blob.c);
+            input_blob.cstep,
+            input_blob.c);
     }
     else
     {
-        flatten_cuda_channel_copy_u8_kernel<<<dim3(grid_x, grid_y), block_size>>>(
-            static_cast<const unsigned char*>(bottom_blob.gpu_data),
-            static_cast<unsigned char*>(top_blob.gpu_data),
+        flatten_channel_copy_u8_kernel<<<dim3(grid_x, grid_y), block_size>>>(
+            static_cast<const unsigned char*>(input_blob.gpu_data),
+            static_cast<unsigned char*>(output_blob.gpu_data),
             (int)channel_size,
-            bottom_blob.cstep,
-            bottom_blob.c);
+            input_blob.cstep,
+            input_blob.c);
     }
 
     const cudaError_t err = cudaGetLastError();

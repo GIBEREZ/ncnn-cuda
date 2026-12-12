@@ -31,7 +31,7 @@ namespace ncnn {
         return ret;
     }
 
-    int SDPA_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int SDPA_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
 #if !defined(NDEBUG)
         NCNN_LOGE("  *  Running CUDA SDPA forward  attn_mask=%d scale=%.6f kv_cache=%d int8_scale_term=%d", attn_mask, scale, kv_cache, int8_scale_term);
@@ -39,81 +39,78 @@ namespace ncnn {
 
         if (int8_scale_term)
         {
-            NCNN_LOGE("  *  CUDA SDPA forward error: int8 storage is outside the FP32 CUDA scope");
+            NCNN_LOGE("  *  CUDA SDPA forward failed  int8 storage is outside the FP32 CUDA scope");
             return -1;
         }
 
         const int required_nonempty_bottom_blobs = attn_mask ? 4 : 3;
         const int required_bottom_blobs = required_nonempty_bottom_blobs + (kv_cache ? 2 : 0);
         const int required_top_blobs = kv_cache ? 3 : 1;
-        if ((int)bottom_blobs.size() < required_bottom_blobs || (int)top_blobs.size() < required_top_blobs)
+        if ((int)input_blobs.size() < required_bottom_blobs || (int)output_blobs.size() < required_top_blobs)
         {
-            NCNN_LOGE("  *  CUDA SDPA forward error: missing input or output blob");
+            NCNN_LOGE("  *  CUDA SDPA forward failed  missing input or output blob");
             return -1;
         }
 
-        const size_t elemsize = bottom_blobs[0].elemsize;
+        const size_t elemsize = input_blobs[0].elemsize;
         const bool low_storage = opt.use_bf16_storage || opt.use_fp16_storage;
         for (int i = 0; i < required_nonempty_bottom_blobs; i++)
         {
-            if (bottom_blobs[i].empty() || bottom_blobs[i].gpu_data == 0
-                    || (bottom_blobs[i].elemsize != 4u && !(low_storage && bottom_blobs[i].elemsize == 2u))
-                    || (i < 3 && bottom_blobs[i].elemsize != elemsize))
+            if (input_blobs[i].empty() || input_blobs[i].gpu_data == 0
+                || (input_blobs[i].elemsize != 4u && !(low_storage && input_blobs[i].elemsize == 2u))
+                || (i < 3 && input_blobs[i].elemsize != elemsize))
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: input_blob[%d] has invalid storage or mismatched Q/K/V type", i);
+                NCNN_LOGE("  *  CUDA SDPA forward failed  input_blob[%d] has invalid storage or mismatched Q/K/V type", i);
                 return -1;
             }
         }
         if (kv_cache)
         {
             const int first_cache_blob = required_nonempty_bottom_blobs;
-            const bool past_key_empty = bottom_blobs[first_cache_blob].empty();
-            const bool past_value_empty = bottom_blobs[first_cache_blob + 1].empty();
+            const bool past_key_empty = input_blobs[first_cache_blob].empty();
+            const bool past_value_empty = input_blobs[first_cache_blob + 1].empty();
             if (past_key_empty != past_value_empty
-                    || (!past_key_empty && (bottom_blobs[first_cache_blob].gpu_data == 0
-                                            || bottom_blobs[first_cache_blob + 1].gpu_data == 0
-                                            || bottom_blobs[first_cache_blob].elemsize != elemsize
-                                            || bottom_blobs[first_cache_blob + 1].elemsize != elemsize)))
+                || (!past_key_empty && (input_blobs[first_cache_blob].gpu_data == 0 || input_blobs[first_cache_blob + 1].gpu_data == 0 || input_blobs[first_cache_blob].elemsize != elemsize || input_blobs[first_cache_blob + 1].elemsize != elemsize)))
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: past key and value must match current K/V storage and be present together");
+                NCNN_LOGE("  *  CUDA SDPA forward failed  past key and value must match current K/V storage and be present together");
                 return -1;
             }
         }
 
-        CudaMat& top_blob = top_blobs[0];
-        const int out_embed_dim = bottom_blobs[2].w;
-        const int src_seqlen = bottom_blobs[0].h;
-        const int num_heads = bottom_blobs[0].c;
-        const bool reuse_output = top_blob.gpu_data && top_blob.dims == 3 && top_blob.w == out_embed_dim
-                                  && top_blob.h == src_seqlen && top_blob.c == num_heads
-                                  && top_blob.elemsize == elemsize;
+        CudaMat& output_blob = output_blobs[0];
+        const int out_embed_dim = input_blobs[2].w;
+        const int src_seqlen = input_blobs[0].h;
+        const int num_heads = input_blobs[0].c;
+        const bool reuse_output = output_blob.gpu_data && output_blob.dims == 3 && output_blob.w == out_embed_dim
+                                  && output_blob.h == src_seqlen && output_blob.c == num_heads
+                                  && output_blob.elemsize == elemsize;
         if (!reuse_output)
         {
             CudaMat output(out_embed_dim, src_seqlen, num_heads, elemsize);
             if (!output.gpu_data)
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: output allocation failed");
+                NCNN_LOGE("  *  CUDA SDPA forward failed  output allocation failed");
                 return -100;
             }
-            top_blob = output;
+            output_blob = output;
         }
         int ret;
         {
             // Queue each series of workspace writes and reads together on the legacy stream.
             std::lock_guard<std::mutex> lock(submission_mutex);
-            ret = forward_cuda(bottom_blobs, top_blobs, opt);
+            ret = sdpa_cuda(input_blobs, output_blobs, opt);
         }
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA SDPA forward error: CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA SDPA forward failed  CUDA execution failed ret=%d", ret);
             return ret;
         }
 
 #if !defined(NDEBUG)
         for (int i = 0; i < required_top_blobs; i++)
         {
-            NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, top_blobs[i].w, top_blobs[i].h,
-                      top_blobs[i].d, top_blobs[i].c, top_blobs[i].dims);
+            NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, output_blobs[i].w, output_blobs[i].h,
+                      output_blobs[i].d, output_blobs[i].c, output_blobs[i].dims);
         }
         NCNN_LOGE("  *  CUDA SDPA forward done");
 #endif

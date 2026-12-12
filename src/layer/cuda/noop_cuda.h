@@ -10,17 +10,17 @@
 
 namespace ncnn {
 
-class Noop_cuda : public Noop
-{
-public:
-    Noop_cuda();
+    class Noop_cuda : public Noop
+    {
+    public:
+        Noop_cuda();
 
-    using Noop::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        using Noop::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
-    using Noop::forward_inplace;
-    int forward_inplace(std::vector<CudaMat>& bottom_top_blobs, const Option& opt) const override;
-};
+        using Noop::forward_inplace;
+        int forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

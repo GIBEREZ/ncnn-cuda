@@ -4,64 +4,81 @@
 
 #include "elu_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
 
-__global__ void elu_kernel_cuda(const float* input, float* output, int number, float alpha)
-{
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int idxElement = idx * 4;
+    __global__ void elu_kernel(const float* input, float* output, int number, float alpha)
+    {
+        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        unsigned int idxElement = idx * 4;
 
-    if (idxElement + 3 < number) {
-        float4 vec_in = *(const float4*)&input[idxElement];
-        float4 vec_out;
-        vec_out.x = vec_in.x > 0.f ? vec_in.x : alpha * (expf(vec_in.x) - 1.f);
-        vec_out.y = vec_in.y > 0.f ? vec_in.y : alpha * (expf(vec_in.y) - 1.f);
-        vec_out.z = vec_in.z > 0.f ? vec_in.z : alpha * (expf(vec_in.z) - 1.f);
-        vec_out.w = vec_in.w > 0.f ? vec_in.w : alpha * (expf(vec_in.w) - 1.f);
-        *(float4*)&output[idxElement] = vec_out;
-    } else {
-        for (int i = 0; i < 4; i++) {
-            unsigned int elem_idx = idxElement + i;
-            if (elem_idx < number) {
-                float val = input[elem_idx];
-                output[elem_idx] = val > 0.f ? val : alpha * (expf(val) - 1.f);
+        if (idxElement + 3 < number)
+        {
+            float4 vec_in = *(const float4*)&input[idxElement];
+            float4 vec_out;
+            vec_out.x = vec_in.x > 0.f ? vec_in.x : alpha * (expf(vec_in.x) - 1.f);
+            vec_out.y = vec_in.y > 0.f ? vec_in.y : alpha * (expf(vec_in.y) - 1.f);
+            vec_out.z = vec_in.z > 0.f ? vec_in.z : alpha * (expf(vec_in.z) - 1.f);
+            vec_out.w = vec_in.w > 0.f ? vec_in.w : alpha * (expf(vec_in.w) - 1.f);
+            *(float4*)&output[idxElement] = vec_out;
+        }
+        else
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                unsigned int elem_idx = idxElement + i;
+                if (elem_idx < number)
+                {
+                    float val = input[elem_idx];
+                    output[elem_idx] = val > 0.f ? val : alpha * (expf(val) - 1.f);
+                }
             }
         }
     }
-}
 
-int elu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha)
-{
-    int number = input_blob.total();
-    if (output_blob.empty())
-        output_blob.create_like(input_blob);
+    int elu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha)
+    {
+        int number = input_blob.total();
 
-    int threadsPerBlock = 256;
-    int totalThreads = (number + 3) / 4;
-    int blocksPerGrid = (totalThreads + threadsPerBlock - 1) / threadsPerBlock;
+        int threads_per_block = 256;
+        int total_threads = (number + 3) / 4;
+        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
-    elu_kernel_cuda<<<blocksPerGrid, threadsPerBlock>>>(
-        static_cast<const float*>(input_blob.gpu_data),
-        static_cast<float*>(output_blob.gpu_data),
-        number, alpha);
+        elu_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const float*>(input_blob.gpu_data),
+            static_cast<float*>(output_blob.gpu_data),
+            number, alpha);
 
-    cudaDeviceSynchronize();
-    return 0;
-}
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA ELU forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
 
-int elu_cuda_inplace(CudaMat& input_blob, float alpha)
-{
-    int number = input_blob.total();
-    int threadsPerBlock = 256;
-    int totalThreads = (number + 3) / 4;
-    int blocksPerGrid = (totalThreads + threadsPerBlock - 1) / threadsPerBlock;
+    int elu_cuda_inplace(CudaMat& input_blob, float alpha)
+    {
+        int number = input_blob.total();
+        int threads_per_block = 256;
+        int total_threads = (number + 3) / 4;
+        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
-    float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-    elu_kernel_cuda<<<blocksPerGrid, threadsPerBlock>>>(
-        gpu_data, gpu_data, number, alpha);
+        float* gpu_data = static_cast<float*>(input_blob.gpu_data);
+        elu_kernel<<<blocks_per_grid, threads_per_block>>>(
+            gpu_data, gpu_data, number, alpha);
 
-    cudaDeviceSynchronize();
-    return 0;
-}
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA ELU inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

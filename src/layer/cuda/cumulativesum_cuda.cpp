@@ -3,7 +3,10 @@
 
 #include "cumulativesum_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
+
     CumulativeSum_cuda::CumulativeSum_cuda()
     {
         one_blob_only = true;
@@ -18,15 +21,26 @@ namespace ncnn {
         return 0;
     }
 
-    int CumulativeSum_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int CumulativeSum_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
     {
-        NCNN_LOGE("  *  Running CUDA CumulativeSum forward  axis=%d", axis);
-        cumulativesum_cuda_inplace(input_blob, axis);
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",input_blob.w,input_blob.h,input_blob.d,input_blob.c,input_blob.dims);
-        if (input_blob.empty() || input_blob.gpu_data == nullptr) NCNN_LOGE("  *  output blob gpu_data == nullptr");
-        NCNN_LOGE("  *  CUDA CumulativeSum forward done");
+        NCNN_LOGE("  *  Running CUDA CumulativeSum inplace  axis=%d", axis);
+        if (input_blob.empty() || !input_blob.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  input_blob is empty");
+            return -100;
+        }
+
+        const int ret = cumulativesum_cuda_inplace(input_blob, axis);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  cumulativesum_cuda_inplace returned %d", ret);
+            return ret;
+        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA CumulativeSum inplace done");
         return 0;
     }
 
+} // namespace ncnn
 
-}
+#endif // NCNN_CUDA

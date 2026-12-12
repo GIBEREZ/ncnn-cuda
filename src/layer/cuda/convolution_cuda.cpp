@@ -8,6 +8,7 @@
 #include <limits.h>
 
 namespace ncnn {
+
     Convolution_cuda::Convolution_cuda()
     {
         one_blob_only = true;
@@ -95,9 +96,7 @@ namespace ncnn {
         float top_scale = 1.f;
         if (int8_scale_term)
         {
-            if (num_output <= 0 || kernel_w <= 0 || kernel_h <= 0 || weight_data_size <= 0 ||
-                weight_data_size % num_output || (weight_data_size / num_output) % kernel_w ||
-                (weight_data_size / num_output / kernel_w) % kernel_h)
+            if (num_output <= 0 || kernel_w <= 0 || kernel_h <= 0 || weight_data_size <= 0 || weight_data_size % num_output || (weight_data_size / num_output) % kernel_w || (weight_data_size / num_output / kernel_w) % kernel_h)
             {
                 NCNN_LOGE("  *  CUDA Convolution load_model failed: invalid INT8 weight shape");
                 return -1;
@@ -107,9 +106,7 @@ namespace ncnn {
             Mat top_scales;
             if (int8_scale_term > 100)
                 top_scales = mb.load(1, 1);
-            if (weight_scales.empty() || weight_scales.w != num_output || weight_scales.elemsize != 4u ||
-                bottom_scales.empty() || bottom_scales.elemsize != 4u ||
-                (int8_scale_term > 100 && (top_scales.empty() || top_scales.elemsize != 4u)))
+            if (weight_scales.empty() || weight_scales.w != num_output || weight_scales.elemsize != 4u || bottom_scales.empty() || bottom_scales.elemsize != 4u || (int8_scale_term > 100 && (top_scales.empty() || top_scales.elemsize != 4u)))
             {
                 NCNN_LOGE("  *  CUDA Convolution load_model failed: missing INT8 scales");
                 return -100;
@@ -123,7 +120,8 @@ namespace ncnn {
                 quant_opt.num_threads = 1;
                 quant_opt.use_packing_layout = false;
                 Mat kernels = host_weights.reshape(kernel_area, K / kernel_area, num_output);
-                if (kernels.empty()) return -100;
+                if (kernels.empty())
+                    return -100;
                 quantize_to_int8(kernels, quantized, weight_scales, quant_opt);
                 if (quantized.empty())
                 {
@@ -136,26 +134,32 @@ namespace ncnn {
                 return -100;
 
             // cuBLAS needs aligned rows even for a three-channel image or odd kernel.
-            if (K > INT_MAX - 15) return -100;
+            if (K > INT_MAX - 15)
+                return -100;
             const int aligned_k = (K + 15) / 16 * 16;
             if (K != aligned_k)
             {
-                if (num_output > INT_MAX / aligned_k) return -100;
+                if (num_output > INT_MAX / aligned_k)
+                    return -100;
                 Mat padded(num_output * aligned_k, (size_t)1u);
-                if (padded.empty()) return -100;
+                if (padded.empty())
+                    return -100;
                 memset(padded.data, 0, (size_t)num_output * aligned_k);
                 for (int q = 0; q < num_output; q++)
                     memcpy((signed char*)padded + (size_t)q * aligned_k, (const signed char*)host_weights + (size_t)q * K, K);
                 host_weights = padded;
             }
             bottom_scale = bottom_scales[0];
-            if (int8_scale_term > 100) top_scale = top_scales[0];
+            if (int8_scale_term > 100)
+                top_scale = top_scales[0];
             Mat factors(num_output);
-            if (factors.empty()) return -100;
+            if (factors.empty())
+                return -100;
             for (int q = 0; q < num_output; q++)
                 factors[q] = weight_scales[q] == 0.f ? 0.f : 1.f / (bottom_scale * weight_scales[q]);
             descales = CudaMat(factors);
-            if (descales.empty()) return -100;
+            if (descales.empty())
+                return -100;
         }
 #endif
         if (host_weights.dims == 1)
@@ -198,19 +202,24 @@ namespace ncnn {
         int ret;
 #if NCNN_INT8
         if (int8_scale_term)
-            ret = forward_int8(input_blob, output_blob, opt);
+            ret = convolution_cuda_int8(input_blob, output_blob, opt);
         else
 #endif
-        if (input_blob.elemsize == 2u)
-            ret = forward16(input_blob, weight_blob, bias_blob, output_blob, opt);
+            if (input_blob.elemsize == 2u)
+            ret = convolution_cuda_16bit(input_blob, weight_blob, bias_blob, output_blob, opt);
         else
-            ret = Convolution_cuda_forward(input_blob, output_blob, opt);
+            ret = convolution_cuda(input_blob, output_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  ret=%d", ret);
             return ret;
         }
 
+        if (output_blob.empty() || !output_blob.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  output is empty");
+            return -100;
+        }
 #if !defined(NDEBUG)
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Convolution forward done");
@@ -218,23 +227,28 @@ namespace ncnn {
         return 0;
     }
 
-    int Convolution_cuda::forward(const std::vector<CudaMat>& inputs, std::vector<CudaMat>& outputs, const Option& opt) const
+    int Convolution_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-        outputs.resize(1);
-        if (!dynamic_weight && inputs.size() == 1)
-            return forward(inputs[0], outputs[0], opt);
+        output_blobs.resize(1);
+        if (!dynamic_weight && input_blobs.size() == 1)
+            return forward(input_blobs[0], output_blobs[0], opt);
 #if !defined(NDEBUG)
         NCNN_LOGE("  *  Running CUDA Convolution forward  dynamic=%d stride=%dx%d dilation=%dx%d bias=%d activation=%d",
                   dynamic_weight, stride_w, stride_h, dilation_w, dilation_h, bias_term, activation_type);
 #endif
-        const int ret = forward_dynamic(inputs, outputs[0], opt);
+        const int ret = convolution_cuda_dynamic(input_blobs, output_blobs[0], opt);
         if (ret)
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  dynamic ret=%d", ret);
             return ret;
         }
+        if (output_blobs[0].empty() || !output_blobs[0].gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  output is empty");
+            return -100;
+        }
 #if !defined(NDEBUG)
-        const CudaMat& out = outputs[0];
+        const CudaMat& out = output_blobs[0];
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, out.dims);
         NCNN_LOGE("  *  CUDA Convolution forward done");
 #endif

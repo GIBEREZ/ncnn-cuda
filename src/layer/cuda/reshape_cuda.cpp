@@ -76,7 +76,7 @@ namespace ncnn {
 
         if (!shape_expr.empty()
 #if NCNN_BATCH
-                || support_batch
+            || support_batch
 #endif
         )
         {
@@ -91,7 +91,10 @@ namespace ncnn {
                 int in_axis, out_axis;
                 size_t count;
                 if (resolve_batch_shape(input_shapes, in_shape, out_shape, in_axis, out_axis, count) != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot resolve batch shape");
                     return -1;
+                }
                 if (out_shape.n != 1)
                 {
                     NCNN_LOGE("  *  CUDA Reshape forward failed  CudaMat cannot represent output batch %d", out_shape.n);
@@ -105,8 +108,11 @@ namespace ncnn {
             }
             else
 #endif
-            if (eval_shape_expr(input_shapes, outw, outh, outd, outc) != 0)
+                if (eval_shape_expr(input_shapes, outw, outh, outd, outc) != 0)
+            {
+                NCNN_LOGE("  *  CUDA Reshape forward failed  invalid shape expression");
                 return -1;
+            }
         }
 
         const size_t total = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c;
@@ -130,13 +136,19 @@ namespace ncnn {
             if (outw == -1)
             {
                 if (outh <= 0 || total % outh != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outw = (int)(total / outh);
             }
             if (outh == -1)
             {
                 if (outw <= 0 || total % outw != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outh = (int)(total / outw);
             }
         }
@@ -153,21 +165,30 @@ namespace ncnn {
             {
                 const size_t denom = (size_t)outh * outc;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outw = (int)(total / denom);
             }
             if (outh == -1)
             {
                 const size_t denom = (size_t)outw * outc;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outh = (int)(total / denom);
             }
             if (outc == -1)
             {
                 const size_t denom = (size_t)outw * outh;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outc = (int)(total / denom);
             }
         }
@@ -186,33 +207,46 @@ namespace ncnn {
             {
                 const size_t denom = (size_t)outh * outd * outc;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outw = (int)(total / denom);
             }
             if (outh == -1)
             {
                 const size_t denom = (size_t)outw * outd * outc;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outh = (int)(total / denom);
             }
             if (outd == -1)
             {
                 const size_t denom = (size_t)outw * outh * outc;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outd = (int)(total / denom);
             }
             if (outc == -1)
             {
                 const size_t denom = (size_t)outw * outh * outd;
                 if (denom == 0 || total % denom != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Reshape forward failed  cannot infer output extent from element count");
                     return -1;
+                }
                 outc = (int)(total / denom);
             }
         }
         else
         {
+            NCNN_LOGE("  *  CUDA Reshape forward failed  unsupported rank %d", rank);
             return -1;
         }
 
@@ -227,10 +261,13 @@ namespace ncnn {
             output_total = (size_t)outw * outh * outd * outc;
 
         if (output_total != total)
+        {
+            NCNN_LOGE("  *  CUDA Reshape forward failed  output element count differs from input");
             return -1;
+        }
 
         CudaMat& output = output_blobs[0];
-        const int ret = forward_cuda(input_blob, output, rank, outw, outh, outd, outc, opt);
+        const int ret = reshape_cuda(input_blob, output, rank, outw, outh, outd, outc, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  %s", ret == -100 ? "output allocation failed" : "CUDA kernel launch failed");

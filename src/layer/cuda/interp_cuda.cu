@@ -218,23 +218,23 @@ __global__ void interp_bicubic_kernel(const float* bottom, float* top,
     top[(size_t)q * top_cstep + (size_t)oy * outw + ox] = v;
 }
 
-int interp_cuda_forward(const CudaMat& bottom_blob, CudaMat& top_blob, int resize_type,
+int interp_cuda(const CudaMat& input_blob, CudaMat& output_blob, int resize_type,
                         float scale_x, float scale_y, int align_corner)
 {
-    const int dims = bottom_blob.dims;
-    const int w = bottom_blob.w;
-    const int h = bottom_blob.h;
-    const int outw = top_blob.w;
-    const int output_h = top_blob.h;
-    const int channels = top_blob.c;
-    const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
-    float* top = static_cast<float*>(top_blob.gpu_data);
+    const int dims = input_blob.dims;
+    const int w = input_blob.w;
+    const int h = input_blob.h;
+    const int outw = output_blob.w;
+    const int output_h = output_blob.h;
+    const int channels = output_blob.c;
+    const float* bottom = static_cast<const float*>(input_blob.gpu_data);
+    float* top = static_cast<float*>(output_blob.gpu_data);
 
     if (dims == 1)
     {
         const dim3 block(256);
         const dim3 grid((outw * output_h + block.x - 1) / block.x, w);
-        interp_fill_vec_kernel<<<grid, block>>>(bottom, top, outw, output_h, top_blob.cstep);
+        interp_fill_vec_kernel<<<grid, block>>>(bottom, top, outw, output_h, output_blob.cstep);
     }
     else if (resize_type == 1)
     {
@@ -243,14 +243,14 @@ int interp_cuda_forward(const CudaMat& bottom_blob, CudaMat& top_blob, int resiz
             const dim3 block(256);
             const dim3 grid((w * h + block.x - 1) / block.x, channels);
             interp_nearest_2x_kernel<<<grid, block>>>(
-                bottom, top, w, h, bottom_blob.cstep, top_blob.cstep);
+                bottom, top, w, h, input_blob.cstep, output_blob.cstep);
         }
         else
         {
             const dim3 block(32);
             const dim3 grid((outw + block.x - 1) / block.x, output_h, channels);
             interp_nearest_kernel<<<grid, block>>>(
-                bottom, top, w, h, outw, output_h, bottom_blob.cstep, top_blob.cstep,
+                bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
                 scale_x, scale_y, dims);
         }
     }
@@ -259,7 +259,7 @@ int interp_cuda_forward(const CudaMat& bottom_blob, CudaMat& top_blob, int resiz
         const dim3 block(256);
         const dim3 grid((outw * output_h + block.x - 1) / block.x, channels);
         interp_bilinear_kernel<<<grid, block>>>(
-            bottom, top, w, h, outw, output_h, bottom_blob.cstep, top_blob.cstep,
+            bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
             scale_x, scale_y, align_corner, dims);
     }
     else if (resize_type == 3)
@@ -267,7 +267,7 @@ int interp_cuda_forward(const CudaMat& bottom_blob, CudaMat& top_blob, int resiz
         const dim3 block(256);
         const dim3 grid((outw * output_h + block.x - 1) / block.x, channels);
         interp_bicubic_kernel<<<grid, block>>>(
-            bottom, top, w, h, outw, output_h, bottom_blob.cstep, top_blob.cstep,
+            bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
             scale_x, scale_y, align_corner, dims);
     }
     else

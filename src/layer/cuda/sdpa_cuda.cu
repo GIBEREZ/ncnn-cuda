@@ -60,7 +60,7 @@ __device__ __forceinline__ float sdpa_cuda_warp_max(float value)
     return value;
 }
 
-__global__ void sdpa_cuda_attention_kernel(const float* __restrict__ query,
+__global__ void sdpa_attention_kernel(const float* __restrict__ query,
                                            const float* __restrict__ key,
                                            const float* __restrict__ value,
                                            const float* __restrict__ attn_mask,
@@ -167,7 +167,7 @@ __global__ void sdpa_cuda_attention_kernel(const float* __restrict__ query,
     }
 }
 
-__global__ void sdpa_cuda_tiled_attention_kernel(const float* __restrict__ query,
+__global__ void sdpa_tiled_attention_kernel(const float* __restrict__ query,
                                                  const float* __restrict__ key,
                                                  const float* __restrict__ value,
                                                  const float* __restrict__ attn_mask,
@@ -285,7 +285,7 @@ __global__ void sdpa_cuda_tiled_attention_kernel(const float* __restrict__ query
     }
 }
 
-__global__ void sdpa_cuda_tiled16_attention_kernel(const float* __restrict__ query,
+__global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
                                                    const float* __restrict__ key,
                                                    const float* __restrict__ value,
                                                    const float* __restrict__ attn_mask,
@@ -482,7 +482,7 @@ static int sdpa_cuda_launch_tiled16_attention(const CudaMat& query, const CudaMa
     p.mask_cstep = attn_mask ? attn_mask->cstep : 0;
     p.scale = scale;
     const int blocks = query.c * (query.h / 16);
-    sdpa_cuda_tiled16_attention_kernel<<<blocks, 256, shared_bytes, cudaStreamLegacy>>>(
+    sdpa_tiled16_attention_kernel<<<blocks, 256, shared_bytes, cudaStreamLegacy>>>(
         (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
         attn_mask ? (const float*)attn_mask->gpu_data : 0, (float*)output.gpu_data, p);
     return sdpa_cuda_check_error();
@@ -523,7 +523,7 @@ static int sdpa_cuda_launch_tiled_attention(const CudaMat& query, const CudaMat&
     p.mask_cstep = attn_mask ? attn_mask->cstep : 0;
     p.scale = scale;
 
-    sdpa_cuda_tiled_attention_kernel<<<blocks, queries_per_block * 32, shared_bytes, cudaStreamLegacy>>>(
+    sdpa_tiled_attention_kernel<<<blocks, queries_per_block * 32, shared_bytes, cudaStreamLegacy>>>(
         (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
         attn_mask ? (const float*)attn_mask->gpu_data : 0, (float*)output.gpu_data, p);
     const cudaError_t error = cudaGetLastError();
@@ -549,7 +549,7 @@ struct SDPABFloat
 };
 
 template<typename Storage, typename Mask>
-__global__ void sdpa_cuda_decode_kernel(const Storage* __restrict__ query,
+__global__ void sdpa_decode_kernel(const Storage* __restrict__ query,
                                         const Storage* __restrict__ key,
                                         const Storage* __restrict__ value,
                                         const Mask* __restrict__ attn_mask,
@@ -639,7 +639,7 @@ __global__ void sdpa_cuda_decode_kernel(const Storage* __restrict__ query,
 }
 
 template<typename Storage>
-__global__ void sdpa_cuda_merge_decode_kernel(const float* __restrict__ workspace,
+__global__ void sdpa_merge_decode_kernel(const float* __restrict__ workspace,
                                               Storage* __restrict__ output, SDPACudaParam p, int split_count, int row_offset)
 {
     const size_t stride = p.out_embed_dim + 2u;
@@ -736,14 +736,14 @@ static int sdpa_cuda_launch_split_attention(const CudaMat& query, const CudaMat&
     for (int first = 0; first < rows; first += tile_rows)
     {
         const int count = std::min(tile_rows, rows - first);
-        sdpa_cuda_decode_kernel<Storage, Mask><<<count * split_count, 256, 0, cudaStreamLegacy>>>(
+        sdpa_decode_kernel<Storage, Mask><<<count * split_count, 256, 0, cudaStreamLegacy>>>(
             (const Storage*)query.gpu_data, (const Storage*)key.gpu_data, (const Storage*)value.gpu_data,
             attn_mask ? (const Mask*)attn_mask->gpu_data : 0, partial, (Storage*)output.gpu_data, p, split_count, first);
         if (sdpa_cuda_check_error() != 0)
             return -1;
         if (partial)
         {
-            sdpa_cuda_merge_decode_kernel<<<count, 128, 0, cudaStreamLegacy>>>(partial, (Storage*)output.gpu_data, p, split_count, first);
+            sdpa_merge_decode_kernel<<<count, 128, 0, cudaStreamLegacy>>>(partial, (Storage*)output.gpu_data, p, split_count, first);
             if (sdpa_cuda_check_error() != 0)
                 return -1;
         }
@@ -765,7 +765,7 @@ static int sdpa_cuda_launch_storage(const CudaMat& query, const CudaMat& key, co
 }
 
 // Short score rows fit in four registers per lane and need no block barriers.
-__global__ void sdpa_cuda_softmax_short_kernel(float* __restrict__ scores,
+__global__ void sdpa_softmax_short_kernel(float* __restrict__ scores,
                                                int rows, int dst_seqlen, float scale)
 {
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
@@ -804,7 +804,7 @@ __global__ void sdpa_cuda_softmax_short_kernel(float* __restrict__ scores,
 
 // Keep scores and exponentials in registers until the row is normalized.
 template<int threads, int values_per_thread>
-__global__ void sdpa_cuda_softmax_rows_kernel(float* __restrict__ scores, int cols, float scale)
+__global__ void sdpa_softmax_rows_kernel(float* __restrict__ scores, int cols, float scale)
 {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -869,7 +869,7 @@ static int sdpa_cuda_check_error()
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA SDPA forward error: kernel launch failed: %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA SDPA forward failed  kernel launch failed  %s", cudaGetErrorString(err));
         return -1;
     }
     return 0;
@@ -907,7 +907,7 @@ static int sdpa_cuda_launch_attention(const CudaMat& query, const CudaMat& key, 
     {
         p.out_start = out_start;
         p.out_count = value.w - out_start < 256 ? value.w - out_start : 256;
-        sdpa_cuda_attention_kernel<<<blocks, threads_per_block, 0, cudaStreamLegacy>>>(
+        sdpa_attention_kernel<<<blocks, threads_per_block, 0, cudaStreamLegacy>>>(
             (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
             attn_mask ? (const float*)attn_mask->gpu_data : 0, (float*)output.gpu_data, p);
         if (sdpa_cuda_check_error() != 0)
@@ -995,26 +995,26 @@ static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat
                 scores, dst_seqlen, score_stride, groups);
             if (status != CUBLAS_STATUS_SUCCESS)
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: cuBLAS QK failed (%d)", (int)status);
+                NCNN_LOGE("  *  CUDA SDPA forward failed  cuBLAS QK failed (%d)", (int)status);
                 return -1;
             }
 
             const int rows = groups * columns;
             if (dst_seqlen <= 128)
             {
-                sdpa_cuda_softmax_short_kernel<<<(rows + 3) / 4, 128, 0, cudaStreamLegacy>>>(scores, rows, dst_seqlen, scale);
+                sdpa_softmax_short_kernel<<<(rows + 3) / 4, 128, 0, cudaStreamLegacy>>>(scores, rows, dst_seqlen, scale);
             }
             else if (dst_seqlen <= 512)
             {
-                sdpa_cuda_softmax_rows_kernel<128, 4><<<rows, 128, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
+                sdpa_softmax_rows_kernel<128, 4><<<rows, 128, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
             }
             else if (dst_seqlen <= 2048)
             {
-                sdpa_cuda_softmax_rows_kernel<128, 16><<<rows, 128, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
+                sdpa_softmax_rows_kernel<128, 16><<<rows, 128, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
             }
             else
             {
-                sdpa_cuda_softmax_rows_kernel<256, 16><<<rows, 256, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
+                sdpa_softmax_rows_kernel<256, 16><<<rows, 256, 0, cudaStreamLegacy>>>(scores, dst_seqlen, scale);
             }
             if (sdpa_cuda_check_error() != 0)
                 return -1;
@@ -1025,7 +1025,7 @@ static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat
                 outputs, out_embed_dim, output_stride, groups);
             if (status != CUBLAS_STATUS_SUCCESS)
             {
-                NCNN_LOGE("  *  CUDA SDPA forward error: cuBLAS PV failed (%d)", (int)status);
+                NCNN_LOGE("  *  CUDA SDPA forward failed  cuBLAS PV failed (%d)", (int)status);
                 return -1;
             }
         }
@@ -1037,13 +1037,18 @@ void sdpa_cuda_destroy_cublas(void* cublas_handle)
 {
     if (cublas_handle)
     {
-        cudaDeviceSynchronize();
-        cublasDestroy((cublasHandle_t)cublas_handle);
+        // Only the legacy stream uses this handle. Wait before releasing it.
+        const cudaError_t err = cudaStreamSynchronize(cudaStreamLegacy);
+        if (err != cudaSuccess)
+            NCNN_LOGE("  *  CUDA SDPA teardown failed  stream synchronization failed  %s", cudaGetErrorString(err));
+        const cublasStatus_t status = cublasDestroy((cublasHandle_t)cublas_handle);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            NCNN_LOGE("  *  CUDA SDPA teardown failed  cublasDestroy returned %d", (int)status);
     }
 }
 
 template<typename Storage>
-__global__ void sdpa_cuda_append_kernel(Storage* __restrict__ destination, const Storage* __restrict__ source,
+__global__ void sdpa_append_kernel(Storage* __restrict__ destination, const Storage* __restrict__ source,
                                         int row_count, int row_size, size_t destination_cstep,
                                         size_t source_cstep, int destination_row_offset, int channels)
 {
@@ -1066,11 +1071,11 @@ static int sdpa_cuda_append(CudaMat& destination, const CudaMat& source, int des
     const size_t required_blocks = (total + threads - 1) / threads;
     const int blocks = required_blocks > 4096 ? 4096 : (int)required_blocks;
     if (source.elemsize == 2u)
-        sdpa_cuda_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+        sdpa_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
             (unsigned short*)destination.gpu_data, (const unsigned short*)source.gpu_data, source.h, source.w,
             destination.cstep, source.cstep, destination_row_offset, source.c);
     else
-        sdpa_cuda_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+        sdpa_append_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
             (float*)destination.gpu_data, (const float*)source.gpu_data, source.h, source.w,
             destination.cstep, source.cstep, destination_row_offset, source.c);
     return sdpa_cuda_check_error();
@@ -1107,7 +1112,7 @@ int SDPA_cuda::create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cach
     grown.create(head_dim, capacity, num_kv_heads, elemsize, allocator);
     if (grown.empty())
     {
-        NCNN_LOGE("  *  CUDA SDPA forward error: KV cache allocation failed for %d rows", capacity);
+        NCNN_LOGE("  *  CUDA SDPA forward failed  KV cache allocation failed for %d rows", capacity);
         return -100;
     }
 
@@ -1123,15 +1128,15 @@ int SDPA_cuda::create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cach
     return 0;
 }
 
-int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs,
+int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs,
                             const Option& opt) const
 {
-    const CudaMat& query = bottom_blobs[0];
-    const CudaMat& cur_key = bottom_blobs[1];
-    const CudaMat& cur_value = bottom_blobs[2];
-    const CudaMat* mask = attn_mask ? &bottom_blobs[3] : 0;
-    const CudaMat* past_key = kv_cache ? &bottom_blobs[attn_mask ? 4 : 3] : 0;
-    const CudaMat* past_value = kv_cache ? &bottom_blobs[attn_mask ? 5 : 4] : 0;
+    const CudaMat& query = input_blobs[0];
+    const CudaMat& cur_key = input_blobs[1];
+    const CudaMat& cur_value = input_blobs[2];
+    const CudaMat* mask = attn_mask ? &input_blobs[3] : 0;
+    const CudaMat* past_key = kv_cache ? &input_blobs[attn_mask ? 4 : 3] : 0;
+    const CudaMat* past_value = kv_cache ? &input_blobs[attn_mask ? 5 : 4] : 0;
 
     if (query.dims != 3 || cur_key.dims != 3 || cur_value.dims != 3
             || query.w <= 0 || query.h <= 0 || query.c <= 0
@@ -1148,7 +1153,7 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     if (mask && (mask->dims < 2 || mask->dims > 3 || mask->w < dst_seqlen || mask->h < query.h
                  || (mask->c != 1 && mask->c != query.c)))
     {
-        NCNN_LOGE("  *  CUDA SDPA forward error: mask must cover all %d query rows and %d key rows", query.h, dst_seqlen);
+        NCNN_LOGE("  *  CUDA SDPA forward failed  mask must cover all %d query rows and %d key rows", query.h, dst_seqlen);
         return -1;
     }
     if (kv_cache && !past_cache_empty
@@ -1162,8 +1167,8 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     CudaMat value = cur_value;
     if (kv_cache)
     {
-        CudaMat& cached_key = top_blobs[1];
-        CudaMat& cached_value = top_blobs[2];
+        CudaMat& cached_key = output_blobs[1];
+        CudaMat& cached_value = output_blobs[2];
         int ret = create_or_grow_cuda_cache(*past_key, cached_key, dst_seqlen, cur_key.c, query.w, query.elemsize, opt);
         if (ret != 0)
             return ret;
@@ -1187,14 +1192,14 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     {
         const int heads_per_group = query.c / key.c;
         int ret = opt.use_bf16_storage
-                ? sdpa_cuda_launch_storage<SDPABFloat>(query, key, value, mask, top_blobs[0], actual_scale, heads_per_group, workspace_cuda)
-                : sdpa_cuda_launch_storage<__half>(query, key, value, mask, top_blobs[0], actual_scale, heads_per_group, workspace_cuda);
+                ? sdpa_cuda_launch_storage<SDPABFloat>(query, key, value, mask, output_blobs[0], actual_scale, heads_per_group, workspace_cuda)
+                : sdpa_cuda_launch_storage<__half>(query, key, value, mask, output_blobs[0], actual_scale, heads_per_group, workspace_cuda);
         return ret == 1 ? -100 : ret;
     }
     if (query.h == 1)
     {
         const int decode_ret = sdpa_cuda_launch_split_attention<float, float>(
-            query, key, value, mask, top_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda);
+            query, key, value, mask, output_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda);
         if (decode_ret != 1)
             return decode_ret;
     }
@@ -1204,22 +1209,22 @@ int SDPA_cuda::forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vecto
     if (!mask && !short_prefill && query.h >= 48 && key.h >= 48 && query.w >= 64 && value.w >= 64)
     {
         const int cublas_ret = sdpa_cuda_launch_cublas_attention(
-            query, key, value, top_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda, cublas_handle_cuda);
+            query, key, value, output_blobs[0], actual_scale, query.c / cur_key.c, workspace_cuda, cublas_handle_cuda);
         if (cublas_ret != 1)
             return cublas_ret;
     }
     if (query.h >= 16 && query.h % 16 == 0)
     {
         const int tiled16_ret = sdpa_cuda_launch_tiled16_attention(
-            query, key, value, mask, top_blobs[0], actual_scale, query.c / cur_key.c);
+            query, key, value, mask, output_blobs[0], actual_scale, query.c / cur_key.c);
         if (tiled16_ret != 1)
             return tiled16_ret;
     }
     const int tiled_ret = sdpa_cuda_launch_tiled_attention(
-        query, key, value, mask, top_blobs[0], actual_scale, query.c / cur_key.c);
+        query, key, value, mask, output_blobs[0], actual_scale, query.c / cur_key.c);
     if (tiled_ret != 1)
         return tiled_ret;
-    return sdpa_cuda_launch_attention(query, key, value, mask, top_blobs[0], actual_scale, query.c / cur_key.c);
+    return sdpa_cuda_launch_attention(query, key, value, mask, output_blobs[0], actual_scale, query.c / cur_key.c);
 }
 
 } // namespace ncnn

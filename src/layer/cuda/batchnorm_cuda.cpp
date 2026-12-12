@@ -3,59 +3,78 @@
 
 #include "batchnorm_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
+
     BatchNorm_cuda::BatchNorm_cuda()
     {
-        one_blob_only = true;
-        support_inplace = true;
         support_cuda = true;
-    }
-
-    int BatchNorm_cuda::load_param(const ParamDict& pd)
-    {
-        channels = pd.get(0, 0);
-        eps = pd.get(1, 0.f);
-
-        return 0;
     }
 
     int BatchNorm_cuda::load_model(const ModelBin& mb)
     {
-        slope_data = CudaMat(mb.load(channels, 1));
-        if (slope_data.empty())
-            return 100;
+        a_data_gpu.release();
+        b_data_gpu.release();
 
-        mean_data = CudaMat(mb.load(channels, 1));
-        if (mean_data.empty())
-            return -100;
+        const int ret = BatchNorm::load_model(mb);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm load_model failed  BatchNorm::load_model returned %d", ret);
+            return ret;
+        }
 
-        var_data = CudaMat(mb.load(channels, 1));
-        if (var_data.empty())
+        a_data_gpu = CudaMat(a_data);
+        if (a_data_gpu.empty() || !a_data_gpu.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm load_model failed  a_data upload failed");
             return -100;
+        }
 
-        bias_data = CudaMat(mb.load(channels, 1));
-        if (bias_data.empty())
+        b_data_gpu = CudaMat(b_data);
+        if (b_data_gpu.empty() || !b_data_gpu.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm load_model failed  b_data upload failed");
             return -100;
+        }
 
-        a_data.create(channels);
-        if (a_data.empty())
-            return -100;
-        b_data.create(channels);
-        if (b_data.empty())
-            return -100;
-
-        batchnorm_precompute();
         return 0;
     }
 
-    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
     {
-        NCNN_LOGE("  *  Running CUDA BatchNorm forward");
-        batchnorm_cuda_inplace(input_blob);
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",input_blob.w,input_blob.h,input_blob.d,input_blob.c,input_blob.dims);
-        if (input_blob.empty() || input_blob.gpu_data == nullptr) NCNN_LOGE("  *  output blob gpu_data == nullptr");
-        NCNN_LOGE("  *  CUDA BatchNorm forward done");
+        NCNN_LOGE("  *  Running CUDA BatchNorm inplace  channels=%d eps=%g", channels, eps);
+        if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(float))
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  input_blob is empty or not FP32");
+            return -100;
+        }
+        if (input_blob.dims < 1 || input_blob.dims > 4)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  unsupported input rank %d", input_blob.dims);
+            return -100;
+        }
+
+        const int required_coefficients = input_blob.dims == 1 ? input_blob.w : input_blob.dims == 2 ? input_blob.h : input_blob.c;
+        if (a_data_gpu.empty() || b_data_gpu.empty() || !a_data_gpu.gpu_data || !b_data_gpu.gpu_data
+                || a_data_gpu.elemsize != sizeof(float) || b_data_gpu.elemsize != sizeof(float)
+                || a_data_gpu.w < required_coefficients || b_data_gpu.w < required_coefficients)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  missing FP32 coefficients for %d elements, rows or channels", required_coefficients);
+            return -100;
+        }
+
+        const int ret = batchnorm_cuda_inplace(input_blob, a_data_gpu, b_data_gpu);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  batchnorm_cuda_inplace returned %d", ret);
+            return ret;
+        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA BatchNorm inplace done");
         return 0;
     }
 
-}
+} // namespace ncnn
+
+#endif // NCNN_CUDA

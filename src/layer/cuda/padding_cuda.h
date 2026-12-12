@@ -8,14 +8,16 @@
 
 #if NCNN_CUDA
 namespace ncnn {
-    void padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
-                      int type, float value, unsigned short value16, const void* per_channel_values);
+
+    int padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
+                     int type, float value, unsigned short value16, const void* per_channel_values);
 
     class Padding_cuda : public Padding
     {
     public:
         Padding_cuda();
         int load_model(const ModelBin& mb) override;
+
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
@@ -24,6 +26,7 @@ namespace ncnn {
         CudaMat per_channel_fp16;
         CudaMat per_channel_bf16;
     };
+
 } // namespace ncnn
 #endif // NCNN_CUDA
 

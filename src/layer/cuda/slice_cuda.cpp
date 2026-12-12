@@ -27,9 +27,12 @@ namespace ncnn {
         if (dims == 2)
             return positive_axis == 0 ? h : w;
         if (dims == 3)
-            return positive_axis == 0 ? c : positive_axis == 1 ? h : w;
+            return positive_axis == 0 ? c : positive_axis == 1 ? h
+                                                               : w;
         if (dims == 4)
-            return positive_axis == 0 ? c : positive_axis == 1 ? d : positive_axis == 2 ? h : w;
+            return positive_axis == 0 ? c : positive_axis == 1 ? d
+                                        : positive_axis == 2   ? h
+                                                               : w;
 
         return 0;
     }
@@ -56,38 +59,38 @@ namespace ncnn {
         return slice;
     }
 
-    static void create_slice_output(CudaMat& top_blob, int dims, int positive_axis, int w, int h, int d, int c, int slice, size_t elemsize, CudaAllocator* allocator)
+    static void create_slice_output(CudaMat& output_blob, int dims, int positive_axis, int w, int h, int d, int c, int slice, size_t elemsize, CudaAllocator* allocator)
     {
         if (dims == 1)
         {
-            top_blob.create(slice, elemsize, allocator);
+            output_blob.create(slice, elemsize, allocator);
         }
         else if (dims == 2)
         {
             if (positive_axis == 0)
-                top_blob.create(w, slice, elemsize, allocator);
+                output_blob.create(w, slice, elemsize, allocator);
             else
-                top_blob.create(slice, h, elemsize, allocator);
+                output_blob.create(slice, h, elemsize, allocator);
         }
         else if (dims == 3)
         {
             if (positive_axis == 0)
-                top_blob.create(w, h, slice, elemsize, allocator);
+                output_blob.create(w, h, slice, elemsize, allocator);
             else if (positive_axis == 1)
-                top_blob.create(w, slice, c, elemsize, allocator);
+                output_blob.create(w, slice, c, elemsize, allocator);
             else
-                top_blob.create(slice, h, c, elemsize, allocator);
+                output_blob.create(slice, h, c, elemsize, allocator);
         }
         else if (dims == 4)
         {
             if (positive_axis == 0)
-                top_blob.create(w, h, d, slice, elemsize, allocator);
+                output_blob.create(w, h, d, slice, elemsize, allocator);
             else if (positive_axis == 1)
-                top_blob.create(w, h, slice, c, elemsize, allocator);
+                output_blob.create(w, h, slice, c, elemsize, allocator);
             else if (positive_axis == 2)
-                top_blob.create(w, slice, d, c, elemsize, allocator);
+                output_blob.create(w, slice, d, c, elemsize, allocator);
             else
-                top_blob.create(slice, h, d, c, elemsize, allocator);
+                output_blob.create(slice, h, d, c, elemsize, allocator);
         }
     }
 
@@ -138,12 +141,12 @@ namespace ncnn {
                && output_shape_matches(blob, dims, positive_axis, w, h, d, c, slice, elemsize);
     }
 
-    int Slice_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int Slice_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
 #if NCNN_SLICE_CUDA_DEBUG
-        NCNN_LOGE("  *  Running CUDA Slice forward  axis=%d outputs=%zu", axis, top_blobs.size());
+        NCNN_LOGE("  *  Running CUDA Slice forward  axis=%d outputs=%zu", axis, output_blobs.size());
 #endif
-        if (bottom_blobs.empty() || bottom_blobs[0].empty() || top_blobs.empty())
+        if (input_blobs.empty() || input_blobs[0].empty() || output_blobs.empty())
         {
             NCNN_LOGE("  *  CUDA Slice forward failed  missing input or output");
             return -1;
@@ -151,24 +154,24 @@ namespace ncnn {
 
         std::lock_guard<std::mutex> lock(output_cache_lock);
 
-        const CudaMat& bottom_blob = bottom_blobs[0];
-        if (bottom_blob.elemsize != sizeof(float)
-                && !(bottom_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+        const CudaMat& input_blob = input_blobs[0];
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
             NCNN_LOGE("  *  CUDA Slice forward failed  unsupported input storage");
             return -1;
         }
 
-        const int dims = bottom_blob.dims;
+        const int dims = input_blob.dims;
         const int positive_axis = axis < 0 ? dims + axis : axis;
-        const int w = bottom_blob.w;
-        const int h = bottom_blob.h;
-        const int d = bottom_blob.d;
-        const int c = bottom_blob.c;
-        const size_t elemsize = bottom_blob.elemsize;
+        const int w = input_blob.w;
+        const int h = input_blob.h;
+        const int d = input_blob.d;
+        const int c = input_blob.c;
+        const size_t elemsize = input_blob.elemsize;
         const int* slices_ptr = slices;
         const int* indices_ptr = indices;
-        const int output_count = (int)top_blobs.size();
+        const int output_count = (int)output_blobs.size();
         const int extent = get_slice_extent(dims, positive_axis, w, h, d, c);
 
         if (positive_axis < 0 || positive_axis >= dims || output_count <= 0 || extent <= 0)
@@ -189,29 +192,29 @@ namespace ncnn {
             if (slice < 0 || start + slice > extent)
                 return -1;
 
-            CudaMat& top_blob = top_blobs[i];
+            CudaMat& output_blob = output_blobs[i];
             CudaMat& cached_blob = *output_cache[i];
             if (cached_blob.allocator == opt.blob_cudaallocator && output_cache_available(cached_blob, dims, positive_axis, w, h, d, c, slice, elemsize))
             {
-                top_blob = cached_blob;
+                output_blob = cached_blob;
             }
             else
             {
-                if (top_blob.allocator == opt.blob_cudaallocator && top_blob.refcount
-                        && NCNN_XADD(top_blob.refcount, 0) == (top_blob.gpu_data == cached_blob.gpu_data ? 2 : 1)
-                        && top_blob.gpu_data != bottom_blob.gpu_data
-                        && output_shape_matches(top_blob, dims, positive_axis, w, h, d, c, slice, elemsize))
+                if (output_blob.allocator == opt.blob_cudaallocator && output_blob.refcount
+                    && NCNN_XADD(output_blob.refcount, 0) == (output_blob.gpu_data == cached_blob.gpu_data ? 2 : 1)
+                    && output_blob.gpu_data != input_blob.gpu_data
+                    && output_shape_matches(output_blob, dims, positive_axis, w, h, d, c, slice, elemsize))
                 {
-                    cached_blob = top_blob;
+                    cached_blob = output_blob;
                 }
                 else
                 {
-                    top_blob.release();
-                    create_slice_output(top_blob, dims, positive_axis, w, h, d, c, slice, elemsize, opt.blob_cudaallocator);
-                    cached_blob = top_blob;
+                    output_blob.release();
+                    create_slice_output(output_blob, dims, positive_axis, w, h, d, c, slice, elemsize, opt.blob_cudaallocator);
+                    cached_blob = output_blob;
                 }
             }
-            if (top_blob.empty())
+            if (output_blob.empty())
             {
                 NCNN_LOGE("  *  CUDA Slice forward failed  allocation failed for output_blob[%d]", i);
                 return -100;
@@ -223,7 +226,7 @@ namespace ncnn {
         const bool channel_pair = dims >= 3 && positive_axis == 0 && output_count == 2;
         if (channel_pair)
         {
-            const int ret = slice_cuda_channel_pair(bottom_blob, top_blobs[0], top_blobs[1]);
+            const int ret = slice_cuda_channel_pair(input_blob, output_blobs[0], output_blobs[1]);
             if (ret != cudaSuccess)
             {
                 NCNN_LOGE("  *  CUDA Slice forward failed  channel pair copy: %s", cudaGetErrorString((cudaError_t)ret));
@@ -234,10 +237,10 @@ namespace ncnn {
         start = 0;
         for (int i = 0; !channel_pair && i < output_count; i++)
         {
-            CudaMat& top_blob = top_blobs[i];
-            const int slice = get_slice_extent(dims, positive_axis, top_blob.w, top_blob.h, top_blob.d, top_blob.c);
-            const unsigned char* src = static_cast<const unsigned char*>(bottom_blob.gpu_data);
-            unsigned char* dst = static_cast<unsigned char*>(top_blob.gpu_data);
+            CudaMat& output_blob = output_blobs[i];
+            const int slice = get_slice_extent(dims, positive_axis, output_blob.w, output_blob.h, output_blob.d, output_blob.c);
+            const unsigned char* src = static_cast<const unsigned char*>(input_blob.gpu_data);
+            unsigned char* dst = static_cast<unsigned char*>(output_blob.gpu_data);
             int ret = 0;
 
             if (dims == 1)
@@ -250,22 +253,22 @@ namespace ncnn {
             }
             else if (dims >= 3 && positive_axis == 0)
             {
-                ret = cudaMemcpy2DAsync(dst, top_blob.cstep * elemsize, src + (size_t)start * bottom_blob.cstep * elemsize,
-                                        bottom_blob.cstep * elemsize, (size_t)w * h * d * elemsize, slice, cudaMemcpyDeviceToDevice);
+                ret = cudaMemcpy2DAsync(dst, output_blob.cstep * elemsize, src + (size_t)start * input_blob.cstep * elemsize,
+                                        input_blob.cstep * elemsize, (size_t)w * h * d * elemsize, slice, cudaMemcpyDeviceToDevice);
             }
             else if (dims == 4 && positive_axis == 1)
             {
                 const size_t slice_bytes = (size_t)slice * w * h * elemsize;
                 for (int q = 0; q < c && ret == 0; q++)
                 {
-                    const unsigned char* channel_src = src + ((size_t)q * bottom_blob.cstep + (size_t)start * w * h) * elemsize;
-                    unsigned char* channel_dst = dst + (size_t)q * top_blob.cstep * elemsize;
+                    const unsigned char* channel_src = src + ((size_t)q * input_blob.cstep + (size_t)start * w * h) * elemsize;
+                    unsigned char* channel_dst = dst + (size_t)q * output_blob.cstep * elemsize;
                     ret = copy_contiguous_slice(channel_src, channel_dst, slice_bytes);
                 }
             }
             else
             {
-                ret = slice_cuda_copy_generic(bottom_blob, top_blob, dims, positive_axis, start);
+                ret = slice_cuda_copy_generic(input_blob, output_blob, dims, positive_axis, start);
             }
 
             if (ret != 0)
@@ -279,7 +282,7 @@ namespace ncnn {
 #if NCNN_SLICE_CUDA_DEBUG
         for (int i = 0; i < output_count; i++)
         {
-            const CudaMat& out = top_blobs[i];
+            const CudaMat& out = output_blobs[i];
             NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, out.w, out.h, out.d, out.c, out.dims);
         }
         NCNN_LOGE("  *  CUDA Slice forward done");

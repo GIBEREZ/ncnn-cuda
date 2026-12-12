@@ -8,7 +8,12 @@
 #include <limits.h>
 
 #if NCNN_STDIO && defined(NDEBUG)
-#define NCNN_PADDING_CUDA_LOG_ERROR(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } while (0)
+#define NCNN_PADDING_CUDA_LOG_ERROR(...) \
+    do                                   \
+    {                                    \
+        fprintf(stderr, __VA_ARGS__);    \
+        fputc('\n', stderr);             \
+    } while (0)
 #else
 #define NCNN_PADDING_CUDA_LOG_ERROR(...) NCNN_LOGE(__VA_ARGS__)
 #endif
@@ -18,6 +23,7 @@
 #endif
 
 namespace ncnn {
+
     static int padded_extent(int size, int before, int after)
     {
         const long long extent = (long long)size + before + after;
@@ -44,7 +50,7 @@ namespace ncnn {
             return ret;
 
         if (per_channel_pad_data.empty() || per_channel_pad_data.elemsize != sizeof(float)
-                || per_channel_pad_data.w < per_channel_pad_data_size)
+            || per_channel_pad_data.w < per_channel_pad_data_size)
         {
             NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding load_model error: invalid per-channel values");
             return -100;
@@ -85,7 +91,7 @@ namespace ncnn {
 #endif
         if (input_blob.empty() || !input_blob.gpu_data)
         {
-            NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: empty input");
+            NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  empty input");
             return -1;
         }
 
@@ -94,7 +100,7 @@ namespace ncnn {
         const bool use_16bit = elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
         if (dims < 1 || dims > 4 || (elemsize != sizeof(float) && elemsize != sizeof(signed char) && !use_16bit))
         {
-            NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: unsupported input dims=%d elemsize=%zu", dims, elemsize);
+            NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  unsupported input dims=%d elemsize=%zu", dims, elemsize);
             return -1;
         }
 
@@ -106,7 +112,7 @@ namespace ncnn {
         {
             if (&input_blob == &output_blob)
             {
-                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: input and output are the same tensor");
+                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  input and output are the same tensor");
                 return -1;
             }
 
@@ -116,17 +122,14 @@ namespace ncnn {
             const int outc = dims == 3 ? padded_extent(input_blob.c, front, behind) : input_blob.c;
             if (!outw || !outh || !outd || !outc)
             {
-                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: invalid output shape");
+                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  invalid output shape");
                 return -100;
             }
 
             if (type < 0 || type > 2
-                    || (type == 2 && (left >= input_blob.w || right >= input_blob.w
-                                      || (dims >= 2 && (top >= input_blob.h || bottom >= input_blob.h))
-                                      || (dims == 3 && (front >= input_blob.c || behind >= input_blob.c))
-                                      || (dims == 4 && (front >= input_blob.d || behind >= input_blob.d)))))
+                || (type == 2 && (left >= input_blob.w || right >= input_blob.w || (dims >= 2 && (top >= input_blob.h || bottom >= input_blob.h)) || (dims == 3 && (front >= input_blob.c || behind >= input_blob.c)) || (dims == 4 && (front >= input_blob.d || behind >= input_blob.d)))))
             {
-                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: invalid border type or reflection extent");
+                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  invalid border type or reflection extent");
                 return -1;
             }
 
@@ -136,7 +139,7 @@ namespace ncnn {
                 const CudaMat& values = use_16bit ? (opt.use_bf16_storage ? per_channel_bf16 : per_channel_fp16) : per_channel_values;
                 if (values.empty() || values.w < outc)
                 {
-                    NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: insufficient per-channel values");
+                    NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  insufficient per-channel values");
                     return -1;
                 }
                 pad_values = values.gpu_data;
@@ -160,19 +163,19 @@ namespace ncnn {
 
                 if (output_blob.empty() || !output_blob.gpu_data)
                 {
-                    NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: output allocation failed");
+                    NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  output allocation failed");
                     return -100;
                 }
             }
 
             const unsigned short value16 = use_16bit && type == 0
-                                           ? (opt.use_bf16_storage ? float32_to_bfloat16(value) : float32_to_float16(value)) : 0;
-            padding_cuda(input_blob, output_blob, left, dims >= 2 ? top : 0, dims >= 3 ? front : 0,
-                         type, value, value16, pad_values);
-            const cudaError_t result = cudaGetLastError();
+                                               ? (opt.use_bf16_storage ? float32_to_bfloat16(value) : float32_to_float16(value))
+                                               : 0;
+            const int result = padding_cuda(input_blob, output_blob, left, dims >= 2 ? top : 0, dims >= 3 ? front : 0,
+                                            type, value, value16, pad_values);
             if (result != cudaSuccess)
             {
-                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward error: CUDA launch failed: %s", cudaGetErrorString(result));
+                NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  CUDA launch failed: %s", cudaGetErrorString(static_cast<cudaError_t>(result)));
                 return -1;
             }
         }
@@ -184,5 +187,6 @@ namespace ncnn {
 #endif
         return 0;
     }
+
 } // namespace ncnn
 #endif // NCNN_CUDA

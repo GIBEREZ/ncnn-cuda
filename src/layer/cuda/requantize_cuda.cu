@@ -74,7 +74,7 @@ static __device__ __forceinline__ signed char requantize_cuda_quantize(float val
 }
 
 template<int ActivationType>
-static __global__ void requantize_cuda_vector_kernel(const int* input, signed char* output,
+static __global__ void requantize_vector_kernel(const int* input, signed char* output,
                                                       const float* scale_in_data, const float* scale_out_data, const float* bias_data,
                                                       int scale_in_data_size, int scale_out_data_size, int bias_data_size,
                                                       float scale_in_value, float scale_out_value, float bias_value,
@@ -116,7 +116,7 @@ static __global__ void requantize_cuda_vector_kernel(const int* input, signed ch
 }
 
 template<int ActivationType>
-static __global__ void requantize_cuda_scalar_kernel(const int* input, signed char* output,
+static __global__ void requantize_scalar_kernel(const int* input, signed char* output,
                                                       const float* scale_in_data, const float* scale_out_data, const float* bias_data,
                                                       int scale_in_data_size, int scale_out_data_size, int bias_data_size,
                                                       float scale_in_value, float scale_out_value, float bias_value,
@@ -159,7 +159,7 @@ static int requantize_cuda_launch(const int* input, signed char* output,
     const dim3 grid(segment_count, blocks_per_segment, 1);
     if (vector_safe)
     {
-        requantize_cuda_vector_kernel<ActivationType><<<grid, block_size>>>(
+        requantize_vector_kernel<ActivationType><<<grid, block_size>>>(
             input, output, scale_in_data, scale_out_data, bias_data,
             scale_in_data_size, scale_out_data_size, bias_data_size,
             scale_in_value, scale_out_value, bias_value,
@@ -168,7 +168,7 @@ static int requantize_cuda_launch(const int* input, signed char* output,
     }
     else
     {
-        requantize_cuda_scalar_kernel<ActivationType><<<grid, block_size>>>(
+        requantize_scalar_kernel<ActivationType><<<grid, block_size>>>(
             input, output, scale_in_data, scale_out_data, bias_data,
             scale_in_data_size, scale_out_data_size, bias_data_size,
             scale_in_value, scale_out_value, bias_value,
@@ -178,8 +178,11 @@ static int requantize_cuda_launch(const int* input, signed char* output,
 
     const cudaError_t launch_error = cudaGetLastError();
     if (launch_error != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Requantize forward failed  kernel launch failed  %s", cudaGetErrorString(launch_error));
         return -1;
-    return cudaDeviceSynchronize() == cudaSuccess ? 0 : -1;
+    }
+    return 0;
 }
 
 int requantize_cuda(const CudaMat& input_blob, CudaMat& output_blob,

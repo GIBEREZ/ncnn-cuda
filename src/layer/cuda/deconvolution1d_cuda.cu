@@ -11,6 +11,17 @@
 
 namespace ncnn {
 
+static int deconvolution1d_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 struct Deconvolution1DCudaShape
 {
     int raw_w;
@@ -108,7 +119,7 @@ static __device__ __forceinline__ float deconvolution1d_cuda_activation(float v,
     return v;
 }
 
-__global__ void deconvolution1d_cuda_direct_kernel(
+__global__ void deconvolution1d_direct_kernel(
     const float* input,
     const float* weight,
     const float* bias,
@@ -163,7 +174,7 @@ __global__ void deconvolution1d_cuda_direct_kernel(
     output[oc * outw + ox] = deconvolution1d_cuda_activation(sum, activation_type, activation_param0, activation_param1);
 }
 
-__global__ void deconvolution1d_cuda_col2im_kernel(
+__global__ void deconvolution1d_col2im_kernel(
     const float* col,
     const float* bias,
     float* output,
@@ -230,8 +241,8 @@ void deconvolution1d_cuda_destroy_cublas_handle(void* handle)
         cublasDestroy((cublasHandle_t)handle);
 }
 
-int deconvolution1d_cuda_forward(
-    const CudaMat& bottom_blob,
+int deconvolution1d_cuda(
+    const CudaMat& input_blob,
     const CudaMat& weight_data,
     const CudaMat& bias_data,
     int inch,
@@ -249,16 +260,16 @@ int deconvolution1d_cuda_forward(
     bool dynamic_weight,
     void* cublas_handle,
     CudaMat& col_blob,
-    CudaMat& top_blob)
+    CudaMat& output_blob)
 {
-    if (bottom_blob.empty() || weight_data.empty())
+    if (input_blob.empty() || weight_data.empty())
         return -100;
     if (inch <= 0 || num_output <= 0 || kernel_w <= 0 || dilation_w <= 0 || stride_w <= 0)
         return -100;
 
     Deconvolution1DCudaShape shape;
     int ret = deconvolution1d_cuda_compute_shape(
-                  bottom_blob.w,
+                  input_blob.w,
                   kernel_w,
                   dilation_w,
                   stride_w,
@@ -270,23 +281,23 @@ int deconvolution1d_cuda_forward(
     if (ret != 0)
         return ret;
 
-    const bool reuse_top_blob = !top_blob.empty()
-                                && top_blob.gpu_data != bottom_blob.gpu_data
-                                && top_blob.elemsize == sizeof(float)
-                                && top_blob.w == shape.out_w
-                                && top_blob.h == num_output
-                                && top_blob.dims == 2;
+    const bool reuse_top_blob = !output_blob.empty()
+                                && output_blob.gpu_data != input_blob.gpu_data
+                                && output_blob.elemsize == sizeof(float)
+                                && output_blob.w == shape.out_w
+                                && output_blob.h == num_output
+                                && output_blob.dims == 2;
     if (!reuse_top_blob)
     {
-        top_blob.release();
-        top_blob.create(shape.out_w, num_output, sizeof(float));
-        if (top_blob.empty())
+        output_blob.release();
+        output_blob.create(shape.out_w, num_output, sizeof(float));
+        if (output_blob.empty())
             return -100;
     }
 
-    const float* input_ptr = static_cast<const float*>(bottom_blob.gpu_data);
+    const float* input_ptr = static_cast<const float*>(input_blob.gpu_data);
     const float* bias_ptr = bias_data.empty() ? 0 : static_cast<const float*>(bias_data.gpu_data);
-    float* output_ptr = static_cast<float*>(top_blob.gpu_data);
+    float* output_ptr = static_cast<float*>(output_blob.gpu_data);
 
     const long long operations = (long long)shape.out_w * num_output * inch * kernel_w;
     const bool use_gemm = !dynamic_weight && cublas_handle && operations >= 131072;
@@ -298,12 +309,12 @@ int deconvolution1d_cuda_forward(
         const int blocks = (total + threads - 1) / threads;
         const int weight_qstep = dynamic_weight ? (int)weight_data.cstep : 1;
         const int weight_kstep = dynamic_weight ? 1 : inch;
-        deconvolution1d_cuda_direct_kernel<<<blocks, threads>>>(
+        deconvolution1d_direct_kernel<<<blocks, threads>>>(
             input_ptr,
             static_cast<const float*>(weight_data.gpu_data),
             bias_ptr,
             output_ptr,
-            bottom_blob.w,
+            input_blob.w,
             shape.out_w,
             inch,
             num_output,
@@ -319,14 +330,14 @@ int deconvolution1d_cuda_forward(
             activation_param0,
             activation_param1);
 
-        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        return deconvolution1d_check_launch();
     }
 
     const int col_channels = kernel_w * num_output;
-    if (col_blob.empty() || col_blob.elemsize != sizeof(float) || col_blob.w != bottom_blob.w || col_blob.h != col_channels)
+    if (col_blob.empty() || col_blob.elemsize != sizeof(float) || col_blob.w != input_blob.w || col_blob.h != col_channels)
     {
         col_blob.release();
-        col_blob.create(bottom_blob.w, col_channels, sizeof(float));
+        col_blob.create(input_blob.w, col_channels, sizeof(float));
         if (col_blob.empty())
             return -100;
     }
@@ -337,28 +348,28 @@ int deconvolution1d_cuda_forward(
                                       (cublasHandle_t)cublas_handle,
                                       CUBLAS_OP_N,
                                       CUBLAS_OP_N,
-                                      bottom_blob.w,
+                                      input_blob.w,
                                       col_channels,
                                       inch,
                                       &alpha,
                                       input_ptr,
-                                      bottom_blob.w,
+                                      input_blob.w,
                                       static_cast<const float*>(weight_data.gpu_data),
                                       inch,
                                       &beta,
                                       static_cast<float*>(col_blob.gpu_data),
-                                      bottom_blob.w);
+                                      input_blob.w);
     if (status != CUBLAS_STATUS_SUCCESS)
         return -233;
 
     const int total = shape.out_w * num_output;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    deconvolution1d_cuda_col2im_kernel<<<blocks, threads>>>(
+    deconvolution1d_col2im_kernel<<<blocks, threads>>>(
         static_cast<const float*>(col_blob.gpu_data),
         bias_ptr,
         output_ptr,
-        bottom_blob.w,
+        input_blob.w,
         shape.out_w,
         num_output,
         kernel_w,
@@ -370,7 +381,7 @@ int deconvolution1d_cuda_forward(
         activation_param0,
         activation_param1);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return deconvolution1d_check_launch();
 }
 
 } // namespace ncnn

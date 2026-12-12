@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int quantize_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Quantize forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 __device__ __forceinline__ signed char quantize_cuda_round(float value)
 {
     int quantized = static_cast<int>(roundf(value));
@@ -19,7 +30,7 @@ __device__ __forceinline__ signed char quantize_cuda_round(float value)
     return static_cast<signed char>(quantized);
 }
 
-__global__ void quantize_cuda_channel_kernel(const float* input, signed char* output, const float* scale_data, float scale_value,
+__global__ void quantize_channel_kernel(const float* input, signed char* output, const float* scale_data, float scale_value,
                                               int channel_size, size_t input_stride, size_t output_stride, int blocks_per_channel,
                                               bool vector_aligned)
 {
@@ -125,8 +136,7 @@ static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob,
     if (grid_size > 2147483647LL)
         return -1;
 
-    cudaGetLastError();
-    quantize_cuda_channel_kernel<<<(int)grid_size, block_size>>>(
+    quantize_channel_kernel<<<(int)grid_size, block_size>>>(
         static_cast<const float*>(input_blob.gpu_data),
         static_cast<signed char*>(output_blob.gpu_data),
         scale_ptr,
@@ -137,7 +147,7 @@ static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob,
         blocks_per_channel,
         vector_aligned);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return quantize_check_launch();
 }
 
 int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value)

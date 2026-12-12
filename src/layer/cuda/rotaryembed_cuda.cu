@@ -166,13 +166,13 @@ static __global__ void rotaryembed_storage_kernel(const void* input, const void*
     rotary_store<bf16>(output, b, narrow, y1);
 }
 
-int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& top_blob, int interleaved, const Option& opt)
+int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& output_blob, int interleaved, const Option& opt)
 {
-    const int embed_dim = bottom_blob.w;
-    const int seqlen = bottom_blob.h;
-    const int num_heads = bottom_blob.c;
+    const int embed_dim = input_blob.w;
+    const int seqlen = input_blob.h;
+    const int num_heads = input_blob.c;
     if (embed_dim <= 0 || seqlen <= 0 || num_heads <= 0 || (embed_dim & 1)
-        || (bottom_blob.dims == 4 && bottom_blob.d != 1))
+        || (input_blob.dims == 4 && input_blob.d != 1))
         return -1;
 
     const int half = embed_dim >> 1;
@@ -181,31 +181,31 @@ int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const
         return -1;
     if (cos_cache.h < seqlen || sin_cache.h < seqlen)
         return -1;
-    if ((size_t)bottom_blob.cstep * num_heads > 0x7fffffff)
+    if ((size_t)input_blob.cstep * num_heads > 0x7fffffff)
         return -1;
 
     const int rows = seqlen * num_heads;
-    const float* input = static_cast<const float*>(bottom_blob.gpu_data);
+    const float* input = static_cast<const float*>(input_blob.gpu_data);
     const float* cos_ptr = static_cast<const float*>(cos_cache.gpu_data);
     const float* sin_ptr = static_cast<const float*>(sin_cache.gpu_data);
-    float* output = static_cast<float*>(top_blob.gpu_data);
+    float* output = static_cast<float*>(output_blob.gpu_data);
     const int cache_w = cos_cache.w;
 
-    if (bottom_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w)
+    if (input_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w)
     {
         const dim3 block = rotaryembed_block(half);
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
         auto kernel = opt.use_bf16_storage ? rotaryembed_storage_kernel<true, false>
-                    : opt.use_fp16_arithmetic && bottom_blob.elemsize == 2u ? rotaryembed_storage_kernel<false, true>
+                    : opt.use_fp16_arithmetic && input_blob.elemsize == 2u ? rotaryembed_storage_kernel<false, true>
                                                                            : rotaryembed_storage_kernel<false, false>;
-        kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, bottom_blob.cstep, cache_w, sin_cache.w,
-                                bottom_blob.elemsize == 2u, cos_cache.elemsize == 2u, sin_cache.elemsize == 2u, interleaved != 0);
+        kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, input_blob.cstep, cache_w, sin_cache.w,
+                                input_blob.elemsize == 2u, cos_cache.elemsize == 2u, sin_cache.elemsize == 2u, interleaved != 0);
     }
     else if (interleaved)
     {
         const dim3 block = rotaryembed_block(half);
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
-        rotaryembed_interleaved_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)bottom_blob.cstep, cache_w);
+        rotaryembed_interleaved_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)input_blob.cstep, cache_w);
     }
     else if (half % 4 == 0 && cache_w % 4 == 0)
     {
@@ -213,20 +213,20 @@ int rotaryembed_cuda(const CudaMat& bottom_blob, const CudaMat& cos_cache, const
         const dim3 block = rotaryembed_block(pair_vectors);
         const dim3 grid((rows + block.y - 1) / block.y, (pair_vectors + block.x - 1) / block.x);
         const bool separate_halves = cache_w == embed_dim;
-        rotaryembed_half_vec4_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)bottom_blob.cstep, cache_w, separate_halves);
+        rotaryembed_half_vec4_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)input_blob.cstep, cache_w, separate_halves);
     }
     else
     {
         const dim3 block = rotaryembed_block(half);
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
         const bool separate_halves = cache_w == embed_dim;
-        rotaryembed_half_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)bottom_blob.cstep, cache_w, separate_halves);
+        rotaryembed_half_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)input_blob.cstep, cache_w, separate_halves);
     }
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("CUDA RotaryEmbed forward failed: %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  %s", cudaGetErrorString(err));
         return -1;
     }
 

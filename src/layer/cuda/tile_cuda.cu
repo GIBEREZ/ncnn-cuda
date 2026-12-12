@@ -11,11 +11,22 @@
 
 namespace ncnn {
 
+static int tile_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Tile forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 namespace {
 
 template<typename T>
-__global__ void tile_cuda_copy_kernel(const T* __restrict__ bottom_blob,
-                                      T* __restrict__ top_blob,
+__global__ void tile_copy_kernel(const T* __restrict__ input_blob,
+                                      T* __restrict__ output_blob,
                                       int in_w,
                                       int in_h,
                                       int in_d,
@@ -43,12 +54,12 @@ __global__ void tile_cuda_copy_kernel(const T* __restrict__ bottom_blob,
 
     const size_t src_index = (size_t)q * in_cstep + (size_t)iz * in_h * in_w + (size_t)iy * in_w + ix;
     const size_t dst_index = (size_t)q * out_cstep + (size_t)oz * out_h * out_w + (size_t)oy * out_w + x;
-    top_blob[dst_index] = bottom_blob[src_index];
+    output_blob[dst_index] = input_blob[src_index];
 }
 
 template<typename T>
-__global__ void tile_cuda_copy_flat_kernel(const T* __restrict__ bottom_blob,
-                                           T* __restrict__ top_blob,
+__global__ void tile_copy_flat_kernel(const T* __restrict__ input_blob,
+                                           T* __restrict__ output_blob,
                                            int in_w,
                                            int in_h,
                                            int in_d,
@@ -81,88 +92,88 @@ __global__ void tile_cuda_copy_flat_kernel(const T* __restrict__ bottom_blob,
 
     const size_t src_index = (size_t)q * in_cstep + (size_t)iz * in_h * in_w + (size_t)iy * in_w + ix;
     const size_t dst_index = (size_t)q * out_cstep + (size_t)oz * out_h * out_w + (size_t)y * out_w + x;
-    top_blob[dst_index] = bottom_blob[src_index];
+    output_blob[dst_index] = input_blob[src_index];
 }
 
-bool tile_cuda_use_vector(const CudaMat& bottom_blob, const CudaMat& top_blob)
+bool tile_cuda_use_vector(const CudaMat& input_blob, const CudaMat& output_blob)
 {
-    return bottom_blob.w % 4 == 0
-           && top_blob.w % 4 == 0
-           && bottom_blob.cstep % 4 == 0
-           && top_blob.cstep % 4 == 0
-           && ((uintptr_t)bottom_blob.gpu_data & 15) == 0
-           && ((uintptr_t)top_blob.gpu_data & 15) == 0;
+    return input_blob.w % 4 == 0
+           && output_blob.w % 4 == 0
+           && input_blob.cstep % 4 == 0
+           && output_blob.cstep % 4 == 0
+           && ((uintptr_t)input_blob.gpu_data & 15) == 0
+           && ((uintptr_t)output_blob.gpu_data & 15) == 0;
 }
 
 template<typename T>
-int tile_cuda_launch(const CudaMat& bottom_blob, CudaMat& top_blob, int repeat_w, int repeat_h, int repeat_d)
+int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d)
 {
     const int vector_width = sizeof(T) / sizeof(float);
-    const int in_w = bottom_blob.w / vector_width;
-    const int out_w = top_blob.w / vector_width;
-    const size_t in_cstep = bottom_blob.cstep / vector_width;
-    const size_t out_cstep = top_blob.cstep / vector_width;
+    const int in_w = input_blob.w / vector_width;
+    const int out_w = output_blob.w / vector_width;
+    const size_t in_cstep = input_blob.cstep / vector_width;
+    const size_t out_cstep = output_blob.cstep / vector_width;
 
     const int threads = 256;
     const int blocks_x = (out_w + threads - 1) / threads;
-    const int rows = top_blob.d * top_blob.h;
+    const int rows = output_blob.d * output_blob.h;
 
-    const T* src = static_cast<const T*>(bottom_blob.gpu_data);
-    T* dst = static_cast<T*>(top_blob.gpu_data);
+    const T* src = static_cast<const T*>(input_blob.gpu_data);
+    T* dst = static_cast<T*>(output_blob.gpu_data);
 
     // clang-format off
-    if (rows <= 65535 && bottom_blob.c <= 65535)
+    if (rows <= 65535 && input_blob.c <= 65535)
     {
         const dim3 block(threads);
-        const dim3 grid(blocks_x, rows, bottom_blob.c);
-        tile_cuda_copy_kernel<T><<<grid, block>>>(src, dst,
-                                                  in_w, bottom_blob.h, bottom_blob.d, in_cstep,
-                                                  out_w, top_blob.h, top_blob.d, out_cstep,
+        const dim3 grid(blocks_x, rows, input_blob.c);
+        tile_copy_kernel<T><<<grid, block>>>(src, dst,
+                                                  in_w, input_blob.h, input_blob.d, in_cstep,
+                                                  out_w, output_blob.h, output_blob.d, out_cstep,
                                                   repeat_w, repeat_h, repeat_d);
     }
     else
     {
-        const size_t total = (size_t)out_w * top_blob.h * top_blob.d * bottom_blob.c;
+        const size_t total = (size_t)out_w * output_blob.h * output_blob.d * input_blob.c;
         const int blocks = (int)((total + threads - 1) / threads);
-        tile_cuda_copy_flat_kernel<T><<<blocks, threads>>>(src, dst,
-                                                           in_w, bottom_blob.h, bottom_blob.d, in_cstep,
-                                                           out_w, top_blob.h, top_blob.d, bottom_blob.c, out_cstep,
+        tile_copy_flat_kernel<T><<<blocks, threads>>>(src, dst,
+                                                           in_w, input_blob.h, input_blob.d, in_cstep,
+                                                           out_w, output_blob.h, output_blob.d, input_blob.c, out_cstep,
                                                            repeat_w, repeat_h, repeat_d, total);
     }
     // clang-format on
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return tile_check_launch();
 }
 
 } // namespace
 
-int tile_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c)
+int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c)
 {
-    if (bottom_blob.gpu_data == 0 || top_blob.gpu_data == 0)
+    if (input_blob.gpu_data == 0 || output_blob.gpu_data == 0)
         return -1;
 
     int ret;
-    if (tile_cuda_use_vector(bottom_blob, top_blob))
-        ret = tile_cuda_launch<float4>(bottom_blob, top_blob, repeat_w, repeat_h, repeat_d);
+    if (tile_cuda_use_vector(input_blob, output_blob))
+        ret = tile_cuda_launch<float4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
     else
-        ret = tile_cuda_launch<float>(bottom_blob, top_blob, repeat_w, repeat_h, repeat_d);
+        ret = tile_cuda_launch<float>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
 
     if (ret != 0)
         return ret;
 
     if (repeat_c > 1)
     {
-        const size_t group_bytes = (size_t)bottom_blob.c * top_blob.cstep * sizeof(float);
-        float* dst = static_cast<float*>(top_blob.gpu_data);
+        const size_t group_bytes = (size_t)input_blob.c * output_blob.cstep * sizeof(float);
+        float* dst = static_cast<float*>(output_blob.gpu_data);
         for (int p = 1; p < repeat_c; p++)
         {
-            float* dst_group = dst + (size_t)p * bottom_blob.c * top_blob.cstep;
+            float* dst_group = dst + (size_t)p * input_blob.c * output_blob.cstep;
             if (cudaMemcpyAsync(dst_group, dst, group_bytes, cudaMemcpyDeviceToDevice, 0) != cudaSuccess)
                 return -1;
         }
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return tile_check_launch();
 }
 
 } // namespace ncnn

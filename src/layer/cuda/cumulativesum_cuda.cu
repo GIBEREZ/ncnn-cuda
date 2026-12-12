@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "cumulativesum_cuda.h"
+
+#if NCNN_CUDA
+
 #include <cub/cub.cuh>
 
 namespace ncnn {
@@ -20,8 +23,11 @@ namespace ncnn {
      * @param outer_size  Product of dimensions before the target axis
      * @param ax_size     Size of the target axis (segment length)
      * @param inner_size  Product of dimensions after the target axis (segment stride)
+     * @param outer_groups_per_channel  Product of dimensions before the target axis within one channel
+     * @param channel_stride  Element stride between channel blocks
+     * @param axis_stride Element stride between values on the cumulative axis
      */
-    __global__ void cumulativesum_kernel(float* data, int outer_size, int ax_size, int inner_size)
+    __global__ void cumulativesum_kernel(float* data, int outer_size, int ax_size, int inner_size, int outer_groups_per_channel, size_t channel_stride, size_t axis_stride)
     {
         int num_segments = outer_size * inner_size;
         int seg_idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -31,15 +37,18 @@ namespace ncnn {
         int outer_idx = seg_idx / inner_size;
         int inner_idx = seg_idx % inner_size;
 
-        // Base pointer for this segment
-        float* base = data + outer_idx * ax_size * inner_size + inner_idx;
+        // Base pointer for this segment, honoring padded channel storage
+        const int outer_block_size = ax_size * inner_size;
+        const int channel_idx = outer_idx / outer_groups_per_channel;
+        const int outer_idx_in_channel = outer_idx - channel_idx * outer_groups_per_channel;
+        float* base = data + (size_t)channel_idx * channel_stride + (size_t)outer_idx_in_channel * outer_block_size + inner_idx;
 
         // Sequential inclusive cumulative sum along the axis
         float accum = 0.0f;
         for (int i = 0; i < ax_size; i++)
         {
-            accum += base[i * inner_size];
-            base[i * inner_size] = accum;
+            accum += base[i * axis_stride];
+            base[i * axis_stride] = accum;
         }
     }
 
@@ -49,7 +58,7 @@ namespace ncnn {
         int positive_axis = axis < 0 ? dims + axis : axis;
 
         float* data = static_cast<float*>(input_blob.gpu_data);
-        int threadsPerBlock = 256;
+        int threads_per_block = 256;
 
         // ---- dims == 1: single 1D array, use efficient CUB scan ----
         if (dims == 1)
@@ -57,22 +66,26 @@ namespace ncnn {
             void* d_temp_storage = nullptr;
             size_t temp_storage_bytes = 0;
 
-            cub::DeviceScan::InclusiveSum(
-                d_temp_storage,
-                temp_storage_bytes,
-                data,
-                input_blob.total());
+            cudaError_t err = cub::DeviceScan::InclusiveSum(d_temp_storage, temp_storage_bytes, data, input_blob.w);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  scan workspace query failed  %s", cudaGetErrorString(err));
+                return -1;
+            }
+            err = cudaMalloc(&d_temp_storage, temp_storage_bytes);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  workspace allocation failed  %s", cudaGetErrorString(err));
+                return -100;
+            }
 
-            cudaMalloc(&d_temp_storage, temp_storage_bytes);
-
-            cub::DeviceScan::InclusiveSum(
-                d_temp_storage,
-                temp_storage_bytes,
-                data,
-                input_blob.total());
-
-            cudaFree(d_temp_storage);
-
+            err = cub::DeviceScan::InclusiveSum(d_temp_storage, temp_storage_bytes, data, input_blob.w);
+            const cudaError_t release_err = cudaFree(d_temp_storage);
+            if (err != cudaSuccess || release_err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  %s  %s", err != cudaSuccess ? "inclusive scan" : "workspace release", cudaGetErrorString(err != cudaSuccess ? err : release_err));
+                return -1;
+            }
             return 0;
         }
 
@@ -109,7 +122,7 @@ namespace ncnn {
 
             if (positive_axis == 0)
             {
-                // sum over channels: per-position prefix sum (c elements, stride = h*w)
+                // sum over channels: per-position prefix sum (c elements, stride = cstep)
                 outer_size = 1;
                 ax_size = c;
                 inner_size = h * w;
@@ -138,14 +151,14 @@ namespace ncnn {
 
             if (positive_axis == 0)
             {
-                // sum over channels: per-position prefix sum (c elements, stride = d*h*w)
+                // sum over channels: per-position prefix sum (c elements, stride = cstep)
                 outer_size = 1;
                 ax_size = c;
                 inner_size = d * h * w;
             }
             else if (positive_axis == 1)
             {
-                // sum over depth within each channel (d elements, stride = h*w)
+                // sum over depth within each channel (d elements, stride = cstep)
                 outer_size = c;
                 ax_size = d;
                 inner_size = h * w;
@@ -167,13 +180,23 @@ namespace ncnn {
         }
 
         int num_segments = outer_size * inner_size;
-        int blocksPerGrid = (num_segments + threadsPerBlock - 1) / threadsPerBlock;
+        int blocks_per_grid = (num_segments + threads_per_block - 1) / threads_per_block;
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+        const int outer_groups_per_channel = positive_axis == 0 ? 1 : channel_size / (ax_size * inner_size);
+        const size_t axis_stride = dims >= 3 && positive_axis == 0 ? input_blob.cstep : (size_t)inner_size;
 
-        cumulativesum_kernel<<<blocksPerGrid, threadsPerBlock>>>(
-            data, outer_size, ax_size, inner_size);
-        cudaDeviceSynchronize();
+        cumulativesum_kernel<<<blocks_per_grid, threads_per_block>>>(
+            data, outer_size, ax_size, inner_size, outer_groups_per_channel, input_blob.cstep, axis_stride);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
 
         return 0;
     }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

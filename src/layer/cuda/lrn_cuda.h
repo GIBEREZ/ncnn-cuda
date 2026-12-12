@@ -9,27 +9,32 @@
 #if NCNN_CUDA
 
 #if NCNN_STDIO && defined(NDEBUG)
-#define LRN_CUDA_ERROR_LOG(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#define LRN_CUDA_ERROR_LOG(...)       \
+    do                                \
+    {                                 \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n");        \
+    } while (0)
 #else
 #define LRN_CUDA_ERROR_LOG(...) NCNN_LOGE(__VA_ARGS__)
 #endif
 
 namespace ncnn {
 
-int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
-             int region_type, int local_size, float alpha, float beta, float bias, const char* path);
+    int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
+                 int region_type, int local_size, float alpha, float beta, float bias, const char* path);
 
-class LRN_cuda : public LRN
-{
-public:
-    LRN_cuda();
+    class LRN_cuda : public LRN
+    {
+    public:
+        LRN_cuda();
 
-    using Layer::forward;
-    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        using Layer::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
-    using Layer::forward_inplace;
-    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
-};
+        using Layer::forward_inplace;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 #endif // NCNN_CUDA

@@ -3,17 +3,26 @@
 
 #ifndef NCNN_ABSVAL_CUDA_H
 #define NCNN_ABSVAL_CUDA_H
+
 #include "layer.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
-void absval_cuda_inplace(CudaMat& input_blob);
+
+    int absval_cuda_inplace(CudaMat& input_blob);
+
     class AbsVal_cuda : public Layer
     {
-        public:
+    public:
         AbsVal_cuda();
+
         using Layer::forward_inplace;
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
     };
-}
 
-#endif //NCNN_ABSVAL_CUDA_H
+} // namespace ncnn
+
+#endif // NCNN_CUDA
+
+#endif // NCNN_ABSVAL_CUDA_H

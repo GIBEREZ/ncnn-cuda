@@ -10,38 +10,38 @@
 
 namespace ncnn {
 
-int priorbox_cuda(const CudaMat& min_sizes,
-                  const CudaMat& max_sizes,
-                  const CudaMat& aspect_ratios,
-                  CudaMat& top_blob,
-                  int w,
-                  int h,
-                  int image_w,
-                  int image_h,
-                  float step_w,
-                  float step_h,
-                  float offset,
-                  const float variances[4],
-                  int flip,
-                  int clip,
-                  int center_mmdetection,
-                  bool mxnet_style);
+    int priorbox_cuda(const CudaMat& min_sizes,
+                      const CudaMat& max_sizes,
+                      const CudaMat& aspect_ratios,
+                      CudaMat& output_blob,
+                      int w,
+                      int h,
+                      int image_w,
+                      int image_h,
+                      float step_w,
+                      float step_h,
+                      float offset,
+                      const float variances[4],
+                      int flip,
+                      int clip,
+                      int center_mmdetection,
+                      bool mxnet_style);
 
-class PriorBox_cuda : public PriorBox
-{
-public:
-    PriorBox_cuda();
+    class PriorBox_cuda : public PriorBox
+    {
+    public:
+        PriorBox_cuda();
 
-    int load_param(const ParamDict& pd) override;
+        int load_param(const ParamDict& pd) override;
 
-    using PriorBox::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        using PriorBox::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
-private:
-    CudaMat min_sizes_gpu;
-    CudaMat max_sizes_gpu;
-    CudaMat aspect_ratios_gpu;
-};
+    private:
+        CudaMat min_sizes_gpu;
+        CudaMat max_sizes_gpu;
+        CudaMat aspect_ratios_gpu;
+    };
 
 } // namespace ncnn
 

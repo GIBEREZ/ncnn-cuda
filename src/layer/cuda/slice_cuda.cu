@@ -44,8 +44,8 @@ int slice_cuda_channel_pair(const CudaMat& input, CudaMat& first, CudaMat& secon
 }
 
 template<typename Word>
-__global__ void slice_cuda_copy_generic_kernel(const Word* __restrict__ bottom_blob,
-                                               Word* __restrict__ top_blob,
+__global__ void slice_copy_generic_kernel(const Word* __restrict__ input_blob,
+                                               Word* __restrict__ output_blob,
                                                int dims,
                                                int axis,
                                                int in_w,
@@ -106,42 +106,42 @@ __global__ void slice_cuda_copy_generic_kernel(const Word* __restrict__ bottom_b
 
     const size_t input_index = (size_t)ic * in_cstep + (size_t)id * in_h * in_w + (size_t)ih * in_w + iw;
     const size_t output_index = (size_t)oc * out_cstep + (size_t)od * out_h * out_w + (size_t)oh * out_w + ow;
-    top_blob[output_index] = bottom_blob[input_index];
+    output_blob[output_index] = input_blob[input_index];
 }
 
 template<typename Word>
-static int copy_slice(const CudaMat& bottom_blob, CudaMat& top_blob, int dims, int axis, int offset)
+static int copy_slice(const CudaMat& input_blob, CudaMat& output_blob, int dims, int axis, int offset)
 {
-    const size_t total = (size_t)top_blob.w * top_blob.h * top_blob.d * top_blob.c;
+    const size_t total = (size_t)output_blob.w * output_blob.h * output_blob.d * output_blob.c;
     if (total == 0)
         return 0;
 
     const int threads = 256;
     const int blocks = (int)((total + threads - 1) / threads);
 
-    slice_cuda_copy_generic_kernel<<<blocks, threads>>>(
-        static_cast<const Word*>(bottom_blob.gpu_data),
-        static_cast<Word*>(top_blob.gpu_data),
+    slice_copy_generic_kernel<<<blocks, threads>>>(
+        static_cast<const Word*>(input_blob.gpu_data),
+        static_cast<Word*>(output_blob.gpu_data),
         dims,
         axis,
-        bottom_blob.w,
-        bottom_blob.h,
-        bottom_blob.cstep,
-        top_blob.w,
-        top_blob.h,
-        top_blob.d,
-        top_blob.c,
-        top_blob.cstep,
+        input_blob.w,
+        input_blob.h,
+        input_blob.cstep,
+        output_blob.w,
+        output_blob.h,
+        output_blob.d,
+        output_blob.c,
+        output_blob.cstep,
         offset,
         total);
 
     return cudaGetLastError();
 }
 
-int slice_cuda_copy_generic(const CudaMat& bottom_blob, CudaMat& top_blob, int dims, int axis, int offset)
+int slice_cuda_copy_generic(const CudaMat& input_blob, CudaMat& output_blob, int dims, int axis, int offset)
 {
-    return bottom_blob.elemsize == 2u ? copy_slice<unsigned short>(bottom_blob, top_blob, dims, axis, offset)
-                                      : copy_slice<float>(bottom_blob, top_blob, dims, axis, offset);
+    return input_blob.elemsize == 2u ? copy_slice<unsigned short>(input_blob, output_blob, dims, axis, offset)
+                                      : copy_slice<float>(input_blob, output_blob, dims, axis, offset);
 }
 
 } // namespace ncnn

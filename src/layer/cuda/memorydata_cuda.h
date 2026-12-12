@@ -10,7 +10,7 @@
 namespace ncnn {
 
     int memorydata_cuda_upload(const Mat& data, CudaMat& data_gpu);
-    int memorydata_cuda_forward(const CudaMat& data_gpu, CudaMat& output_blob);
+    int memorydata_cuda(const CudaMat& data_gpu, CudaMat& output_blob);
 
     class MemoryData_cuda : public MemoryData
     {
@@ -23,12 +23,17 @@ namespace ncnn {
         int upload_model(const Option& opt) override;
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
         CudaMat data_gpu;
 
     private:
-        enum Storage { Native, Float16, BFloat16 };
+        enum Storage
+        {
+            Native,
+            Float16,
+            BFloat16
+        };
         Storage uploaded_storage;
         bool floating_model;
     };

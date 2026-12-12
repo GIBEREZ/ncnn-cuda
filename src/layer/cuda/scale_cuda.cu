@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int scale_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Scale inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 namespace {
 
 __device__ __forceinline__ float scale_cuda_apply(float value, float scale)
@@ -22,7 +33,7 @@ __device__ __forceinline__ float scale_cuda_apply_bias(float value, float scale,
 }
 
 template<bool HasBias>
-__global__ void scale_cuda_element_vector_kernel(float* data, const float* scale, const float* bias, int size)
+__global__ void scale_element_vector_kernel(float* data, const float* scale, const float* bias, int size)
 {
     const int vector_count = (size + 3) / 4;
     const int vector_stride = blockDim.x * gridDim.x;
@@ -65,7 +76,7 @@ __global__ void scale_cuda_element_vector_kernel(float* data, const float* scale
 }
 
 template<bool HasBias>
-__global__ void scale_cuda_element_scalar_kernel(float* data, const float* scale, const float* bias, int size)
+__global__ void scale_element_scalar_kernel(float* data, const float* scale, const float* bias, int size)
 {
     const int index_stride = blockDim.x * gridDim.x;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < size; index += index_stride)
@@ -78,7 +89,7 @@ __global__ void scale_cuda_element_scalar_kernel(float* data, const float* scale
 }
 
 template<bool HasBias>
-__global__ void scale_cuda_segment_vector_kernel(float* data, const float* scale, const float* bias,
+__global__ void scale_segment_vector_kernel(float* data, const float* scale, const float* bias,
                                                   int segment_size, size_t segment_stride, int blocks_per_segment)
 {
     const int segment = blockIdx.x / blocks_per_segment;
@@ -126,7 +137,7 @@ __global__ void scale_cuda_segment_vector_kernel(float* data, const float* scale
 }
 
 template<bool HasBias>
-__global__ void scale_cuda_segment_scalar_kernel(float* data, const float* scale, const float* bias,
+__global__ void scale_segment_scalar_kernel(float* data, const float* scale, const float* bias,
                                                   int segment_size, size_t segment_stride, int blocks_per_segment)
 {
     const int segment = blockIdx.x / blocks_per_segment;
@@ -156,11 +167,11 @@ int scale_cuda_launch_element(float* data, const float* scale, const float* bias
     const int grid_size = (work_size + block_size - 1) / block_size;
 
     if (vector_safe)
-        scale_cuda_element_vector_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
+        scale_element_vector_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
     else
-        scale_cuda_element_scalar_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
+        scale_element_scalar_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return scale_check_launch();
 }
 
 template<bool HasBias>
@@ -183,11 +194,11 @@ int scale_cuda_launch_segment(float* data, const float* scale, const float* bias
         return -1;
 
     if (vector_safe)
-        scale_cuda_segment_vector_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
+        scale_segment_vector_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
     else
-        scale_cuda_segment_scalar_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
+        scale_segment_scalar_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return scale_check_launch();
 }
 
 template<bool HasBias>
@@ -212,22 +223,22 @@ int scale_cuda_launch(float* data, const float* scale, const float* bias, int di
 
 } // namespace
 
-int scale_cuda(CudaMat& bottom_top_blob, const CudaMat& scale_data, const CudaMat& bias_data)
+int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data)
 {
-    if (bottom_top_blob.empty() || bottom_top_blob.gpu_data == 0 || bottom_top_blob.elemsize != sizeof(float))
+    if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.elemsize != sizeof(float))
         return -100;
-    if (bottom_top_blob.dims < 1 || bottom_top_blob.dims > 4)
+    if (input_blob.dims < 1 || input_blob.dims > 4)
         return -100;
     if (scale_data.empty() || scale_data.gpu_data == 0 || scale_data.elemsize != sizeof(float))
         return -100;
 
     int required_scale_count = 0;
-    if (bottom_top_blob.dims == 1)
-        required_scale_count = bottom_top_blob.w;
-    else if (bottom_top_blob.dims == 2)
-        required_scale_count = bottom_top_blob.h;
+    if (input_blob.dims == 1)
+        required_scale_count = input_blob.w;
+    else if (input_blob.dims == 2)
+        required_scale_count = input_blob.h;
     else
-        required_scale_count = bottom_top_blob.c;
+        required_scale_count = input_blob.c;
 
     if (scale_data.total() < required_scale_count)
         return -100;
@@ -239,20 +250,20 @@ int scale_cuda(CudaMat& bottom_top_blob, const CudaMat& scale_data, const CudaMa
         return -100;
     }
 
-    float* data = static_cast<float*>(bottom_top_blob.gpu_data);
+    float* data = static_cast<float*>(input_blob.gpu_data);
     const float* scale = static_cast<const float*>(scale_data.gpu_data);
     const float* bias = has_bias ? static_cast<const float*>(bias_data.gpu_data) : 0;
 
     if (has_bias)
     {
-        return scale_cuda_launch<true>(data, scale, bias, bottom_top_blob.dims,
-                                       bottom_top_blob.w, bottom_top_blob.h, bottom_top_blob.d, bottom_top_blob.c,
-                                       bottom_top_blob.cstep);
+        return scale_cuda_launch<true>(data, scale, bias, input_blob.dims,
+                                       input_blob.w, input_blob.h, input_blob.d, input_blob.c,
+                                       input_blob.cstep);
     }
 
-    return scale_cuda_launch<false>(data, scale, bias, bottom_top_blob.dims,
-                                    bottom_top_blob.w, bottom_top_blob.h, bottom_top_blob.d, bottom_top_blob.c,
-                                    bottom_top_blob.cstep);
+    return scale_cuda_launch<false>(data, scale, bias, input_blob.dims,
+                                    input_blob.w, input_blob.h, input_blob.d, input_blob.c,
+                                    input_blob.cstep);
 }
 
 } // namespace ncnn

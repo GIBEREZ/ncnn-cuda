@@ -15,8 +15,8 @@ namespace ncnn {
     void* convolution3d_cuda_create_cublas_handle();
     void convolution3d_cuda_destroy_cublas_handle(void* handle);
 
-    int convolution3d_cuda_forward(
-        const CudaMat& bottom_blob,
+    int convolution3d_cuda(
+        const CudaMat& input_blob,
         const CudaMat& weight_blob,
         const CudaMat& bias_blob,
         void* cublas_handle,
@@ -40,7 +40,7 @@ namespace ncnn {
         int bias_term,
         int activation_type,
         const Mat& activation_params,
-        CudaMat& top_blob,
+        CudaMat& output_blob,
         CudaMat& workspace_blob,
         CudaMat& weight_winograd_blob);
 
@@ -55,10 +55,10 @@ namespace ncnn {
         int upload_model(const Option& opt) override;
 
         using Convolution3D::forward;
-        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
     private:
-        int forward16(const CudaMat& in, CudaMat& out, const Option& opt) const;
+        int convolution3d_cuda_16bit(const CudaMat& in, CudaMat& out, const Option& opt) const;
         CudaMat weight_blob;
         CudaMat bias_blob;
         mutable CudaMat weight_fp16, weight_bf16, columns16, sums16;

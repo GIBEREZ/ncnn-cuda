@@ -16,8 +16,9 @@ namespace ncnn {
     public:
         Concat_cuda();
         int load_param(const ParamDict& pd) override;
+
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
         int axis;
     };

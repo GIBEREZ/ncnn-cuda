@@ -10,39 +10,39 @@
 
 namespace ncnn {
 
-int convolutiondepthwise1d_cuda_forward(
-    const CudaMat& bottom_blob,
-    const CudaMat& weight_blob,
-    const CudaMat& bias_blob,
-    int num_output,
-    int kernel_w,
-    int stride_w,
-    int dilation_w,
-    int pad_left,
-    int pad_right,
-    float pad_value,
-    int bias_term,
-    int group,
-    int activation_type,
-    const Mat& activation_params,
-    CudaMat& top_blob);
+    int convolutiondepthwise1d_cuda(
+        const CudaMat& input_blob,
+        const CudaMat& weight_blob,
+        const CudaMat& bias_blob,
+        int num_output,
+        int kernel_w,
+        int stride_w,
+        int dilation_w,
+        int pad_left,
+        int pad_right,
+        float pad_value,
+        int bias_term,
+        int group,
+        int activation_type,
+        const Mat& activation_params,
+        CudaMat& output_blob);
 
-class ConvolutionDepthWise1D_cuda : public ConvolutionDepthWise1D
-{
-public:
-    ConvolutionDepthWise1D_cuda();
+    class ConvolutionDepthWise1D_cuda : public ConvolutionDepthWise1D
+    {
+    public:
+        ConvolutionDepthWise1D_cuda();
 
-    int load_param(const ParamDict& pd) override;
-    int load_model(const ModelBin& mb) override;
+        int load_param(const ParamDict& pd) override;
+        int load_model(const ModelBin& mb) override;
 
-    using ConvolutionDepthWise1D::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        using ConvolutionDepthWise1D::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
-private:
-    CudaMat weight_blob;
-    CudaMat bias_blob;
-};
+    private:
+        CudaMat weight_blob;
+        CudaMat bias_blob;
+    };
 
 } // namespace ncnn
 

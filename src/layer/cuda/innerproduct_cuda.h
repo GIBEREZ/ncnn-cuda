@@ -8,6 +8,7 @@
 
 #if NCNN_CUDA
 namespace ncnn {
+
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
                           int num_input, int activation_type, float param0, float param1);
 
@@ -41,6 +42,7 @@ namespace ncnn {
         int activation_type;
         Mat activation_params;
     };
+
 } // namespace ncnn
 #endif // NCNN_CUDA
 

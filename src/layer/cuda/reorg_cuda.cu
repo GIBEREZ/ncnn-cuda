@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+    static int reorg_check_launch()
+    {
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Reorg forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
     namespace {
 
         template<int STRIDE, int MODE>
@@ -175,40 +186,40 @@ namespace ncnn {
                 bottom[(size_t)q * in_cstep + (size_t)in_y * in_w + in_x];
         }
 
-        static int reorg_launch_generic(const CudaMat& bottom_blob, CudaMat& top_blob, int stride, int mode)
+        static int reorg_launch_generic(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
         {
-            const size_t total = (size_t)top_blob.w * top_blob.h * top_blob.c;
+            const size_t total = (size_t)output_blob.w * output_blob.h * output_blob.c;
             const int threads = 256;
             const int blocks = (int)((total + threads - 1) / threads);
             reorg_generic_kernel<<<blocks, threads>>>(
-                static_cast<const float*>(bottom_blob.gpu_data),
-                static_cast<float*>(top_blob.gpu_data),
-                bottom_blob.w,
-                top_blob.w,
-                top_blob.h,
-                bottom_blob.c,
+                static_cast<const float*>(input_blob.gpu_data),
+                static_cast<float*>(output_blob.gpu_data),
+                input_blob.w,
+                output_blob.w,
+                output_blob.h,
+                input_blob.c,
                 stride,
                 mode,
-                bottom_blob.cstep,
-                top_blob.cstep,
+                input_blob.cstep,
+                output_blob.cstep,
                 total);
-            return cudaGetLastError() == cudaSuccess ? 0 : -1;
+            return reorg_check_launch();
         }
 
     } // namespace
 
-    int reorg_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int stride, int mode)
+    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
     {
-        const float* bottom = static_cast<const float*>(bottom_blob.gpu_data);
-        float* top = static_cast<float*>(top_blob.gpu_data);
+        const float* bottom = static_cast<const float*>(input_blob.gpu_data);
+        float* top = static_cast<float*>(output_blob.gpu_data);
 
         if (stride == 1)
         {
-            const size_t bytes = (size_t)top_blob.c * top_blob.cstep * sizeof(float);
+            const size_t bytes = (size_t)output_blob.c * output_blob.cstep * sizeof(float);
             const cudaError_t err = cudaMemcpyAsync(top, bottom, bytes, cudaMemcpyDeviceToDevice, 0);
             if (err != cudaSuccess)
             {
-                NCNN_LOGE("  *  Reorg forward error: CUDA device copy failed: %s", cudaGetErrorString(err));
+                NCNN_LOGE("  *  CUDA Reorg forward failed  CUDA device copy failed: %s", cudaGetErrorString(err));
                 return -1;
             }
             return 0;
@@ -218,48 +229,46 @@ namespace ncnn {
         int ret = 0;
         if (stride == 2)
         {
-            const int chunks = (top_blob.w + 1) / 2;
-            const size_t total = (size_t)bottom_blob.c * top_blob.h * chunks;
+            const int chunks = (output_blob.w + 1) / 2;
+            const size_t total = (size_t)input_blob.c * output_blob.h * chunks;
             const int blocks = (int)((total + threads - 1) / threads);
             if (mode == 0)
             {
                 reorg_stride2_kernel<0><<<blocks, threads>>>(
-                    bottom, top, bottom_blob.w, top_blob.w, top_blob.h, bottom_blob.c,
-                    bottom_blob.cstep, top_blob.cstep, total);
+                    bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
+                    input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
                 reorg_stride2_kernel<1><<<blocks, threads>>>(
-                    bottom, top, bottom_blob.w, top_blob.w, top_blob.h, bottom_blob.c,
-                    bottom_blob.cstep, top_blob.cstep, total);
+                    bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
+                    input_blob.cstep, output_blob.cstep, total);
             }
-            ret = cudaGetLastError() == cudaSuccess ? 0 : -1;
+            ret = reorg_check_launch();
         }
         else if (stride == 4)
         {
-            const size_t total = (size_t)bottom_blob.c * top_blob.h * top_blob.w;
+            const size_t total = (size_t)input_blob.c * output_blob.h * output_blob.w;
             const int blocks = (int)((total + threads - 1) / threads);
             if (mode == 0)
             {
                 reorg_stride4_kernel<0><<<blocks, threads>>>(
-                    bottom, top, bottom_blob.w, top_blob.w, top_blob.h, bottom_blob.c,
-                    bottom_blob.cstep, top_blob.cstep, total);
+                    bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
+                    input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
                 reorg_stride4_kernel<1><<<blocks, threads>>>(
-                    bottom, top, bottom_blob.w, top_blob.w, top_blob.h, bottom_blob.c,
-                    bottom_blob.cstep, top_blob.cstep, total);
+                    bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
+                    input_blob.cstep, output_blob.cstep, total);
             }
-            ret = cudaGetLastError() == cudaSuccess ? 0 : -1;
+            ret = reorg_check_launch();
         }
         else
         {
-            ret = reorg_launch_generic(bottom_blob, top_blob, stride, mode);
+            ret = reorg_launch_generic(input_blob, output_blob, stride, mode);
         }
 
-        if (ret != 0)
-            NCNN_LOGE("  *  Reorg forward error: CUDA kernel launch failed");
 
         return ret;
     }

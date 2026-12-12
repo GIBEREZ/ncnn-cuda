@@ -11,6 +11,17 @@
 
 namespace ncnn {
 
+static int softmax_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Softmax %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 namespace {
 
 struct SoftmaxParams
@@ -374,7 +385,7 @@ static int launch_softmax(const float* input, float* output, const SoftmaxParams
         softmax_block_kernel<1024><<<p.num_groups, 1024>>>(input, output, p);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return softmax_check_launch(input == output ? "inplace" : "forward");
 }
 
 } // namespace

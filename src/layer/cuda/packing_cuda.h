@@ -6,21 +6,25 @@
 
 #include "packing.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
 
-int packing_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int out_elempack, bool use_padding);
+    int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int out_elempack, bool use_padding);
 
-class Packing_cuda : public Packing
-{
-public:
-    Packing_cuda();
+    class Packing_cuda : public Packing
+    {
+    public:
+        Packing_cuda();
 
-    int load_param(const ParamDict& pd) override;
+        int load_param(const ParamDict& pd) override;
 
-    using Packing::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-};
+        using Packing::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA
 
 #endif // NCNN_PACKING_CUDA_H

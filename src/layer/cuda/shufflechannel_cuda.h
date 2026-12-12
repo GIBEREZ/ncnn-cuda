@@ -10,16 +10,16 @@
 
 namespace ncnn {
 
-int shufflechannel_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int group, int reverse);
+    int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse);
 
-class ShuffleChannel_cuda : public ShuffleChannel
-{
-public:
-    ShuffleChannel_cuda();
+    class ShuffleChannel_cuda : public ShuffleChannel
+    {
+    public:
+        ShuffleChannel_cuda();
 
-    using ShuffleChannel::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-};
+        using ShuffleChannel::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

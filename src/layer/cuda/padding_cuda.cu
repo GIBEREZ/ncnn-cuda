@@ -112,7 +112,7 @@ static void launch_padding(const CudaMat& input_blob, CudaMat& output_blob, int 
         padding_kernel<T, P, 2><<<blocks, threads>>>(input, output, in, out, left, top, pad_depth, pad_channels, T(), 0);
 }
 
-void padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
+int padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
                   int type, float value, unsigned short value16, const void* per_channel_values)
 {
     if (input_blob.elemsize == sizeof(float))
@@ -121,6 +121,7 @@ void padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int
         launch_padding<unsigned short>(input_blob, output_blob, left, top, front, type, value16, static_cast<const unsigned short*>(per_channel_values));
     else
         launch_padding<signed char>(input_blob, output_blob, left, top, front, type, value, static_cast<const float*>(per_channel_values));
+    return static_cast<int>(cudaGetLastError());
 }
 
 } // namespace ncnn

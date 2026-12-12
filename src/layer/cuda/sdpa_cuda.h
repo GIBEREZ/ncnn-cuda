@@ -12,28 +12,28 @@
 
 namespace ncnn {
 
-void sdpa_cuda_destroy_cublas(void* cublas_handle);
+    void sdpa_cuda_destroy_cublas(void* cublas_handle);
 
-class SDPA_cuda : public SDPA
-{
-public:
-    SDPA_cuda();
-    ~SDPA_cuda() override;
+    class SDPA_cuda : public SDPA
+    {
+    public:
+        SDPA_cuda();
+        ~SDPA_cuda() override;
 
-    int load_param(const ParamDict& pd) override;
+        int load_param(const ParamDict& pd) override;
 
-    using SDPA::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        using SDPA::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
-private:
-    int forward_cuda(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
-    static int create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cache, int new_seqlen,
-                                         int num_kv_heads, int head_dim, size_t elemsize, const Option& opt);
+    private:
+        int sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const;
+        static int create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cache, int new_seqlen,
+                                             int num_kv_heads, int head_dim, size_t elemsize, const Option& opt);
 
-    mutable std::mutex submission_mutex;
-    mutable CudaMat workspace_cuda;
-    mutable void* cublas_handle_cuda;
-};
+        mutable std::mutex submission_mutex;
+        mutable CudaMat workspace_cuda;
+        mutable void* cublas_handle_cuda;
+    };
 
 } // namespace ncnn
 

@@ -11,50 +11,50 @@
 
 namespace ncnn {
 
-Flatten_cuda::Flatten_cuda()
-{
-    one_blob_only = true;
-    support_inplace = false;
-    support_cuda = true;
-}
+    Flatten_cuda::Flatten_cuda()
+    {
+        one_blob_only = true;
+        support_inplace = false;
+        support_cuda = true;
+    }
 
-int Flatten_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& /*opt*/) const
-{
+    int Flatten_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    {
 #if NCNN_FLATTEN_CUDA_DEBUG
-    NCNN_LOGE("  *  Running CUDA Flatten forward  dims=%d", bottom_blob.dims);
+        NCNN_LOGE("  *  Running CUDA Flatten forward  dims=%d", input_blob.dims);
 #endif
 
-    if (bottom_blob.empty() || bottom_blob.gpu_data == nullptr)
-    {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  input blob is empty");
-        return -100;
-    }
+        if (input_blob.empty() || input_blob.gpu_data == nullptr)
+        {
+            NCNN_LOGE("  *  CUDA Flatten forward failed  input blob is empty");
+            return -100;
+        }
 
-    const int ret = flatten_cuda(bottom_blob, top_blob);
-    if (ret == -100)
-    {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  output allocation failed");
-        return ret;
-    }
-    if (ret != 0)
-    {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  ret=%d", ret);
-        return ret;
-    }
+        const int ret = flatten_cuda(input_blob, output_blob);
+        if (ret == -100)
+        {
+            NCNN_LOGE("  *  CUDA Flatten forward failed  output allocation failed");
+            return ret;
+        }
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Flatten forward failed  ret=%d", ret);
+            return ret;
+        }
 
-    if (top_blob.empty() || top_blob.gpu_data == nullptr)
-    {
-        NCNN_LOGE("  *  CUDA Flatten forward failed  output blob is empty");
-        return -100;
-    }
+        if (output_blob.empty() || output_blob.gpu_data == nullptr)
+        {
+            NCNN_LOGE("  *  CUDA Flatten forward failed  output blob is empty");
+            return -100;
+        }
 
 #if NCNN_FLATTEN_CUDA_DEBUG
-    NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
-    NCNN_LOGE("  *  CUDA Flatten forward done");
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Flatten forward done");
 #endif
 
-    return 0;
-}
+        return 0;
+    }
 
 } // namespace ncnn
 

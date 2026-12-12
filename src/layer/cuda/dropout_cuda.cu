@@ -9,7 +9,18 @@
 
 namespace ncnn {
 
-    __global__ void dropout_cuda_kernel(const float* input, float* output, int size, float scale)
+    static int dropout_check_launch(const char* path)
+    {
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Dropout %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    __global__ void dropout_kernel(const float* input, float* output, int size, float scale)
     {
         const int vector_index = blockIdx.x * blockDim.x + threadIdx.x;
         const int index = vector_index * 4;
@@ -43,9 +54,9 @@ namespace ncnn {
         const int vector_count = (size + 3) / 4;
         const int grid_size = (vector_count + block_size - 1) / block_size;
 
-        dropout_cuda_kernel<<<grid_size, block_size>>>(input, output, size, scale);
+        dropout_kernel<<<grid_size, block_size>>>(input, output, size, scale);
 
-        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        return dropout_check_launch(input == output ? "inplace" : "forward");
     }
 
     int dropout_cuda(const CudaMat& input_blob, CudaMat& output_blob, float scale)

@@ -23,6 +23,7 @@
 #undef PERF_SUITE
 
 namespace {
+using layer_perf::PrecisionInfo;
 using layer_perf::Status;
 using layer_perf::Timing;
 
@@ -42,7 +43,8 @@ const std::vector<Suite> suites = {
 
 struct CaseResult
 {
-    std::string layer, description, storage;
+    std::string layer, description;
+    const PrecisionInfo& info;
     int input_pack;
     layer_perf::Precision precision;
     Timing cpu, cuda, vulkan, cuda_repeat;
@@ -119,7 +121,9 @@ void print_details(const CaseResult& c)
 {
     const std::string label = c.layer + " pack" + std::to_string(c.input_pack) + " " + layer_perf::precision_name(c.precision);
     std::string parameters = c.description;
-    if (c.storage != layer_perf::precision_name(c.precision)) parameters += " storage=" + c.storage;
+    parameters += " storage=" + c.info.storage;
+    parameters += std::string(" operation=") + c.info.operation + " accumulation=" + c.info.accumulation;
+    if (!c.info.model.empty()) parameters += " " + c.info.model;
     if (c.cpu.status == Status::failed || c.cpu.status == Status::skipped) parameters += " CPU: " + std::string(c.cpu.reason);
     if (c.cuda.reason) parameters += " CUDA: " + std::string(c.cuda.reason);
     if (c.vulkan.reason) parameters += " Vulkan: " + std::string(c.vulkan.reason);
@@ -243,8 +247,8 @@ int for_precisions(const bool enabled[4], void (*run_cases)())
     return output.failures == failures ? 0 : 1;
 }
 
-void record_case(const char* layer, const char* description, int input_pack, const char* storage, const char* operation,
-                 const char* accumulation, Timing cpu, Timing cuda, Timing vulkan, Timing cuda_repeat)
+void record_case(const char* layer, const char* description, int input_pack, const PrecisionInfo& info,
+                 Timing cpu, Timing cuda, Timing vulkan, Timing cuda_repeat)
 {
     const bool failed = cpu.status == Status::failed || cuda.status == Status::failed || vulkan.status == Status::failed ||
                         cuda_repeat.status == Status::failed;
@@ -257,10 +261,14 @@ void record_case(const char* layer, const char* description, int input_pack, con
                      vulkan.reason ? vulkan.reason : "PASS");
     }
 
+    // CPU or Vulkan failures do not change a validated CUDA precision.
+    const bool cuda_ok = measured.status == Status::passed;
+    const PrecisionInfo unverified{info.storage};
+    const PrecisionInfo& reported = cuda_ok ? info : unverified;
     ++output.row;
     if (output.details)
     {
-        print_details({layer, description, storage, input_pack, precision, cpu, cuda, vulkan, cuda_repeat});
+        print_details({layer, description, reported, input_pack, precision, cpu, cuda, vulkan, cuda_repeat});
     }
     else
     {
@@ -268,13 +276,15 @@ void record_case(const char* layer, const char* description, int input_pack, con
         if (output.suite.substr(0, 5) != "cuda." && output.suite.find('_') != std::string_view::npos)
             label += " (" + std::string(output.suite) + ")";
         if (vulkan.status == Status::skipped) label += " (Vulkan skipped)";
-        const bool cuda_ok = measured.status == Status::passed;
+        std::string parameters(description);
+        if (!reported.model.empty()) parameters += " " + reported.model;
         const bool vk_ok = vulkan.status == Status::passed;
         const bool paired = !failed && vk_ok && cuda_repeat.status == Status::passed && cuda_repeat.ms > 0;
         print_row(std::to_string(output.row).c_str(), label.c_str(), failed ? "FAIL" : cuda_ok ? "PASS" : "FALL",
-                  storage, operation, accumulation, timing_value(cpu).c_str(), timing_value(vulkan).c_str(),
+                  reported.storage.c_str(), reported.operation, reported.accumulation,
+                  timing_value(cpu).c_str(), timing_value(vulkan).c_str(),
                   timing_value(measured).c_str(), paired ? number(vulkan.ms / cuda_repeat.ms, true).c_str() : "-",
-                  description);
+                  parameters.c_str());
     }
     std::fflush(stdout);
     // Preserve numbering even if a later case terminates the worker.
@@ -374,6 +384,7 @@ int main(int argc, char** argv)
     if (details)
         std::fprintf(stdout, "%s\nTimes in ms. Speedup = Vulkan AVG / CUDA FINAL. CUDA FINAL repeats the same implementation. CPU AVG times the CPU reference.\n", rule.c_str());
     else std::fputs("Times in ms. Speedup = VulkanTime / CUDATime.\n", stdout);
+    std::fputs("CUDA precision: Storage = input/output (requested if CUDA did not pass). Operation and Accumulation: N/A = not applicable, - = unverified.\n", stdout);
     std::fflush(stdout);
     for (const auto& message : diagnostics) std::fprintf(stderr, "%s\n", message.c_str());
     if (ok) std::filesystem::remove(dir, ec);

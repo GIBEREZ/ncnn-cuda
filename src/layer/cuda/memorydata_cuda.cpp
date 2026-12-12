@@ -88,32 +88,32 @@ namespace ncnn {
         return 0;
     }
 
-    int MemoryData_cuda::forward(const std::vector<CudaMat>& /*bottom_blobs*/, std::vector<CudaMat>& top_blobs, const Option& /*opt*/) const
+    int MemoryData_cuda::forward(const std::vector<CudaMat>& /*input_blobs*/, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
     {
-        if (top_blobs.empty())
-        {
-            NCNN_LOGE("  *  CUDA MemoryData forward failed output_blob is missing");
-            return -100;
-        }
-        if (data_gpu.empty() || data_gpu.gpu_data == 0)
-        {
-            NCNN_LOGE("  *  CUDA MemoryData forward failed data_gpu is empty");
-            return -100;
-        }
-
 #ifndef NDEBUG
         NCNN_LOGE("  *  Running CUDA MemoryData forward  w=%d,h=%d,d=%d,c=%d,dims=%d load_type=%d", data_gpu.w, data_gpu.h, data_gpu.d, data_gpu.c, data_gpu.dims, load_type);
 #endif
 
-        int ret = memorydata_cuda_forward(data_gpu, top_blobs[0]);
+        if (output_blobs.empty())
+        {
+            NCNN_LOGE("  *  CUDA MemoryData forward failed  output_blob is missing");
+            return -100;
+        }
+        if (data_gpu.empty() || data_gpu.gpu_data == 0)
+        {
+            NCNN_LOGE("  *  CUDA MemoryData forward failed  data_gpu is empty");
+            return -100;
+        }
+
+        int ret = memorydata_cuda(data_gpu, output_blobs[0]);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA MemoryData forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA MemoryData forward failed  ret=%d", ret);
             return ret;
         }
 
 #ifndef NDEBUG
-        const CudaMat& output_blob = top_blobs[0];
+        const CudaMat& output_blob = output_blobs[0];
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA MemoryData forward done");
 #endif

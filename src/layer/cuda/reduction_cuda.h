@@ -15,11 +15,10 @@ namespace ncnn {
         Reduction_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
     private:
-        int forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const;
-
+        int reduction_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
     };
 
 } // namespace ncnn

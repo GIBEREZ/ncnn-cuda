@@ -21,15 +21,16 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
         int upload_model(const Option& opt) override;
+
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& inputs, std::vector<CudaMat>& outputs, const Option& opt) const override;
-        int forward16(const CudaMat& in, const CudaMat& weights, const CudaMat& bias, CudaMat& out, const Option& opt) const;
-        int forward_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, const Option& opt) const;
-        int Convolution_cuda_forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int convolution_cuda_16bit(const CudaMat& in, const CudaMat& weights, const CudaMat& bias, CudaMat& out, const Option& opt) const;
+        int convolution_cuda_dynamic(const std::vector<CudaMat>& input_blobs, CudaMat& output, const Option& opt) const;
+        int convolution_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
 
 #if NCNN_INT8
-        int forward_int8(const CudaMat& input, CudaMat& output, const Option& opt) const;
+        int convolution_cuda_int8(const CudaMat& input, CudaMat& output, const Option& opt) const;
 #endif
 
     public:

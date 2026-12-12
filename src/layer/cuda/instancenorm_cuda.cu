@@ -3,6 +3,8 @@
 
 #include "instancenorm_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
 
 static __device__ float instancenorm_warp_sum(float sum)
@@ -71,32 +73,35 @@ __global__ void instancenorm_kernel(const float* input, float* output, size_t cs
         outptr[i] = __fadd_rn(__fmul_rn(ptr[i], a), b);
 }
 
-int InstanceNorm_cuda::forward_cuda(const CudaMat& bottom_blob, CudaMat& top_blob) const
+int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob) const
 {
-    if (!bottom_blob.gpu_data || bottom_blob.empty() || bottom_blob.elemsize != sizeof(float))
+    if (!input_blob.gpu_data || input_blob.empty() || input_blob.elemsize != sizeof(float))
         return -1;
-    if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data || bottom_blob.c > channels))
+    if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data || input_blob.c > channels))
         return -1;
 
-    const float* input = static_cast<const float*>(bottom_blob.gpu_data);
-    float* output = static_cast<float*>(top_blob.gpu_data);
+    const float* input = static_cast<const float*>(input_blob.gpu_data);
+    float* output = static_cast<float*>(output_blob.gpu_data);
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
-    const int size = bottom_blob.w * bottom_blob.h * bottom_blob.d;
-    const int channels = bottom_blob.c;
-    const size_t cstep = bottom_blob.cstep;
+    const int size = input_blob.w * input_blob.h * input_blob.d;
+    const int channels = input_blob.c;
+    const size_t cstep = input_blob.cstep;
 
     if (size <= 128)
         instancenorm_kernel<32><<<channels, 32>>>(input, output, cstep, size, eps, gamma, beta);
     else
         instancenorm_kernel<128><<<channels, 128>>>(input, output, cstep, size, eps, gamma, beta);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
-}
-
-int InstanceNorm_cuda::forward_inplace(CudaMat& bottom_top_blob, const Option& /*opt*/) const
-{
-    return forward_cuda(bottom_top_blob, bottom_top_blob);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA InstanceNorm %s failed  kernel launch failed  %s", &input_blob == &output_blob ? "inplace" : "forward", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

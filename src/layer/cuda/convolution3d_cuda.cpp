@@ -53,7 +53,7 @@ namespace ncnn {
 
         if (weight_data.elemsize != sizeof(float) || (bias_term && bias_data.elemsize != sizeof(float)))
         {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed: only FP32 weights are supported");
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  only FP32 weights are supported");
             return -100;
         }
 
@@ -66,7 +66,7 @@ namespace ncnn {
         weight_blob = CudaMat(weights);
         if (!weight_blob.gpu_data)
         {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed: weight upload returned empty");
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  weight upload returned empty");
             return -100;
         }
 
@@ -79,7 +79,7 @@ namespace ncnn {
             bias_blob = CudaMat(bias);
             if (!bias_blob.gpu_data)
             {
-                NCNN_LOGE("  *  CUDA Convolution3D forward failed: bias upload returned empty");
+                NCNN_LOGE("  *  CUDA Convolution3D forward failed  bias upload returned empty");
                 return -100;
             }
         }
@@ -91,7 +91,7 @@ namespace ncnn {
             cublas_handle = convolution3d_cuda_create_cublas_handle();
         if (!cublas_handle)
         {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed: cannot create cuBLAS handle");
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  cannot create cuBLAS handle");
             return -1;
         }
 
@@ -104,7 +104,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Convolution3D_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const
+    int Convolution3D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         const bool debug = convolution3d_cuda_debug_enabled();
         if (debug)
@@ -120,38 +120,11 @@ namespace ncnn {
 
         // Keep each scratch-buffer producer and consumer together on the legacy stream.
         std::lock_guard<std::mutex> lock(submission_mutex);
-        const int ret = bottom_blob.elemsize == 2u ? forward16(bottom_blob, top_blob, opt) : convolution3d_cuda_forward(
-                              bottom_blob,
-                              weight_blob,
-                              bias_blob,
-                              cublas_handle,
-                              num_output,
-                              kernel_w,
-                              kernel_h,
-                              kernel_d,
-                              dilation_w,
-                              dilation_h,
-                              dilation_d,
-                              stride_w,
-                              stride_h,
-                              stride_d,
-                              pad_left,
-                              pad_right,
-                              pad_top,
-                              pad_bottom,
-                              pad_front,
-                              pad_behind,
-                              pad_value,
-                              bias_term,
-                              activation_type,
-                              activation_params,
-                              top_blob,
-                              workspace_blob,
-                              weight_winograd_blob);
+        const int ret = input_blob.elemsize == 2u ? convolution3d_cuda_16bit(input_blob, output_blob, opt) : convolution3d_cuda(input_blob, weight_blob, bias_blob, cublas_handle, num_output, kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d, stride_w, stride_h, stride_d, pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_behind, pad_value, bias_term, activation_type, activation_params, output_blob, workspace_blob, weight_winograd_blob);
 
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  ret=%d", ret);
             return ret;
         }
 
@@ -159,7 +132,7 @@ namespace ncnn {
         {
             NCNN_LOGE(
                 "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
+                output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
             NCNN_LOGE("  *  CUDA Convolution3D forward done");
         }
 

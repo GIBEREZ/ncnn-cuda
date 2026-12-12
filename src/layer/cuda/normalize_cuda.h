@@ -1,30 +1,34 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
 
-#ifndef LAYER_NORMALIZE_CUDA_H
-#define LAYER_NORMALIZE_CUDA_H
+#ifndef NCNN_NORMALIZE_CUDA_H
+#define NCNN_NORMALIZE_CUDA_H
 
 #include "normalize.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
 
-class Normalize_cuda : public Normalize
-{
-public:
-    Normalize_cuda();
+    class Normalize_cuda : public Normalize
+    {
+    public:
+        Normalize_cuda();
 
-    int load_model(const ModelBin& mb) override;
+        int load_model(const ModelBin& mb) override;
 
-    using Normalize::forward_inplace;
-    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+        using Normalize::forward_inplace;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
-private:
-    int forward_cuda(CudaMat& bottom_top_blob) const;
+    private:
+        int normalize_cuda_inplace(CudaMat& input_blob) const;
 
-    CudaMat scale_data_cuda;
-    mutable CudaMat coeff_cuda;
-};
+        CudaMat scale_data_cuda;
+        mutable CudaMat coeff_cuda;
+    };
 
 } // namespace ncnn
 
-#endif // LAYER_NORMALIZE_CUDA_H
+#endif // NCNN_CUDA
+
+#endif // NCNN_NORMALIZE_CUDA_H

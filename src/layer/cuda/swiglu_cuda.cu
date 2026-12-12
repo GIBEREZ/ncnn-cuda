@@ -73,7 +73,7 @@ static __global__ void swiglu_channel_kernel(const float* __restrict__ gate, con
     }
 }
 
-int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& top_blob, float sigmoid_scale, float up_offset, float activation_limit)
+int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit)
 {
     const int channel_size = gate.w * gate.h * gate.d;
     if (channel_size <= 0 || gate.c <= 0 || gate.cstep < (size_t)channel_size)
@@ -83,7 +83,7 @@ int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& top_blob, float
     const float mlimit = -climit;
     const float* gate_ptr = static_cast<const float*>(gate.gpu_data);
     const float* up_ptr = static_cast<const float*>(up.gpu_data);
-    float* output_ptr = static_cast<float*>(top_blob.gpu_data);
+    float* output_ptr = static_cast<float*>(output_blob.gpu_data);
 
     const int block_size = 256;
     const int vectors_per_channel = (channel_size + 3) / 4;
@@ -112,7 +112,7 @@ int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& top_blob, float
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA SwiGLU forward failed: kernel launch error %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA SwiGLU forward failed  kernel launch error %s", cudaGetErrorString(err));
         return -1;
     }
 

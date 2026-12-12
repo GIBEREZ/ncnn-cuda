@@ -13,7 +13,7 @@ namespace ncnn {
     {
         if (status == cudaSuccess)
             return 0;
-        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: %s: %s", operation, cudaGetErrorString(status));
+        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  %s: %s", operation, cudaGetErrorString(status));
         return -1;
     }
 
@@ -21,7 +21,7 @@ namespace ncnn {
     {
         if (status == CUBLAS_STATUS_SUCCESS)
             return 0;
-        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed: %s: cuBLAS status %d", operation, (int)status);
+        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  %s: cuBLAS status %d", operation, (int)status);
         return -1;
     }
 
@@ -89,7 +89,7 @@ namespace ncnn {
         return C[0];
     }
 
-    static __global__ void gemm_cuda_small(const float* A, const float* B, const float* C, float* output,
+    static __global__ void gemm_small_kernel(const float* A, const float* B, const float* C, float* output,
                                           int total, int width, int N, int K, int a_row, int a_inner,
                                           int b_col, int b_inner, int out_stride, bool trans_output,
                                           int broadcast, float alpha, float beta)
@@ -111,7 +111,7 @@ namespace ncnn {
         output[(size_t)row * out_stride + col] = alpha * sum;
     }
 
-    static __global__ void gemm_cuda_epilogue(const float* C, float* output, int total, int width, int N,
+    static __global__ void gemm_epilogue_kernel(const float* C, float* output, int total, int width, int N,
                                               int stride, bool trans_output, int broadcast, float alpha, float beta)
     {
         const int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -144,7 +144,7 @@ namespace ncnn {
         {
             const unsigned int threads = 128;
             const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
-            gemm_cuda_small<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            gemm_small_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
                 static_cast<const float*>(A.gpu_data), static_cast<const float*>(B.gpu_data),
                 static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data),
                 total, output.w, N, K, transA ? 1 : stride_A, transA ? stride_A : 1,
@@ -184,7 +184,7 @@ namespace ncnn {
         {
             const unsigned int threads = 256;
             const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
-            gemm_cuda_epilogue<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            gemm_epilogue_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
                 static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data), total, output.w, N,
                 stride_out, trans_output, broadcast_type_C, alpha, beta);
             return gemm_cuda_check(cudaGetLastError(), "launch GEMM epilogue");

@@ -49,14 +49,14 @@ int memorydata_cuda_upload(const Mat& data, CudaMat& data_gpu)
 }
 
 // Small constants fit in a few thread blocks. Keep these copies on the compute stream.
-static __global__ void memorydata_copy_small(const uint4* src, uint4* dst, unsigned count)
+static __global__ void memorydata_copy_small_kernel(const uint4* src, uint4* dst, unsigned count)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count)
         dst[i] = src[i];
 }
 
-int memorydata_cuda_forward(const CudaMat& data_gpu, CudaMat& output_blob)
+int memorydata_cuda(const CudaMat& data_gpu, CudaMat& output_blob)
 {
     if (data_gpu.empty() || data_gpu.gpu_data == 0)
     {
@@ -84,7 +84,7 @@ int memorydata_cuda_forward(const CudaMat& data_gpu, CudaMat& output_blob)
         && ((reinterpret_cast<uintptr_t>(output_blob.gpu_data) | reinterpret_cast<uintptr_t>(data_gpu.gpu_data)) % alignof(uint4)) == 0)
     {
         const unsigned count = (unsigned)(bytes / sizeof(uint4));
-        memorydata_copy_small<<<(count + 127) / 128, 128>>>((const uint4*)data_gpu.gpu_data, (uint4*)output_blob.gpu_data, count);
+        memorydata_copy_small_kernel<<<(count + 127) / 128, 128>>>((const uint4*)data_gpu.gpu_data, (uint4*)output_blob.gpu_data, count);
         err = cudaGetLastError();
     }
     else

@@ -12,6 +12,7 @@
 #endif
 
 namespace ncnn {
+
     InnerProduct_cuda::InnerProduct_cuda()
     {
         one_blob_only = true;
@@ -201,6 +202,7 @@ namespace ncnn {
 #endif
         return 0;
     }
+
 } // namespace ncnn
 
 #endif // NCNN_CUDA

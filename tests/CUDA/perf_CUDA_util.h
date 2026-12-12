@@ -24,6 +24,17 @@ struct Timing
 };
 
 #if NCNN_CUDA
+// Storage describes the activation types (requested types when CUDA did not run).
+// Only a validated CUDA path supplies operation and accumulation. N/A means the
+// path has no such computation; "-" means the precision was not established.
+struct PrecisionInfo
+{
+    std::string storage;
+    const char* operation = "-";
+    const char* accumulation = "-";
+    std::string model = {};
+};
+
 long long run_suite_process(const char* executable, const char* suite, const std::string& directory, int first_row, bool details, unsigned precision_mask);
 
 const char* precision_name(Precision precision);
@@ -33,8 +44,8 @@ const bool* enabled_precisions();
 void select_precision(Precision precision);
 int for_precisions(const bool enabled[4], void (*cases)());
 
-void record_case(const char* layer, const char* description, int input_pack, const char* storage, const char* operation,
-                 const char* accumulation, Timing cpu, Timing cuda, Timing vulkan, Timing cuda_repeat);
+void record_case(const char* layer, const char* description, int input_pack, const PrecisionInfo& info,
+                 Timing cpu, Timing cuda, Timing vulkan, Timing cuda_repeat);
 #endif
 
 } // namespace layer_perf

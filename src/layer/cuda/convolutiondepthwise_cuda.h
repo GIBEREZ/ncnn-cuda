@@ -12,9 +12,9 @@ namespace ncnn {
 
     int convolutiondepthwise_prepare_weights16(const CudaMat& weights, CudaMat& packed, bool bf16);
 
-    int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& bottom_blob,
-                                 const CudaMat& weights, const CudaMat& bias, const CudaMat& descales,
-                                 CudaMat& top_blob, const Option& opt);
+    int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& input_blob,
+                                  const CudaMat& weights, const CudaMat& bias, const CudaMat& descales,
+                                  CudaMat& output_blob, const Option& opt);
 
     class ConvolutionDepthWise_cuda : public ConvolutionDepthWise
     {
@@ -26,8 +26,8 @@ namespace ncnn {
         int upload_model(const Option& opt) override;
 
         using ConvolutionDepthWise::forward;
-        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
         CudaMat weight_blob;

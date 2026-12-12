@@ -3,131 +3,89 @@
 
 #include "batchnorm_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
-    __global__ void batchnorm_precompute_kernel(float* a, float* b, const float* bias, const float* slope, const float* mean, const float* var, const float eps, const int Number)
+
+    __global__ static void batchnorm_inplace_elements_kernel(float* values, const float* a, const float* b, int count)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement >= Number)
-            return;
-        float4 var4   = *reinterpret_cast<const float4*>(var + idxElement);
-        float4 slope4 = *reinterpret_cast<const float4*>(slope + idxElement);
-        float4 mean4  = *reinterpret_cast<const float4*>(mean + idxElement);
-        float4 bias4  = *reinterpret_cast<const float4*>(bias + idxElement);
-
-        float4 inv_std4 = make_float4(
-            rsqrtf(var4.x + eps),
-            rsqrtf(var4.y + eps),
-            rsqrtf(var4.z + eps),
-            rsqrtf(var4.w + eps)
-        );
-
-        float4 b4 = make_float4(
-            slope4.x * inv_std4.x,
-            slope4.y * inv_std4.y,
-            slope4.z * inv_std4.z,
-            slope4.w * inv_std4.w
-        );
-
-        float4 a4 = make_float4(
-            bias4.x - slope4.x * mean4.x * inv_std4.x,
-            bias4.y - slope4.y * mean4.y * inv_std4.y,
-            bias4.z - slope4.z * mean4.z * inv_std4.z,
-            bias4.w - slope4.w * mean4.w * inv_std4.w
-        );
-
-        *reinterpret_cast<float4*>(a + idxElement) = a4;
-        *reinterpret_cast<float4*>(b + idxElement) = b4;
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index < count)
+            values[index] = b[index] * values[index] + a[index];
     }
 
-    __global__ void batchnorm_kernel(float* input, float* a, float* b, const int Number)
+    __global__ static void batchnorm_inplace_planes_kernel(float* values, const float* a, const float* b,
+            int size, size_t stride, int tiles_per_plane)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement >= Number)
-            return;
-
-        float4 vec_in = *reinterpret_cast<const float4*>(input + idxElement);
-        float4 vec_a  = *reinterpret_cast<const float4*>(a + idxElement);
-        float4 vec_b  = *reinterpret_cast<const float4*>(b + idxElement);
-
-        float4 out = make_float4(
-             vec_b.x * vec_in.x + vec_a.x,
-             vec_b.y * vec_in.y + vec_a.y,
-             vec_b.z * vec_in.z + vec_a.z,
-             vec_b.w * vec_in.w + vec_a.w
-        );
-
-        *reinterpret_cast<float4*>(input + idxElement) = out;
+        const int plane = blockIdx.x / tiles_per_plane;
+        const int tile = blockIdx.x - plane * tiles_per_plane;
+        const int index = tile * blockDim.x + threadIdx.x;
+        if (index < size)
+        {
+            const size_t offset = (size_t)plane * stride + index;
+            values[offset] = b[plane] * values[offset] + a[plane];
+        }
     }
 
-    int BatchNorm_cuda::batchnorm_precompute()
+    static int batchnorm_cuda_launch_check()
     {
-        int threadsPerBlock = 256;
-        int vec_size = 16 / 4;
-        int totalThreadsNeeded = (channels + vec_size - 1) / vec_size;
-        int blocksPerGrid = (totalThreadsNeeded + threadsPerBlock - 1) / threadsPerBlock;
-        batchnorm_precompute_kernel<<<blocksPerGrid, threadsPerBlock>>>(
-            static_cast<float*>(a_data.gpu_data),
-            static_cast<float*>(b_data.gpu_data),
-            static_cast<float*>(bias_data.gpu_data),
-            static_cast<float*>(slope_data.gpu_data),
-            static_cast<float*>(mean_data.gpu_data),
-            static_cast<float*>(var_data.gpu_data),
-            eps,
-            channels
-            );
-        cudaDeviceSynchronize();
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
         return 0;
     }
 
-    int BatchNorm_cuda::batchnorm_cuda_inplace(CudaMat& input_blob) const
+    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data)
     {
-        int dims = input_blob.dims;
-        if (dims == 1)
+        if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(float))
+            return -100;
+        if (a_data.empty() || b_data.empty() || !a_data.gpu_data || !b_data.gpu_data
+                || a_data.elemsize != sizeof(float) || b_data.elemsize != sizeof(float))
+            return -100;
+
+        const int threads_per_block = 256;
+        float* values = static_cast<float*>(input_blob.gpu_data);
+        const float* a = static_cast<const float*>(a_data.gpu_data);
+        const float* b = static_cast<const float*>(b_data.gpu_data);
+
+        if (input_blob.dims == 1)
         {
-            int w = input_blob.w;
-
-            int threadsPerBlock = 256;
-            int vec_size = 16 / input_blob.elemsize;
-            int totalThreadsNeeded = (w + vec_size - 1) / vec_size;
-            int blocksPerGrid = (totalThreadsNeeded + threadsPerBlock - 1) / threadsPerBlock;
-            batchnorm_kernel<<<blocksPerGrid, threadsPerBlock>>>(static_cast<float*>(input_blob.gpu_data), static_cast<float*>(a_data.gpu_data), static_cast<float*>(b_data.gpu_data), w);
-            cudaDeviceSynchronize();
-
-            return 0;
+            if (input_blob.w <= 0)
+                return 0;
+            const int blocks_per_grid = (input_blob.w + threads_per_block - 1) / threads_per_block;
+            batchnorm_inplace_elements_kernel<<<blocks_per_grid, threads_per_block>>>(values, a, b, input_blob.w);
+            return batchnorm_cuda_launch_check();
         }
-        if (dims == 2)
+
+        if (input_blob.dims == 2)
         {
-            int w = input_blob.w;
-            int h = input_blob.h;
-
-            int threadsPerBlock = 256;
-            int vec_size = 16 / input_blob.elemsize;
-            int totalThreadsNeeded = (w + vec_size - 1) / vec_size;
-            int blocksPerGrid = (totalThreadsNeeded + threadsPerBlock - 1) / threadsPerBlock;
-            batchnorm_kernel<<<blocksPerGrid, threadsPerBlock>>>(static_cast<float*>(input_blob.gpu_data), static_cast<float*>(a_data.gpu_data), static_cast<float*>(b_data.gpu_data), w * h);
-            cudaDeviceSynchronize();
-
-            return 0;
+            if (input_blob.w <= 0 || input_blob.h <= 0)
+                return 0;
+            const int tiles_per_plane = (input_blob.w + threads_per_block - 1) / threads_per_block;
+            const int blocks_per_grid = tiles_per_plane * input_blob.h;
+            batchnorm_inplace_planes_kernel<<<blocks_per_grid, threads_per_block>>>(
+                values, a, b, input_blob.w, (size_t)input_blob.w, tiles_per_plane);
+            return batchnorm_cuda_launch_check();
         }
-        if (dims == 3 || dims == 4)
+
+        if (input_blob.dims == 3 || input_blob.dims == 4)
         {
-            int w = input_blob.w;
-            int h = input_blob.h;
-            int d = input_blob.d;
-            int c = input_blob.c;
-            int size = w * h * d;
-
-            int threadsPerBlock = 256;
-            int vec_size = 16 / input_blob.elemsize;
-            int totalThreadsNeeded = (w + vec_size - 1) / vec_size;
-            int blocksPerGrid = (totalThreadsNeeded + threadsPerBlock - 1) / threadsPerBlock;
-            batchnorm_kernel<<<blocksPerGrid, threadsPerBlock>>>(static_cast<float*>(input_blob.gpu_data), static_cast<float*>(a_data.gpu_data), static_cast<float*>(b_data.gpu_data), size);
-            cudaDeviceSynchronize();
-
-            return 0;
+            const int plane_size = input_blob.w * input_blob.h * input_blob.d;
+            if (plane_size <= 0 || input_blob.c <= 0)
+                return 0;
+            const int tiles_per_plane = (plane_size + threads_per_block - 1) / threads_per_block;
+            const int blocks_per_grid = tiles_per_plane * input_blob.c;
+            batchnorm_inplace_planes_kernel<<<blocks_per_grid, threads_per_block>>>(
+                values, a, b, plane_size, input_blob.cstep, tiles_per_plane);
+            return batchnorm_cuda_launch_check();
         }
-        return 0 ;
+
+        return -100;
     }
-}
+
+} // namespace ncnn
+
+#endif // NCNN_CUDA

@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int gelu_cuda(const CudaMat& input, CudaMat& output, bool fast_gelu, const Option& opt);
+    int gelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, bool fast_gelu, const Option& opt);
 
     class GELU_cuda : public Layer
     {
@@ -18,10 +18,10 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input, CudaMat& output, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
         bool fast_gelu;
     };

@@ -50,7 +50,7 @@ namespace ncnn {
     // Each block owns one output and streams one contiguous row of weights.
     // Pooling's 1x1 channels may have padding even when their weights are dense.
     template<bool vectorized>
-    static __global__ void innerproduct_vector(const float* input, const float* weights, float* output, int k,
+    static __global__ void innerproduct_vector_kernel(const float* input, const float* weights, float* output, int k,
                                                int spatial, int cstep, InnerProductEpilogue epilogue)
     {
         const int col = blockIdx.x;
@@ -115,7 +115,7 @@ namespace ncnn {
     }
 
     // Matrix inputs reuse each tile of weights across 16 input rows.
-    static __global__ void innerproduct_matrix(const float* input, const float* weights, float* output,
+    static __global__ void innerproduct_matrix_kernel(const float* input, const float* weights, float* output,
                                                int m, int n, int k, int column_tiles, InnerProductEpilogue epilogue)
     {
         __shared__ float a[16][16];
@@ -144,7 +144,7 @@ namespace ncnn {
 
 #if NCNN_INT8
     template<typename T>
-    static __global__ void innerproduct_pack_input(const T* input, signed char* packed, int count,
+    static __global__ void innerproduct_pack_input_kernel(const T* input, signed char* packed, int count,
                                                    int spatial, int cstep, float scale)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -164,14 +164,14 @@ namespace ncnn {
         const int blocks = (packed.w - 1) / 256 + 1;
         signed char* dst = static_cast<signed char*>(packed.gpu_data);
         if (input.elemsize == 1u)
-            innerproduct_pack_input<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+            innerproduct_pack_input_kernel<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
         else
-            innerproduct_pack_input<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+            innerproduct_pack_input_kernel<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
         return cudaGetLastError();
     }
 
     template<bool packed_dot>
-    static __global__ void innerproduct_dot_int8(const signed char* input, const signed char* weights, float* output,
+    static __global__ void innerproduct_dot_int8_kernel(const signed char* input, const signed char* weights, float* output,
                                                  const float* descales, int k, int cols, InnerProductEpilogue epilogue)
     {
         const int col = blockIdx.x % cols;
@@ -228,10 +228,10 @@ namespace ncnn {
         if (packed_dot && num_input % 16 == 0)
         {
             const int threads = num_input <= 2048 ? 64 : 256;
-            innerproduct_dot_int8<true><<<blocks, threads, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
+            innerproduct_dot_int8_kernel<true><<<blocks, threads, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
         }
         else
-            innerproduct_dot_int8<false><<<blocks, 128, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
+            innerproduct_dot_int8_kernel<false><<<blocks, 128, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
         return cudaGetLastError();
     }
 #endif
@@ -249,16 +249,16 @@ namespace ncnn {
             const int cstep = input.c == 1 ? spatial : (int)input.cstep;
             const int threads = num_input <= 512 ? 128 : 256;
             if (num_input % 4 == 0 && (spatial == cstep || spatial == 1))
-                innerproduct_vector<true><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<true><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else
-                innerproduct_vector<false><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<false><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
         }
         else
         {
             const dim3 block(16, 16);
             const int column_tiles = (output.w - 1) / 16 + 1;
             const int blocks = column_tiles * ((output.h - 1) / 16 + 1);
-            innerproduct_matrix<<<blocks, block, 0, cudaStreamLegacy>>>(x, w, y, output.h, output.w, num_input, column_tiles, epilogue);
+            innerproduct_matrix_kernel<<<blocks, block, 0, cudaStreamLegacy>>>(x, w, y, output.h, output.w, num_input, column_tiles, epilogue);
         }
         return cudaGetLastError();
     }

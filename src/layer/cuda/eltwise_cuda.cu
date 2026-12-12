@@ -11,6 +11,17 @@
 
 namespace ncnn {
 
+static int eltwise_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Eltwise forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -2;
+    }
+    return 0;
+}
+
 namespace {
 
 const int eltwise_cuda_max_chunk_inputs = 8;
@@ -145,7 +156,7 @@ __global__ void eltwise_vector_kernel(EltwiseParam param, float4* output, int co
 }
 
 // The two-input, unweighted SUM is the residual connection in ResNet.
-__global__ void sum2_dense_kernel(const float4* a, const float4* b, float4* output, int count)
+__global__ void eltwise_sum2_dense_kernel(const float4* a, const float4* b, float4* output, int count)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
@@ -156,7 +167,7 @@ __global__ void sum2_dense_kernel(const float4* a, const float4* b, float4* outp
     output[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
 }
 
-__global__ void sum2_strided_kernel(const float* a, const float* b, float* output, int count, int plane,
+__global__ void eltwise_sum2_strided_kernel(const float* a, const float* b, float* output, int count, int plane,
                                     size_t a_stride, size_t b_stride, size_t output_stride)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -175,57 +186,57 @@ int launch_sum2(const CudaMat& a, const CudaMat& b, CudaMat& output, int plane)
     if (plane % 4 == 0 && (a.c == 1 || (a.cstep == plane && b.cstep == plane && output.cstep == plane)))
     {
         const unsigned int vectors = count / 4;
-        sum2_dense_kernel<<<(vectors + threads - 1) / threads, threads>>>(
+        eltwise_sum2_dense_kernel<<<(vectors + threads - 1) / threads, threads>>>(
             static_cast<const float4*>(a.gpu_data), static_cast<const float4*>(b.gpu_data),
             static_cast<float4*>(output.gpu_data), vectors);
     }
     else
     {
-        sum2_strided_kernel<<<(count + threads - 1) / threads, threads>>>(
+        eltwise_sum2_strided_kernel<<<(count + threads - 1) / threads, threads>>>(
             static_cast<const float*>(a.gpu_data), static_cast<const float*>(b.gpu_data),
             static_cast<float*>(output.gpu_data), count, plane, a.cstep, b.cstep, output.cstep);
     }
-    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+    return eltwise_check_launch();
 }
 
-bool output_matches(const CudaMat& top_blob, const CudaMat& reference)
+bool output_matches(const CudaMat& output_blob, const CudaMat& reference)
 {
-    return !top_blob.empty()
-           && top_blob.dims == reference.dims
-           && top_blob.w == reference.w
-           && top_blob.h == reference.h
-           && top_blob.d == reference.d
-           && top_blob.c == reference.c
-           && top_blob.elemsize == sizeof(float)
-           && top_blob.gpu_data != 0;
+    return !output_blob.empty()
+           && output_blob.dims == reference.dims
+           && output_blob.w == reference.w
+           && output_blob.h == reference.h
+           && output_blob.d == reference.d
+           && output_blob.c == reference.c
+           && output_blob.elemsize == sizeof(float)
+           && output_blob.gpu_data != 0;
 }
 
-bool output_aliases_input(const CudaMat& top_blob, const std::vector<CudaMat>& bottom_blobs)
+bool output_aliases_input(const CudaMat& output_blob, const std::vector<CudaMat>& input_blobs)
 {
-    for (size_t i = 0; i < bottom_blobs.size(); i++)
+    for (size_t i = 0; i < input_blobs.size(); i++)
     {
-        if (top_blob.gpu_data == bottom_blobs[i].gpu_data)
+        if (output_blob.gpu_data == input_blobs[i].gpu_data)
             return true;
     }
     return false;
 }
 
-bool ensure_output(const std::vector<CudaMat>& bottom_blobs, CudaMat& top_blob, CudaAllocator* allocator)
+bool ensure_output(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, CudaAllocator* allocator)
 {
-    if (output_matches(top_blob, bottom_blobs[0]) && top_blob.allocator == allocator
-            && !output_aliases_input(top_blob, bottom_blobs))
+    if (output_matches(output_blob, input_blobs[0]) && output_blob.allocator == allocator
+            && !output_aliases_input(output_blob, input_blobs))
         return true;
 
     CudaMat output;
-    output.create_like(bottom_blobs[0], allocator);
+    output.create_like(input_blobs[0], allocator);
     if (output.empty())
         return false;
 
-    top_blob = output;
+    output_blob = output;
     return true;
 }
 
-void fill_chunk_param(const std::vector<CudaMat>& bottom_blobs, const Mat& coeffs, int begin, int end, bool accumulate, EltwiseParam& param)
+void fill_chunk_param(const std::vector<CudaMat>& input_blobs, const Mat& coeffs, int begin, int end, bool accumulate, EltwiseParam& param)
 {
     param.count = end - begin;
     param.accumulate = accumulate ? 1 : 0;
@@ -233,7 +244,7 @@ void fill_chunk_param(const std::vector<CudaMat>& bottom_blobs, const Mat& coeff
     for (int i = 0; i < param.count; i++)
     {
         const int input_index = begin + i;
-        param.inputs[i] = static_cast<const float*>(bottom_blobs[input_index].gpu_data);
+        param.inputs[i] = static_cast<const float*>(input_blobs[input_index].gpu_data);
         param.coeffs[i] = coeffs.w == 0 ? 1.f : coeffs[input_index];
     }
 }
@@ -258,41 +269,40 @@ void launch_eltwise(EltwiseParam param, float* output, int plane, int channels, 
     }
 }
 
-int launch_eltwise_chunks(const std::vector<CudaMat>& bottom_blobs, const Mat& coeffs, CudaMat& top_blob, int op_type)
+int launch_eltwise_chunks(const std::vector<CudaMat>& input_blobs, const Mat& coeffs, CudaMat& output_blob, int op_type)
 {
-    const CudaMat& first = bottom_blobs[0];
+    const CudaMat& first = input_blobs[0];
     const int plane = first.w * first.h * first.d;
     const int channels = first.c;
-    float* output = static_cast<float*>(top_blob.gpu_data);
-    const bool use_vector = plane % 4 == 0 && top_blob.cstep % 4 == 0;
+    float* output = static_cast<float*>(output_blob.gpu_data);
+    const bool use_vector = plane % 4 == 0 && output_blob.cstep % 4 == 0;
 
-    const int input_count = (int)bottom_blobs.size();
+    const int input_count = (int)input_blobs.size();
     for (int begin = 0; begin < input_count; begin += eltwise_cuda_max_chunk_inputs)
     {
         const int end = begin + eltwise_cuda_max_chunk_inputs < input_count ? begin + eltwise_cuda_max_chunk_inputs : input_count;
         EltwiseParam param = {};
-        fill_chunk_param(bottom_blobs, coeffs, begin, end, begin != 0, param);
+        fill_chunk_param(input_blobs, coeffs, begin, end, begin != 0, param);
 
         if (op_type == 0)
-            launch_eltwise<0>(param, output, plane, channels, top_blob.cstep, use_vector);
+            launch_eltwise<0>(param, output, plane, channels, output_blob.cstep, use_vector);
         else if (op_type == 1)
-            launch_eltwise<1>(param, output, plane, channels, top_blob.cstep, use_vector);
+            launch_eltwise<1>(param, output, plane, channels, output_blob.cstep, use_vector);
         else
-            launch_eltwise<2>(param, output, plane, channels, top_blob.cstep, use_vector);
+            launch_eltwise<2>(param, output, plane, channels, output_blob.cstep, use_vector);
     }
 
-    const cudaError_t error = cudaGetLastError();
-    return error == cudaSuccess ? 0 : -2;
+    return eltwise_check_launch();
 }
 
 } // namespace
 
-int eltwise_cuda(const std::vector<CudaMat>& bottom_blobs, CudaMat& top_blob, int op_type, const Mat& coeffs, CudaAllocator* allocator)
+int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int op_type, const Mat& coeffs, CudaAllocator* allocator)
 {
-    if (bottom_blobs.size() < 2 || op_type < 0 || op_type > 2)
+    if (input_blobs.size() < 2 || op_type < 0 || op_type > 2)
         return -1;
 
-    const CudaMat& first = bottom_blobs[0];
+    const CudaMat& first = input_blobs[0];
     if (first.dims < 1 || first.dims > 4 || first.elemsize != sizeof(float) || first.gpu_data == 0)
         return -1;
 
@@ -300,32 +310,32 @@ int eltwise_cuda(const std::vector<CudaMat>& bottom_blobs, CudaMat& top_blob, in
     if (plane == 0 || plane > INT_MAX)
         return -1;
 
-    for (size_t i = 0; i < bottom_blobs.size(); i++)
+    for (size_t i = 0; i < input_blobs.size(); i++)
     {
-        const CudaMat& bottom_blob = bottom_blobs[i];
-        if (bottom_blob.dims != first.dims
-                || bottom_blob.w != first.w
-                || bottom_blob.h != first.h
-                || bottom_blob.d != first.d
-                || bottom_blob.c != first.c
-                || bottom_blob.elemsize != sizeof(float)
-                || bottom_blob.gpu_data == 0)
+        const CudaMat& input_blob = input_blobs[i];
+        if (input_blob.dims != first.dims
+                || input_blob.w != first.w
+                || input_blob.h != first.h
+                || input_blob.d != first.d
+                || input_blob.c != first.c
+                || input_blob.elemsize != sizeof(float)
+                || input_blob.gpu_data == 0)
             return -1;
     }
 
     if (coeffs.w != 0)
     {
-        if (coeffs.w != (int)bottom_blobs.size() || !coeffs.data)
+        if (coeffs.w != (int)input_blobs.size() || !coeffs.data)
             return -1;
     }
 
-    if (!ensure_output(bottom_blobs, top_blob, allocator))
+    if (!ensure_output(input_blobs, output_blob, allocator))
         return -100;
 
-    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && bottom_blobs.size() == 2)
-        return launch_sum2(first, bottom_blobs[1], top_blob, (int)plane);
+    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && input_blobs.size() == 2)
+        return launch_sum2(first, input_blobs[1], output_blob, (int)plane);
 
-    return launch_eltwise_chunks(bottom_blobs, coeffs, top_blob, op_type);
+    return launch_eltwise_chunks(input_blobs, coeffs, output_blob, op_type);
 }
 
 } // namespace ncnn

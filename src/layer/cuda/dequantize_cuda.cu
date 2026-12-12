@@ -18,7 +18,7 @@ __device__ __forceinline__ float dequantize_value(int value, float scale, float 
 }
 
 template<int SCALE_MODE, int BIAS_MODE>
-__global__ void dequantize_cuda_channel_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int channels, int in_cstep, int out_cstep)
+__global__ void dequantize_channel_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int channels, int in_cstep, int out_cstep)
 {
     const int channel = blockIdx.y + blockIdx.z * gridDim.y;
     if (channel >= channels)
@@ -55,7 +55,7 @@ __global__ void dequantize_cuda_channel_kernel(const int* input, float* output, 
 }
 
 template<int SCALE_MODE, int BIAS_MODE>
-__global__ void dequantize_cuda_linear_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int channels, int vec_count, int in_cstep, int out_cstep)
+__global__ void dequantize_linear_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int channels, int vec_count, int in_cstep, int out_cstep)
 {
     const int linear_index = blockIdx.x * blockDim.x + threadIdx.x;
     if (linear_index >= vec_count * channels)
@@ -91,7 +91,7 @@ __global__ void dequantize_cuda_linear_kernel(const int* input, float* output, c
 }
 
 template<int SCALE_MODE, int BIAS_MODE>
-__global__ void dequantize_cuda_dims2_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int rows)
+__global__ void dequantize_dims2_kernel(const int* input, float* output, const float* scale_data, const float* bias_data, float scale_value, float bias_value, int inner_size, int rows)
 {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= inner_size * rows)
@@ -113,7 +113,7 @@ static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& outp
     const int thread_count = 256;
     const int total_count = inner_size * rows;
     const int block_count = (total_count + thread_count - 1) / thread_count;
-    dequantize_cuda_dims2_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
+    dequantize_dims2_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
         static_cast<const int*>(input_blob.gpu_data),
         static_cast<float*>(output_blob.gpu_data),
         scale_data, bias_data, scale_value, bias_value,
@@ -122,7 +122,7 @@ static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& outp
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: kernel launch failed: %s", cudaGetErrorString(error));
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  kernel launch failed  %s", cudaGetErrorString(error));
         return -1;
     }
 
@@ -141,7 +141,7 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
         const int vec_count = (inner_size + 3) / 4;
         const int total_count = vec_count * channels;
         const int block_count = (total_count + thread_count - 1) / thread_count;
-        dequantize_cuda_linear_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
+        dequantize_linear_kernel<SCALE_MODE, BIAS_MODE><<<block_count, thread_count>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -154,7 +154,7 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
         const int block_count_y = std::min(channels, 65535);
         const int block_count_z = (channels + block_count_y - 1) / block_count_y;
         const dim3 grid(block_count_x, block_count_y, block_count_z);
-        dequantize_cuda_channel_kernel<SCALE_MODE, BIAS_MODE><<<grid, thread_count>>>(
+        dequantize_channel_kernel<SCALE_MODE, BIAS_MODE><<<grid, thread_count>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -164,7 +164,7 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: kernel launch failed: %s", cudaGetErrorString(error));
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  kernel launch failed  %s", cudaGetErrorString(error));
         return -1;
     }
 
@@ -188,7 +188,7 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
     const int dims = input_blob.dims;
     if (dims < 1 || dims > 4)
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: unsupported dims=%d", dims);
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  unsupported dims=%d", dims);
         return -100;
     }
 
@@ -205,7 +205,7 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
 
     if (inner_size_64 > (size_t)INT_MAX)
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: input is too large");
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  input is too large");
         return -100;
     }
 
@@ -213,14 +213,14 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
     const bool valid_bias_size = bias_data_size == 0 || bias_data_size == 1 || bias_data_size == channels;
     if (!valid_scale_size || !valid_bias_size)
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: invalid scale/bias size scale=%d bias=%d channels=%d", scale_data_size, bias_data_size, channels);
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  invalid scale/bias size scale=%d bias=%d channels=%d", scale_data_size, bias_data_size, channels);
         return -100;
     }
 
     if ((scale_data_size > 1 && (scale_blob.empty() || scale_blob.gpu_data == nullptr))
             || (bias_data_size > 1 && (bias_blob.empty() || bias_blob.gpu_data == nullptr)))
     {
-        NCNN_LOGE("  *  CUDA Dequantize forward error: model data is not available on CUDA");
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  model data is not available on CUDA");
         return -100;
     }
 
@@ -238,7 +238,7 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
 
         if (output.empty() || output.gpu_data == nullptr)
         {
-            NCNN_LOGE("  *  CUDA Dequantize forward error: output allocation failed");
+            NCNN_LOGE("  *  CUDA Dequantize forward failed  output allocation failed");
             return -100;
         }
 

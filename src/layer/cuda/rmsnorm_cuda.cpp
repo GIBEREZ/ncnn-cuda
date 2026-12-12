@@ -10,9 +10,9 @@ namespace ncnn {
     {
 #if NCNN_STDIO && defined(NDEBUG)
         // Release builds compile out NCNN_LOGE.
-        fprintf(stderr, "  *  CUDA RMSNorm %s failed: %s\n", path, reason);
+        fprintf(stderr, "  *  CUDA RMSNorm %s failed  %s\n", path, reason);
 #else
-        NCNN_LOGE("  *  CUDA RMSNorm %s failed: %s", path, reason);
+        NCNN_LOGE("  *  CUDA RMSNorm %s failed  %s", path, reason);
 #endif
         return code;
     }
@@ -45,46 +45,46 @@ namespace ncnn {
         return 0;
     }
 
-    int RMSNorm_cuda::forward(const CudaMat& input, CudaMat& output, const Option& opt) const
+    int RMSNorm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        return run(input, output, opt, false);
+        return run(input_blob, output_blob, opt, false);
     }
 
-    int RMSNorm_cuda::forward_inplace(CudaMat& blob, const Option& opt) const
+    int RMSNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        return run(blob, blob, opt, true);
+        return run(input_blob, input_blob, opt, true);
     }
 
-    int RMSNorm_cuda::run(const CudaMat& input, CudaMat& output, const Option& opt, bool inplace) const
+    int RMSNorm_cuda::run(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, bool inplace) const
     {
         const char* path = inplace ? "inplace" : "forward";
 #if NCNN_RMSNORM_CUDA_DEBUG
-        NCNN_LOGE("  *  Running CUDA RMSNorm %s  affine_size=%d eps=%g affine=%d elemsize=%zu bf16=%d fp16=%d fp16a=%d", path, affine_size, eps, affine, input.elemsize, opt.use_bf16_storage, opt.use_fp16_storage, opt.use_fp16_arithmetic);
+        NCNN_LOGE("  *  Running CUDA RMSNorm %s  affine_size=%d eps=%g affine=%d elemsize=%zu bf16=%d fp16=%d fp16a=%d", path, affine_size, eps, affine, input_blob.elemsize, opt.use_bf16_storage, opt.use_fp16_storage, opt.use_fp16_arithmetic);
 #endif
-        if (input.empty() || !input.gpu_data)
+        if (input_blob.empty() || !input_blob.gpu_data)
             return rmsnorm_cuda_error(path, "empty input");
 
         CudaMat copy;
         if (!inplace)
         {
-            copy.create_like(input, opt.blob_cudaallocator);
+            copy.create_like(input_blob, opt.blob_cudaallocator);
             if (copy.empty())
                 return rmsnorm_cuda_error(path, "output allocation failed", -100);
-            const size_t channel_bytes = (size_t)input.w * input.h * input.d * input.elemsize;
+            const size_t channel_bytes = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.elemsize;
             const cudaError_t status = cudaMemcpy2DAsync(copy.gpu_data, copy.cstep * copy.elemsize,
-                                                         input.gpu_data, input.cstep * input.elemsize,
-                                                         channel_bytes, input.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                                                         input_blob.gpu_data, input_blob.cstep * input_blob.elemsize,
+                                                         channel_bytes, input_blob.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
             if (status != cudaSuccess)
                 return rmsnorm_cuda_error(path, cudaGetErrorString(status));
         }
 
-        const int ret = forward_cuda(inplace ? output : copy, opt, path);
+        const int ret = rmsnorm_cuda_inplace(inplace ? output_blob : copy, opt, path);
         if (ret != 0)
             return ret;
         if (!inplace)
-            output = copy;
+            output_blob = copy;
 #if NCNN_RMSNORM_CUDA_DEBUG
-        NCNN_LOGE("  *  %s output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", path, output.w, output.h, output.d, output.c, output.dims);
+        NCNN_LOGE("  *  %s output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", path, output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA RMSNorm %s done", path);
 #endif
         return 0;

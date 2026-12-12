@@ -8,6 +8,17 @@
 
 namespace ncnn {
 
+static int swish_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Swish %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 static __device__ float swish_gate(float x)
 {
     return __frcp_rn(1.f + __expf(-x));
@@ -17,13 +28,13 @@ static __device__ float activate(float x)
     return __fdividef(x, 1.f + __expf(-x));
 }
 
-static __global__ void swish_fp32(const float4* input, float4* output, int count)
+static __global__ void swish_fp32_kernel(const float4* input_blob, float4* output_blob, int count)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
-    float4 v = input[i];
-    output[i] = make_float4(activate(v.x), activate(v.y), activate(v.z), activate(v.w));
+    float4 v = input_blob[i];
+    output_blob[i] = make_float4(activate(v.x), activate(v.y), activate(v.z), activate(v.w));
 }
 
 template<bool bf16, bool half_math>
@@ -41,39 +52,39 @@ static __device__ unsigned short activate16(unsigned short bits)
 }
 
 template<bool bf16, bool half_math>
-static __global__ void swish_16(const ushort4* input, ushort4* output, int count)
+static __global__ void swish_16_kernel(const ushort4* input_blob, ushort4* output_blob, int count)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
-    ushort4 v = input[i];
-    output[i] = make_ushort4(activate16<bf16, half_math>(v.x), activate16<bf16, half_math>(v.y),
+    ushort4 v = input_blob[i];
+    output_blob[i] = make_ushort4(activate16<bf16, half_math>(v.x), activate16<bf16, half_math>(v.y),
                              activate16<bf16, half_math>(v.z), activate16<bf16, half_math>(v.w));
 }
 
-int swish_cuda(const CudaMat& input, CudaMat& output, const Option& opt)
+int swish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
 {
-    if (input.empty() || !input.gpu_data || !output.gpu_data)
+    if (input_blob.empty() || !input_blob.gpu_data || !output_blob.gpu_data)
         return -100;
     // CudaMat aligns each channel to 16 bytes, including the last channel.
-    const int count = input.total() / 4;
+    const int count = input_blob.total() / 4;
     const int blocks = (count + 255) / 256;
-    if (input.elemsize == 4u)
-        swish_fp32<<<blocks, count <= 32 ? 32 : 256>>>((const float4*)input.gpu_data, (float4*)output.gpu_data, count);
-    else if (input.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
+    if (input_blob.elemsize == 4u)
+        swish_fp32_kernel<<<blocks, count <= 32 ? 32 : 256>>>((const float4*)input_blob.gpu_data, (float4*)output_blob.gpu_data, count);
+    else if (input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
     {
-        const ushort4* src = (const ushort4*)input.gpu_data;
-        ushort4* dst = (ushort4*)output.gpu_data;
+        const ushort4* src = (const ushort4*)input_blob.gpu_data;
+        ushort4* dst = (ushort4*)output_blob.gpu_data;
         if (opt.use_bf16_storage)
-            swish_16<true, false><<<blocks, 256>>>(src, dst, count);
+            swish_16_kernel<true, false><<<blocks, 256>>>(src, dst, count);
         else if (opt.use_fp16_arithmetic)
-            swish_16<false, true><<<blocks, 256>>>(src, dst, count);
+            swish_16_kernel<false, true><<<blocks, 256>>>(src, dst, count);
         else
-            swish_16<false, false><<<blocks, 256>>>(src, dst, count);
+            swish_16_kernel<false, false><<<blocks, 256>>>(src, dst, count);
     }
     else
         return -100;
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return swish_check_launch(input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
 }
 
 } // namespace ncnn

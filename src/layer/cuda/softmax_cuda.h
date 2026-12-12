@@ -10,22 +10,24 @@ namespace ncnn {
 
 #if NCNN_CUDA
 
-int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis);
-int softmax_cuda_inplace(CudaMat& input_blob, int axis);
+    int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis);
+    int softmax_cuda_inplace(CudaMat& input_blob, int axis);
 
-class Softmax_cuda : public Layer
-{
-public:
-    Softmax_cuda();
-    int load_param(const ParamDict& pd) override;
-    using Layer::forward;
-    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-    using Layer::forward_inplace;
-    int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+    class Softmax_cuda : public Layer
+    {
+    public:
+        Softmax_cuda();
+        int load_param(const ParamDict& pd) override;
 
-public:
-    int axis;
-};
+        using Layer::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+
+        using Layer::forward_inplace;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+
+    public:
+        int axis;
+    };
 
 #endif // NCNN_CUDA
 

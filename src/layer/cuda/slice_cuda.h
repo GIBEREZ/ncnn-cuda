@@ -14,7 +14,7 @@
 
 namespace ncnn {
 
-    int slice_cuda_copy_generic(const CudaMat& bottom_blob, CudaMat& top_blob, int dims, int axis, int offset);
+    int slice_cuda_copy_generic(const CudaMat& input_blob, CudaMat& output_blob, int dims, int axis, int offset);
     int slice_cuda_channel_pair(const CudaMat& input, CudaMat& first, CudaMat& second);
 
     class Slice_cuda : public Slice
@@ -23,7 +23,7 @@ namespace ncnn {
         Slice_cuda();
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
         mutable std::mutex output_cache_lock;

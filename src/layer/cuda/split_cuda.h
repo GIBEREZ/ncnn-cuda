@@ -1,8 +1,8 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
 
-#ifndef LAYER_SPLIT_CUDA_H
-#define LAYER_SPLIT_CUDA_H
+#ifndef NCNN_SPLIT_CUDA_H
+#define NCNN_SPLIT_CUDA_H
 
 #include "split.h"
 
@@ -10,17 +10,17 @@
 
 namespace ncnn {
 
-class Split_cuda : public Split
-{
-public:
-    Split_cuda();
+    class Split_cuda : public Split
+    {
+    public:
+        Split_cuda();
 
-    using Split::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
-};
+        using Split::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 
 #endif // NCNN_CUDA
 
-#endif // LAYER_SPLIT_CUDA_H
+#endif // NCNN_SPLIT_CUDA_H

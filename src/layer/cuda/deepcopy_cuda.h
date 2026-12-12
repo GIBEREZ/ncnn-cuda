@@ -10,16 +10,16 @@
 
 namespace ncnn {
 
-int deepcopy_cuda(const CudaMat& bottom_blob, CudaMat& top_blob);
+    int deepcopy_cuda(const CudaMat& input_blob, CudaMat& output_blob);
 
-class DeepCopy_cuda : public DeepCopy
-{
-public:
-    DeepCopy_cuda();
+    class DeepCopy_cuda : public DeepCopy
+    {
+    public:
+        DeepCopy_cuda();
 
-    using DeepCopy::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-};
+        using DeepCopy::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

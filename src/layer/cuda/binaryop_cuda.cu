@@ -13,6 +13,17 @@
 
 namespace ncnn {
 
+static int binaryop_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA BinaryOp %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 struct BinaryOpShape
 {
     int dims;
@@ -111,15 +122,15 @@ static void binaryop_expand_shape(const CudaMat& source, const CudaMat& other, i
     }
 }
 
-static bool binaryop_output_shape_matches(const CudaMat& top_blob, int outdims, int outw, int outh, int outd, int outc, size_t elemsize)
+static bool binaryop_output_shape_matches(const CudaMat& output_blob, int outdims, int outw, int outh, int outd, int outc, size_t elemsize)
 {
-    return !top_blob.empty()
-           && top_blob.dims == outdims
-           && top_blob.w == outw
-           && top_blob.h == outh
-           && top_blob.d == outd
-           && top_blob.c == outc
-           && top_blob.elemsize == elemsize;
+    return !output_blob.empty()
+           && output_blob.dims == outdims
+           && output_blob.w == outw
+           && output_blob.h == outh
+           && output_blob.d == outd
+           && output_blob.c == outc
+           && output_blob.elemsize == elemsize;
 }
 
 static bool binaryop_is_same_shape(const CudaMat& a, const CudaMat& b)
@@ -133,7 +144,7 @@ static bool binaryop_is_same_shape(const CudaMat& a, const CudaMat& b)
 }
 
 template<int op_type>
-__global__ void binaryop_same_shape_fp32(const float* a, const float* b, float* out, int size)
+__global__ void binaryop_same_shape_fp32_kernel(const float* a, const float* b, float* out, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (index + 3 < size)
@@ -157,7 +168,7 @@ __global__ void binaryop_same_shape_fp32(const float* a, const float* b, float* 
 }
 
 template<int op_type>
-__global__ void binaryop_scalar_fp32(float* data, float b, int size)
+__global__ void binaryop_scalar_fp32_kernel(float* data, float b, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (index + 3 < size)
@@ -198,7 +209,7 @@ static __device__ __forceinline__ int binaryop_source_index(
 }
 
 template<int op_type>
-__global__ void binaryop_broadcast_fp32(
+__global__ void binaryop_broadcast_fp32_kernel(
     const float* a,
     const float* b,
     float* out,
@@ -261,7 +272,7 @@ static __device__ unsigned short binaryop_apply16(unsigned short bits, float b, 
 }
 
 template<bool bf16, bool half_math, bool broadcast>
-static __global__ void binaryop_kernel16(const unsigned short* a, const unsigned short* b, unsigned short* out, float scalar,
+static __global__ void binaryop_16bit_kernel(const unsigned short* a, const unsigned short* b, unsigned short* out, float scalar,
                                          int op_type, BinaryOpShape as, BinaryOpShape bs, BinaryOpShape os,
                                          int a_dims, int a_plane, size_t a_cstep, int b_dims, int b_plane, size_t b_cstep,
                                          size_t out_cstep, int count)
@@ -295,16 +306,16 @@ static int binaryop_launch16(const CudaMat& a, const CudaMat* b, CudaMat& output
     if (!b || binaryop_is_same_shape(a, *b))
     {
         int count = output.total();
-        binaryop_kernel16<bf16, half_math, false><<<(count - 1) / 256 + 1, 256>>>(ap, bp, out, scalar, op_type, as, bs, os,
+        binaryop_16bit_kernel<bf16, half_math, false><<<(count - 1) / 256 + 1, 256>>>(ap, bp, out, scalar, op_type, as, bs, os,
             0, 0, 0, 0, 0, 0, 0, count);
     }
     else
     {
         int count = os.w * os.h * os.d * os.c;
-        binaryop_kernel16<bf16, half_math, true><<<(count - 1) / 256 + 1, 256>>>(ap, bp, out, scalar, op_type, as, bs, os,
+        binaryop_16bit_kernel<bf16, half_math, true><<<(count - 1) / 256 + 1, 256>>>(ap, bp, out, scalar, op_type, as, bs, os,
             a.dims, a.w * a.h * a.d, a.cstep, b->dims, b->w * b->h * b->d, b->cstep, output.cstep, count);
     }
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return binaryop_check_launch(b ? "forward" : "inplace");
 }
 
 static int binaryop_dispatch16(const CudaMat& a, const CudaMat* b, CudaMat& output, float scalar, int op_type,
@@ -329,7 +340,7 @@ template<int op_type>
 static int binaryop_launch_fp32(
     const CudaMat& a,
     const CudaMat& b,
-    CudaMat& top_blob,
+    CudaMat& output_blob,
     const BinaryOpShape& ashape,
     const BinaryOpShape& bshape,
     int outw,
@@ -338,16 +349,15 @@ static int binaryop_launch_fp32(
     int outc,
     int output_size)
 {
-    cudaGetLastError();
 
-    if (binaryop_is_same_shape(a, b) && top_blob.cstep == a.cstep && top_blob.total() == a.total())
+    if (binaryop_is_same_shape(a, b) && output_blob.cstep == a.cstep && output_blob.total() == a.total())
     {
         const int size = a.total();
         const int blocks = binaryop_launch_threads((size + 3) / 4);
-        binaryop_same_shape_fp32<op_type><<<blocks, 256>>>(
+        binaryop_same_shape_fp32_kernel<op_type><<<blocks, 256>>>(
             static_cast<const float*>(a.gpu_data),
             static_cast<const float*>(b.gpu_data),
-            static_cast<float*>(top_blob.gpu_data),
+            static_cast<float*>(output_blob.gpu_data),
             size);
     }
     else
@@ -356,20 +366,20 @@ static int binaryop_launch_fp32(
         const int aplane = a.w * a.h * a.d;
         const int bplane = b.w * b.h * b.d;
 
-        binaryop_broadcast_fp32<op_type><<<blocks, 256>>>(
+        binaryop_broadcast_fp32_kernel<op_type><<<blocks, 256>>>(
             static_cast<const float*>(a.gpu_data),
             static_cast<const float*>(b.gpu_data),
-            static_cast<float*>(top_blob.gpu_data),
-            outw, outh, outd, outc, top_blob.cstep,
+            static_cast<float*>(output_blob.gpu_data),
+            outw, outh, outd, outc, output_blob.cstep,
             ashape.w, ashape.h, ashape.d, ashape.c, a.dims, aplane, a.cstep,
             bshape.w, bshape.h, bshape.d, bshape.c, b.dims, bplane, b.cstep,
             output_size);
     }
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return binaryop_check_launch("forward");
 }
 
-int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_type, const Option& opt)
+int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& output_blob, int op_type, const Option& opt)
 {
     CudaAllocator* allocator = opt.blob_cudaallocator;
     if (a.empty() || b.empty() || a.gpu_data == nullptr || b.gpu_data == nullptr
@@ -399,8 +409,8 @@ int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_
 
     const int output_size = (int)output_size64;
 
-    if (!binaryop_output_shape_matches(top_blob, outdims, outw, outh, outd, outc, a.elemsize)
-            || top_blob.allocator != allocator || top_blob.gpu_data == a.gpu_data || top_blob.gpu_data == b.gpu_data)
+    if (!binaryop_output_shape_matches(output_blob, outdims, outw, outh, outd, outc, a.elemsize)
+            || output_blob.allocator != allocator || output_blob.gpu_data == a.gpu_data || output_blob.gpu_data == b.gpu_data)
     {
         CudaMat output;
         if (outdims == 1)
@@ -414,47 +424,46 @@ int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& top_blob, int op_
 
         if (output.empty())
         {
-            NCNN_LOGE("  *  CUDA BinaryOp forward error: output allocation failed for w=%d,h=%d,d=%d,c=%d,dims=%d", outw, outh, outd, outc, outdims);
+            NCNN_LOGE("  *  CUDA BinaryOp forward failed  output allocation failed for w=%d,h=%d,d=%d,c=%d,dims=%d", outw, outh, outd, outc, outdims);
             return -100;
         }
 
-        top_blob = output;
+        output_blob = output;
     }
 
     if (a.elemsize == 2u)
-        return binaryop_dispatch16(a, &b, top_blob, 0.f, op_type, ashape, bshape, opt);
+        return binaryop_dispatch16(a, &b, output_blob, 0.f, op_type, ashape, bshape, opt);
 
     if (op_type == BinaryOp::Operation_ADD)
-        return binaryop_launch_fp32<BinaryOp::Operation_ADD>(a, b, top_blob, ashape, bshape, outw, outh, outd, outc, output_size);
+        return binaryop_launch_fp32<BinaryOp::Operation_ADD>(a, b, output_blob, ashape, bshape, outw, outh, outd, outc, output_size);
 
-    return binaryop_launch_fp32<BinaryOp::Operation_MUL>(a, b, top_blob, ashape, bshape, outw, outh, outd, outc, output_size);
+    return binaryop_launch_fp32<BinaryOp::Operation_MUL>(a, b, output_blob, ashape, bshape, outw, outh, outd, outc, output_size);
 }
 
-int binaryop_inplace_cuda(CudaMat& bottom_top_blob, float b, int op_type, const Option& opt)
+int binaryop_cuda_inplace(CudaMat& input_blob, float b, int op_type, const Option& opt)
 {
-    if (bottom_top_blob.empty() || bottom_top_blob.gpu_data == nullptr || (bottom_top_blob.elemsize != 4u && bottom_top_blob.elemsize != 2u))
+    if (input_blob.empty() || input_blob.gpu_data == nullptr || (input_blob.elemsize != 4u && input_blob.elemsize != 2u))
         return -100;
 
     if (op_type != BinaryOp::Operation_ADD && op_type != BinaryOp::Operation_MUL && op_type != BinaryOp::Operation_DIV)
         return -100;
 
-    if (bottom_top_blob.elemsize == 2u)
-        return binaryop_dispatch16(bottom_top_blob, nullptr, bottom_top_blob, b, op_type, {}, {}, opt);
+    if (input_blob.elemsize == 2u)
+        return binaryop_dispatch16(input_blob, nullptr, input_blob, b, op_type, {}, {}, opt);
 
-    const int size = bottom_top_blob.total();
+    const int size = input_blob.total();
     if (size == 0)
         return 0;
 
-    cudaGetLastError();
     const int blocks = binaryop_launch_threads((size + 3) / 4);
     if (op_type == BinaryOp::Operation_ADD)
-        binaryop_scalar_fp32<BinaryOp::Operation_ADD><<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+        binaryop_scalar_fp32_kernel<BinaryOp::Operation_ADD><<<blocks, 256>>>(static_cast<float*>(input_blob.gpu_data), b, size);
     else if (op_type == BinaryOp::Operation_DIV)
-        binaryop_scalar_fp32<BinaryOp::Operation_DIV><<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+        binaryop_scalar_fp32_kernel<BinaryOp::Operation_DIV><<<blocks, 256>>>(static_cast<float*>(input_blob.gpu_data), b, size);
     else
-        binaryop_scalar_fp32<BinaryOp::Operation_MUL><<<blocks, 256>>>(static_cast<float*>(bottom_top_blob.gpu_data), b, size);
+        binaryop_scalar_fp32_kernel<BinaryOp::Operation_MUL><<<blocks, 256>>>(static_cast<float*>(input_blob.gpu_data), b, size);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return binaryop_check_launch("inplace");
 }
 
 } // namespace ncnn

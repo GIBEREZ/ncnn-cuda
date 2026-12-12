@@ -15,41 +15,41 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Swish_cuda::forward(const CudaMat& input, CudaMat& output, const Option& opt) const
+    int Swish_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Swish forward");
-        CudaMat result = output;
-        if (result.empty() || result.gpu_data == input.gpu_data || result.dims != input.dims
-            || result.w != input.w || result.h != input.h || result.d != input.d || result.c != input.c
-            || result.elemsize != input.elemsize || result.allocator != opt.blob_cudaallocator)
-            result.create_like(input, opt.blob_cudaallocator);
+        CudaMat result = output_blob;
+        if (result.empty() || result.gpu_data == input_blob.gpu_data || result.dims != input_blob.dims
+            || result.w != input_blob.w || result.h != input_blob.h || result.d != input_blob.d || result.c != input_blob.c
+            || result.elemsize != input_blob.elemsize || result.allocator != opt.blob_cudaallocator)
+            result.create_like(input_blob, opt.blob_cudaallocator);
         if (result.empty())
         {
-            NCNN_LOGE("  *  CUDA Swish forward output allocation failed");
+            NCNN_LOGE("  *  CUDA Swish forward failed  output allocation failed");
             return -100;
         }
-        int ret = swish_cuda(input, result, opt);
+        int ret = swish_cuda(input_blob, result, opt);
         if (ret)
         {
-            NCNN_LOGE("  *  CUDA Swish forward invalid input or kernel submission failed (%d)", ret);
+            NCNN_LOGE("  *  CUDA Swish forward failed  invalid input or kernel submission error (%d)", ret);
             return ret;
         }
-        output = result;
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output.w, output.h, output.d, output.c, output.dims);
+        output_blob = result;
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Swish forward done");
         return 0;
     }
 
-    int Swish_cuda::forward_inplace(CudaMat& blob, const Option& opt) const
+    int Swish_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Swish inplace");
-        int ret = swish_cuda(blob, blob, opt);
+        int ret = swish_cuda(input_blob, input_blob, opt);
         if (ret)
         {
-            NCNN_LOGE("  *  CUDA Swish inplace invalid input or kernel submission failed (%d)", ret);
+            NCNN_LOGE("  *  CUDA Swish inplace failed  invalid input or kernel submission error (%d)", ret);
             return ret;
         }
-        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", blob.w, blob.h, blob.d, blob.c, blob.dims);
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
         NCNN_LOGE("  *  CUDA Swish inplace done");
         return 0;
     }

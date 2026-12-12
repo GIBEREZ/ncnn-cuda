@@ -109,7 +109,7 @@ namespace ncnn {
         return 0;
     }
 
-    int DeconvolutionDepthWise_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const
+    int DeconvolutionDepthWise_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
             "  *  Running CUDA DeconvolutionDepthWise forward  kernel=%dx%d dilation=%dx%d stride=%dx%d group=%d activation=%d",
@@ -117,15 +117,15 @@ namespace ncnn {
 
         if (dynamic_weight)
             return deconvolutiondepthwise_cuda_error(-1, "dynamic model requires the vector input overload");
-        const bool low_precision = bottom_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
-        if (bottom_blob.empty() || (!low_precision && bottom_blob.elemsize != sizeof(float)))
+        const bool low_precision = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        if (input_blob.empty() || (!low_precision && input_blob.elemsize != sizeof(float)))
             return deconvolutiondepthwise_cuda_error(-100, "empty input or unsupported storage");
-        if (bottom_blob.dims != 2 && bottom_blob.dims != 3)
+        if (input_blob.dims != 2 && input_blob.dims != 3)
             return deconvolutiondepthwise_cuda_error(-100, "unsupported input dimensions");
         if (weight_blob.empty() || (bias_term && bias_blob.empty()))
             return deconvolutiondepthwise_cuda_error(-100, "weights or bias unavailable");
 
-        const int inch = bottom_blob.dims == 3 ? bottom_blob.c : 1;
+        const int inch = input_blob.dims == 3 ? input_blob.c : 1;
         if (inch <= 0 || group <= 0 || inch % group != 0 || num_output % group != 0)
             return -100;
         if ((size_t)weight_data_size != (size_t)inch * num_output / group * kernel_w * kernel_h)
@@ -143,49 +143,49 @@ namespace ncnn {
         const CudaMat& weights = low_precision ? weight16[slot] : weight_blob;
         const CudaMat& bias = low_precision ? bias16[slot] : bias_blob;
 
-        int ret = forward_cuda(bottom_blob, weights, bias, top_blob, opt);
+        int ret = deconvolutiondepthwise_cuda(input_blob, weights, bias, output_blob, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed  ret=%d", ret);
             return ret;
         }
 
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
-            "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
+            "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG("  *  CUDA DeconvolutionDepthWise forward done");
         return 0;
     }
 
-    int DeconvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const
+    int DeconvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
         if (!dynamic_weight)
         {
-            if (bottom_blobs.empty())
+            if (input_blobs.empty())
                 return deconvolutiondepthwise_cuda_error(-100, "missing input");
 
-            top_blobs.resize(1);
-            return forward(bottom_blobs[0], top_blobs[0], opt);
+            output_blobs.resize(1);
+            return forward(input_blobs[0], output_blobs[0], opt);
         }
 
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
             "  *  Running CUDA DeconvolutionDepthWise forward  dynamic=1 dilation=%dx%d stride=%dx%d group=%d activation=%d",
             dilation_w, dilation_h, stride_w, stride_h, group, activation_type);
 
-        if (bottom_blobs.size() < 2 || (bias_term && bottom_blobs.size() < 3))
+        if (input_blobs.size() < 2 || (bias_term && input_blobs.size() < 3))
             return deconvolutiondepthwise_cuda_error(-100, "missing dynamic weights or bias");
         if ((activation_type == 2 && activation_params.w < 1) || ((activation_type == 3 || activation_type == 6) && activation_params.w < 2))
             return -1;
 
-        int ret = forward_dynamic(bottom_blobs, top_blobs, opt);
+        int ret = deconvolutiondepthwise_cuda_dynamic(input_blobs, output_blobs, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed  ret=%d", ret);
             return ret;
         }
 
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
             "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-            top_blobs[0].w, top_blobs[0].h, top_blobs[0].d, top_blobs[0].c, top_blobs[0].dims);
+            output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
         DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG("  *  CUDA DeconvolutionDepthWise forward done");
         return 0;
     }

@@ -10,16 +10,16 @@
 
 namespace ncnn {
 
-int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& top_blob, float sigmoid_scale, float up_offset, float activation_limit);
+    int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit);
 
-class SwiGLU_cuda : public SwiGLU
-{
-public:
-    SwiGLU_cuda();
+    class SwiGLU_cuda : public SwiGLU
+    {
+    public:
+        SwiGLU_cuda();
 
-    using SwiGLU::forward;
-    int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
-};
+        using SwiGLU::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

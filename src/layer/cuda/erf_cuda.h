@@ -10,20 +10,20 @@
 
 namespace ncnn {
 
-int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob);
-int erf_cuda_inplace(CudaMat& bottom_top_blob);
+    int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob);
+    int erf_cuda_inplace(CudaMat& input_blob);
 
-class Erf_cuda : public Erf
-{
-public:
-    Erf_cuda();
+    class Erf_cuda : public Erf
+    {
+    public:
+        Erf_cuda();
 
-    using Erf::forward;
-    int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        using Erf::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
-    using Erf::forward_inplace;
-    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
-};
+        using Erf::forward_inplace;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

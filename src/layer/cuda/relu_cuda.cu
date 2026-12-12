@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "relu_cuda.h"
+
+#if NCNN_CUDA
+
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
     /**
      * CUDA ReLU kernel and its C++ API interface.
      * @param input_blob input tensor - linear array pointer
@@ -13,12 +17,13 @@ namespace ncnn {
      * In CUDA kernel, x (const float* x) is just a pointer to a contiguous memory
      * linear array; it neither knows nor cares about dimensions (shape).
      */
-    __global__ void relu_kernel_cuda(const float* input_blob, float* output_blob, int number, float slope)
+    __global__ void relu_kernel(const float* input_blob, float* output_blob, int number, float slope)
     {
         // calculate global thread index
         unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
         unsigned int idxElement = idx * 4;
-        if (idxElement + 3 < number) {
+        if (idxElement + 3 < number)
+        {
             float4 vec_in = *(float4*)&input_blob[idxElement];
             float4 vec_out;
 
@@ -29,25 +34,37 @@ namespace ncnn {
 
             *(float4*)&output_blob[idxElement] = vec_out;
         }
-        else {
-            for (int i = 0; i < 4; i++) {
+        else
+        {
+            for (int i = 0; i < 4; i++)
+            {
                 unsigned int elem_idx = idxElement + i;
-                if (elem_idx < number) {
+                if (elem_idx < number)
+                {
                     float val = input_blob[elem_idx];
                     output_blob[elem_idx] = val > 0.0f ? val : val * slope;
                 }
             }
         }
     }
-    void relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope)
-    {
-        int threadsPerBlock = 1024;                                                         // threads per block
-        int vec_size = 16 / input_blob.elemsize;                                            // elements per thread (guarantee 16B alignment)
-        int totalThreadsNeeded = (number + vec_size - 1) / vec_size;                        // total threads needed for the entire array
-        int blocksPerGrid = (totalThreadsNeeded + threadsPerBlock - 1) / threadsPerBlock;   // number of thread blocks in grid (ceil division)
 
-        relu_kernel_cuda<<<blocksPerGrid, threadsPerBlock>>>(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), number, slope);
-        // synchronize device; wait for kernel completion. blocks host (CPU) until all device (GPU) operations finish.
-        cudaDeviceSynchronize();
+    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope)
+    {
+        int threads_per_block = 1024;                                                             // threads per block
+        int vec_size = 16 / input_blob.elemsize;                                                  // elements per thread (guarantee 16B alignment)
+        int total_threads_needed = (number + vec_size - 1) / vec_size;                            // total threads needed for the entire array
+        int blocks_per_grid = (total_threads_needed + threads_per_block - 1) / threads_per_block; // number of thread blocks in grid (ceil division)
+
+        relu_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), number, slope);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA ReLU %s failed  kernel launch failed  %s", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
     }
-}
+
+} // namespace ncnn
+
+#endif // NCNN_CUDA

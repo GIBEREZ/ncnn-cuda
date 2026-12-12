@@ -48,12 +48,12 @@ namespace ncnn {
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed because input_blob is empty");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  input_blob is empty");
             return -100;
         }
         if (input_blob.elemsize != 4)
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed because only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  only FP32 input is supported");
             return -100;
         }
 
@@ -62,19 +62,19 @@ namespace ncnn {
 
         if (output_blob.empty() || output_blob.gpu_data == 0)
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed to allocate output_blob");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  output allocation failed");
             return -100;
         }
         if (!dropout_cuda_shapes_match(input_blob, output_blob))
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed because output_blob shape does not match input_blob");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  output_blob shape does not match input_blob");
             return -100;
         }
 
         int ret = dropout_cuda(input_blob, output_blob, scale);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Dropout forward kernel launch failed");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  kernel launch failed");
             return ret;
         }
 
@@ -95,12 +95,12 @@ namespace ncnn {
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
-            NCNN_LOGE("  *  CUDA Dropout inplace failed because input_blob is empty");
+            NCNN_LOGE("  *  CUDA Dropout inplace failed  input_blob is empty");
             return -100;
         }
         if (input_blob.elemsize != 4)
         {
-            NCNN_LOGE("  *  CUDA Dropout inplace failed because only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA Dropout inplace failed  only FP32 input is supported");
             return -100;
         }
 
@@ -109,7 +109,7 @@ namespace ncnn {
             int ret = dropout_cuda_inplace(input_blob, scale);
             if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA Dropout inplace kernel launch failed");
+                NCNN_LOGE("  *  CUDA Dropout inplace failed  kernel launch failed");
                 return ret;
             }
         }

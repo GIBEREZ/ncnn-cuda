@@ -175,18 +175,18 @@ static void rmsnorm_dispatch(T* data, size_t cstep, int groups, int group_size, 
         rmsnorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
 }
 
-int RMSNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const
+int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
 {
-    if (bottom_top_blob.elemsize != 4u && (bottom_top_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
+    if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return rmsnorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (affine && !gamma_data_cuda.gpu_data)
         return rmsnorm_cuda_error(path, "missing device affine weights");
 
-    const int dims = bottom_top_blob.dims;
-    const int w = bottom_top_blob.w;
-    const int h = bottom_top_blob.h;
-    const int d = bottom_top_blob.d;
-    const int channels = bottom_top_blob.c;
+    const int dims = input_blob.dims;
+    const int w = input_blob.w;
+    const int h = input_blob.h;
+    const int d = input_blob.d;
+    const int channels = input_blob.c;
 
     int group_size = 0;
     int groups_per_channel = 0;
@@ -243,12 +243,12 @@ int RMSNorm_cuda::forward_cuda(CudaMat& bottom_top_blob, const Option& opt, cons
     const int groups = channels * groups_per_channel;
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
 
-    if (bottom_top_blob.elemsize == 4u)
-        rmsnorm_dispatch(static_cast<float*>(bottom_top_blob.gpu_data), bottom_top_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+    if (input_blob.elemsize == 4u)
+        rmsnorm_dispatch(static_cast<float*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
     else if (opt.use_bf16_storage)
-        rmsnorm_dispatch(static_cast<RMSNormBFloat16*>(bottom_top_blob.gpu_data), bottom_top_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch(static_cast<RMSNormBFloat16*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
     else
-        rmsnorm_dispatch(static_cast<__half*>(bottom_top_blob.gpu_data), bottom_top_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch(static_cast<__half*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
 
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)

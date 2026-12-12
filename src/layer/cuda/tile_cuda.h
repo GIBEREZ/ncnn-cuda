@@ -10,16 +10,16 @@
 
 namespace ncnn {
 
-int tile_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c);
+    int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c);
 
-class Tile_cuda : public Tile
-{
-public:
-    Tile_cuda();
+    class Tile_cuda : public Tile
+    {
+    public:
+        Tile_cuda();
 
-    using Tile::forward;
-    int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-};
+        using Tile::forward;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+    };
 
 } // namespace ncnn
 

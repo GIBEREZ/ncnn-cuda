@@ -9,6 +9,17 @@
 
 namespace ncnn {
 
+static int erf_check_launch(const char* path)
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Erf %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 static bool erf_cuda_valid(const CudaMat& blob)
 {
     return !blob.empty() && blob.gpu_data
@@ -16,7 +27,7 @@ static bool erf_cuda_valid(const CudaMat& blob)
            && blob.elemsize == sizeof(float);
 }
 
-__global__ void erf_cuda_kernel(const float* input, float* output, int size)
+__global__ void erf_kernel(const float* input, float* output, int size)
 {
     const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     if (index + 3 < size)
@@ -45,9 +56,9 @@ static int erf_cuda_launch(const float* input, float* output, int size)
     const int vector_count = (size + 3) / 4;
     const int grid_size = (vector_count + block_size - 1) / block_size;
 
-    erf_cuda_kernel<<<grid_size, block_size>>>(input, output, size);
+    erf_kernel<<<grid_size, block_size>>>(input, output, size);
 
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    return erf_check_launch(input == output ? "inplace" : "forward");
 }
 
 int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob)
@@ -55,18 +66,16 @@ int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob)
     if (!erf_cuda_valid(input_blob) || !output_blob.gpu_data || output_blob.elemsize != sizeof(float))
         return -100;
 
-    cudaGetLastError();
     return erf_cuda_launch(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), input_blob.total());
 }
 
-int erf_cuda_inplace(CudaMat& bottom_top_blob)
+int erf_cuda_inplace(CudaMat& input_blob)
 {
-    if (!erf_cuda_valid(bottom_top_blob))
+    if (!erf_cuda_valid(input_blob))
         return -100;
 
-    float* data = static_cast<float*>(bottom_top_blob.gpu_data);
-    cudaGetLastError();
-    return erf_cuda_launch(data, data, bottom_top_blob.total());
+    float* data = static_cast<float*>(input_blob.gpu_data);
+    return erf_cuda_launch(data, data, input_blob.total());
 }
 
 } // namespace ncnn

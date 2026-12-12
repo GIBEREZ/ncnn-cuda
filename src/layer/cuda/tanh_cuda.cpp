@@ -3,20 +3,38 @@
 
 #include "tanh_cuda.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
 
-int tanh_cuda_inplace(CudaMat& bottom_top_blob);
+    TanH_cuda::TanH_cuda()
+    {
+        one_blob_only = true;
+        support_inplace = true;
+        support_cuda = true;
+    }
 
-TanH_cuda::TanH_cuda()
-{
-    one_blob_only = true;
-    support_inplace = true;
-    support_cuda = true;
-}
+    int TanH_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    {
+        NCNN_LOGE("  *  Running CUDA TanH inplace");
+        if (input_blob.empty() || !input_blob.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA TanH inplace failed  input_blob is empty");
+            return -100;
+        }
 
-int TanH_cuda::forward_inplace(CudaMat& bottom_top_blob, const Option& /*opt*/) const
-{
-    return tanh_cuda_inplace(bottom_top_blob);
-}
+        const int ret = tanh_cuda_inplace(input_blob);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA TanH inplace failed  tanh_cuda_inplace returned %d", ret);
+            return ret;
+        }
+
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA TanH inplace done");
+        return 0;
+    }
 
 } // namespace ncnn
+
+#endif // NCNN_CUDA

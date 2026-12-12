@@ -3,35 +3,31 @@
 
 #ifndef NCNN_BATCHNORM_CUDA_H
 #define NCNN_BATCHNORM_CUDA_H
-#include "layer.h"
+
+#if NCNN_CUDA
+
+#include "batchnorm.h"
 
 namespace ncnn {
-    class BatchNorm_cuda : public Layer
+
+    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data);
+
+    class BatchNorm_cuda : public BatchNorm
     {
     public:
         BatchNorm_cuda();
-        int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
 
         using Layer::forward_inplace;
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
-        int batchnorm_precompute();
-        int batchnorm_cuda_inplace(CudaMat& input_blob) const;
-    public:
-        // param
-        int channels;
-        float eps;
-
-        // model
-        CudaMat slope_data;
-        CudaMat mean_data;
-        CudaMat var_data;
-        CudaMat bias_data;
-
-        CudaMat a_data;
-        CudaMat b_data;
+    private:
+        CudaMat a_data_gpu;
+        CudaMat b_data_gpu;
     };
-}
 
-#endif //NCNN_BATCHNORM_CUDA_H
+} // namespace ncnn
+
+#endif // NCNN_CUDA
+
+#endif // NCNN_BATCHNORM_CUDA_H

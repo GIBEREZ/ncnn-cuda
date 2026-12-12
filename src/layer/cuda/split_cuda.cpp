@@ -7,21 +7,30 @@
 
 namespace ncnn {
 
-Split_cuda::Split_cuda()
-{
-    support_cuda = true;
-}
-
-int Split_cuda::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& /*opt*/) const
-{
-    const CudaMat& bottom_blob = bottom_blobs[0];
-    for (size_t i = 0; i < top_blobs.size(); i++)
+    Split_cuda::Split_cuda()
     {
-        top_blobs[i] = bottom_blob;
+        support_cuda = true;
     }
 
-    return 0;
-}
+    int Split_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
+    {
+        NCNN_LOGE("  *  Running CUDA Split forward  outputs=%zu", output_blobs.size());
+        if (input_blobs.empty() || input_blobs[0].empty() || !input_blobs[0].gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Split forward failed  missing or empty input");
+            return -1;
+        }
+        const CudaMat& input_blob = input_blobs[0];
+        for (size_t i = 0; i < output_blobs.size(); i++)
+        {
+            output_blobs[i] = input_blob;
+            const CudaMat& out = output_blobs[i];
+            NCNN_LOGE("  *  forward output_blob[%zu] w=%d,h=%d,d=%d,c=%d,dims=%d", i, out.w, out.h, out.d, out.c, out.dims);
+        }
+
+        NCNN_LOGE("  *  CUDA Split forward done");
+        return 0;
+    }
 
 } // namespace ncnn
 

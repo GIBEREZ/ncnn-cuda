@@ -14,9 +14,9 @@ namespace ncnn {
     inline int deconvolution_cuda_error(int code, const char* reason)
     {
 #if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA Deconvolution forward failed: %s\n", reason);
+        fprintf(stderr, "  *  CUDA Deconvolution forward failed  %s\n", reason);
 #else
-        NCNN_LOGE("  *  CUDA Deconvolution forward failed: %s", reason);
+        NCNN_LOGE("  *  CUDA Deconvolution forward failed  %s", reason);
 #endif
         return code;
     }
@@ -35,19 +35,19 @@ namespace ncnn {
         int upload_model(const Option& opt) override;
 
         using Deconvolution::forward;
-        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
         int prepare_model16(bool bf16) const;
-        int forward_cuda(
-            const CudaMat& bottom_blob,
+        int deconvolution_cuda(
+            const CudaMat& input_blob,
             const CudaMat& weight_blob,
             const CudaMat& bias_blob,
             int inch,
-            CudaMat& top_blob, const Option& opt) const;
+            CudaMat& output_blob, const Option& opt) const;
 
-        int forward_dynamic(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
+        int deconvolution_cuda_dynamic(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const;
 
     private:
         mutable std::mutex weight_mutex;

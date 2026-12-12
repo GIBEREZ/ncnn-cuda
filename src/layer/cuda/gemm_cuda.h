@@ -9,12 +9,18 @@
 #if NCNN_CUDA
 
 #if NCNN_STDIO && defined(NDEBUG)
-#define GEMM_CUDA_ERROR_LOG(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while (0)
+#define GEMM_CUDA_ERROR_LOG(...)      \
+    do                                \
+    {                                 \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n");        \
+    } while (0)
 #else
 #define GEMM_CUDA_ERROR_LOG(...) NCNN_LOGE(__VA_ARGS__)
 #endif
 
 namespace ncnn {
+
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta);
@@ -28,15 +34,16 @@ namespace ncnn {
 
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        int forward_cuda(const CudaMat* inputs, size_t input_count, CudaMat& output) const;
+        int run(const CudaMat* inputs, size_t input_count, CudaMat& output) const;
 
         CudaMat model_A;
         CudaMat model_B;
         CudaMat model_C;
     };
+
 } // namespace ncnn
 
 #endif // NCNN_CUDA

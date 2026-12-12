@@ -3,20 +3,30 @@
 
 #ifndef NCNN_SIGMOID_CUDA_H
 #define NCNN_SIGMOID_CUDA_H
+
 #include "layer.h"
 
+#if NCNN_CUDA
+
 namespace ncnn {
-int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob);
-int sigmoid_cuda_inplace(CudaMat& input_blob);
+
+    int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob);
+    int sigmoid_cuda_inplace(CudaMat& input_blob);
+
     class Sigmoid_cuda : public Layer
     {
-        public:
+    public:
         Sigmoid_cuda();
+
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+
         using Layer::forward_inplace;
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
     };
-}
 
-#endif //NCNN_SIGMOID_CUDA_H
+} // namespace ncnn
+
+#endif // NCNN_CUDA
+
+#endif // NCNN_SIGMOID_CUDA_H

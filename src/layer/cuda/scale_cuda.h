@@ -11,22 +11,22 @@
 
 namespace ncnn {
 
-int scale_cuda(CudaMat& bottom_top_blob, const CudaMat& scale_data, const CudaMat& bias_data);
+    int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data);
 
-class Scale_cuda : public Scale
-{
-public:
-    Scale_cuda();
+    class Scale_cuda : public Scale
+    {
+    public:
+        Scale_cuda();
 
-    int load_model(const ModelBin& mb) override;
+        int load_model(const ModelBin& mb) override;
 
-    using Layer::forward_inplace;
-    int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
-    int forward_inplace(std::vector<CudaMat>& bottom_top_blobs, const Option& opt) const override;
+        using Layer::forward_inplace;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const override;
 
-    CudaMat scale_data_gpu;
-    CudaMat bias_data_gpu;
-};
+        CudaMat scale_data_gpu;
+        CudaMat bias_data_gpu;
+    };
 
 } // namespace ncnn
 

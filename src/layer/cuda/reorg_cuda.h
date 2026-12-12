@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int reorg_cuda(const CudaMat& bottom_blob, CudaMat& top_blob, int stride, int mode);
+    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode);
 
     class Reorg_cuda : public Reorg
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         Reorg_cuda();
 
         using Reorg::forward;
-        int forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
     };
 
 } // namespace ncnn

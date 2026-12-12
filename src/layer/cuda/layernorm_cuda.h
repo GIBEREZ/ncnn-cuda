@@ -19,14 +19,14 @@ namespace ncnn {
         int load_model(const ModelBin& mb) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input, CudaMat& output, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
         using LayerNorm::forward_inplace;
-        int forward_inplace(CudaMat& bottom_top_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
     private:
-        int run(const CudaMat& input, CudaMat& output, const Option& opt, bool inplace) const;
-        int forward_cuda(CudaMat& bottom_top_blob, const Option& opt, const char* path) const;
+        int run(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, bool inplace) const;
+        int layernorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const;
 
         CudaMat gamma_data_cuda;
         CudaMat beta_data_cuda;

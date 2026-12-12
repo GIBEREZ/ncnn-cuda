@@ -13,8 +13,7 @@ namespace ncnn {
 
     static const int axis_permutations_2d[2][2] = {
         {0, 1},
-        {1, 0}
-    };
+        {1, 0}};
 
     static const int axis_permutations_3d[6][3] = {
         {0, 1, 2},
@@ -22,8 +21,7 @@ namespace ncnn {
         {0, 2, 1},
         {2, 0, 1},
         {1, 2, 0},
-        {2, 1, 0}
-    };
+        {2, 1, 0}};
 
     static const int axis_permutations_4d[24][4] = {
         {0, 1, 2, 3},
@@ -49,8 +47,7 @@ namespace ncnn {
         {1, 3, 2, 0},
         {3, 1, 2, 0},
         {2, 3, 1, 0},
-        {3, 2, 1, 0}
-    };
+        {3, 2, 1, 0}};
 
     Permute_cuda::Permute_cuda()
     {
@@ -61,70 +58,72 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Permute_cuda::forward(const CudaMat& bottom_blob, CudaMat& top_blob, const Option& opt) const
+    int Permute_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
 #if NCNN_PERMUTE_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Permute forward  order_type=%d", order_type);
 #endif
-        if (bottom_blob.empty() || !bottom_blob.gpu_data)
+        if (input_blob.empty() || !input_blob.gpu_data)
         {
-            NCNN_LOGE("  *  CUDA Permute forward error: input is empty");
+            NCNN_LOGE("  *  CUDA Permute forward failed  input is empty");
             return -100;
         }
 
-        const int dims = bottom_blob.dims;
+        const int dims = input_blob.dims;
         if (dims == 1 || order_type == 0)
         {
-            top_blob = bottom_blob;
+            output_blob = input_blob;
         }
         else
         {
-            if (dims < 2 || dims > 4 || order_type < 0 || order_type >= (dims == 2 ? 2 : dims == 3 ? 6 : 24))
+            if (dims < 2 || dims > 4 || order_type < 0 || order_type >= (dims == 2 ? 2 : dims == 3 ? 6
+                                                                                                   : 24))
             {
-                NCNN_LOGE("  *  CUDA Permute forward error: invalid dims=%d order_type=%d", dims, order_type);
+                NCNN_LOGE("  *  CUDA Permute forward failed  invalid dims=%d order_type=%d", dims, order_type);
                 return -1;
             }
-            if (bottom_blob.elemsize != sizeof(float)
-                    && !(bottom_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+            if (input_blob.elemsize != sizeof(float)
+                && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
             {
-                NCNN_LOGE("  *  CUDA Permute forward error: unsupported input storage");
+                NCNN_LOGE("  *  CUDA Permute forward failed  unsupported input storage");
                 return -1;
             }
 
-            const int* axes = dims == 2 ? axis_permutations_2d[order_type]
-                              : dims == 3 ? axis_permutations_3d[order_type] : axis_permutations_4d[order_type];
-            const int shape[] = {bottom_blob.w, bottom_blob.h, dims == 3 ? bottom_blob.c : bottom_blob.d, bottom_blob.c};
+            const int* axes = dims == 2   ? axis_permutations_2d[order_type]
+                              : dims == 3 ? axis_permutations_3d[order_type]
+                                          : axis_permutations_4d[order_type];
+            const int shape[] = {input_blob.w, input_blob.h, dims == 3 ? input_blob.c : input_blob.d, input_blob.c};
             const int outw = shape[axes[0]];
             const int outh = shape[axes[1]];
             const int outd = dims == 4 ? shape[axes[2]] : 1;
             const int outc = dims >= 3 ? shape[axes[dims - 1]] : 1;
-            const bool reuse_output = top_blob.dims == dims && top_blob.w == outw && top_blob.h == outh
-                                      && top_blob.d == outd && top_blob.c == outc && top_blob.elemsize == bottom_blob.elemsize
-                                      && top_blob.allocator == opt.blob_cudaallocator && top_blob.gpu_data
-                                      && top_blob.gpu_data != bottom_blob.gpu_data;
+            const bool reuse_output = output_blob.dims == dims && output_blob.w == outw && output_blob.h == outh
+                                      && output_blob.d == outd && output_blob.c == outc && output_blob.elemsize == input_blob.elemsize
+                                      && output_blob.allocator == opt.blob_cudaallocator && output_blob.gpu_data
+                                      && output_blob.gpu_data != input_blob.gpu_data;
             if (!reuse_output)
             {
                 if (dims == 2)
-                    top_blob.create(outw, outh, bottom_blob.elemsize, opt.blob_cudaallocator);
+                    output_blob.create(outw, outh, input_blob.elemsize, opt.blob_cudaallocator);
                 else if (dims == 3)
-                    top_blob.create(outw, outh, outc, bottom_blob.elemsize, opt.blob_cudaallocator);
+                    output_blob.create(outw, outh, outc, input_blob.elemsize, opt.blob_cudaallocator);
                 else
-                    top_blob.create(outw, outh, outd, outc, bottom_blob.elemsize, opt.blob_cudaallocator);
+                    output_blob.create(outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator);
             }
-            if (top_blob.empty() || !top_blob.gpu_data)
+            if (output_blob.empty() || !output_blob.gpu_data)
             {
-                NCNN_LOGE("  *  CUDA Permute forward error: output allocation failed");
+                NCNN_LOGE("  *  CUDA Permute forward failed  output allocation failed");
                 return -100;
             }
 
-            const int ret = bottom_blob.elemsize == 2u ? permute_cuda_16bit(bottom_blob, top_blob, axes)
-                                                       : permute_cuda(bottom_blob, top_blob, order_type);
+            const int ret = input_blob.elemsize == 2u ? permute_cuda_16bit(input_blob, output_blob, axes)
+                                                      : permute_cuda(input_blob, output_blob, order_type);
             if (ret)
                 return ret;
         }
 
 #if NCNN_PERMUTE_CUDA_DEBUG
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", top_blob.w, top_blob.h, top_blob.d, top_blob.c, top_blob.dims);
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Permute forward done");
 #endif
         return 0;
