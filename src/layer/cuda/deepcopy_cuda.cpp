@@ -5,10 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_DEEPCOPY_CUDA_DEBUG
-#define NCNN_DEEPCOPY_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     DeepCopy_cuda::DeepCopy_cuda()
@@ -16,13 +12,14 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int DeepCopy_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
     {
-#if NCNN_DEEPCOPY_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA DeepCopy forward");
-#endif
 
         if (input_blob.empty() || input_blob.gpu_data == nullptr)
         {
@@ -48,10 +45,8 @@ namespace ncnn {
             return -100;
         }
 
-#if NCNN_DEEPCOPY_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA DeepCopy forward done");
-#endif
 
         return 0;
     }
