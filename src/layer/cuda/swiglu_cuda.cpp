@@ -5,28 +5,20 @@
 
 #if NCNN_CUDA
 
-#include <stdlib.h>
-
 namespace ncnn {
-
-    static bool swiglu_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     SwiGLU_cuda::SwiGLU_cuda()
     {
         one_blob_only = false;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int SwiGLU_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
+    int SwiGLU_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-        const bool debug = swiglu_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA SwiGLU forward  sigmoid_scale=%.4f up_offset=%.4f activation_limit=%.4f", sigmoid_scale, up_offset, activation_limit);
+        NCNN_LOGE("  *  Running CUDA SwiGLU forward  sigmoid_scale=%.4f up_offset=%.4f activation_limit=%.4f", sigmoid_scale, up_offset, activation_limit);
 
         if (input_blobs.size() != 2)
         {
@@ -38,9 +30,10 @@ namespace ncnn {
         const CudaMat& up = input_blobs[1];
         if (gate.empty() || up.empty() || !gate.gpu_data || !up.gpu_data
             || gate.dims < 1 || gate.dims > 4
-            || gate.elemsize != sizeof(float) || up.elemsize != sizeof(float))
+            || gate.elemsize != up.elemsize
+            || (gate.elemsize != sizeof(float) && !(gate.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA SwiGLU forward failed  inputs must be non-empty FP32 tensors");
+            NCNN_LOGE("  *  CUDA SwiGLU forward failed  expected non-empty tensors with matching FP32, FP16 or BF16 storage");
             return -1;
         }
 
@@ -64,7 +57,7 @@ namespace ncnn {
         if (!output_matches)
         {
             output_blob.release();
-            output_blob.create_like(gate);
+            output_blob.create_like(gate, opt.blob_cudaallocator);
         }
         if (output_blob.empty() || !output_blob.gpu_data)
         {
@@ -72,18 +65,15 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = swiglu_cuda(gate, up, output_blob, sigmoid_scale, up_offset, activation_limit);
+        const int ret = swiglu_cuda(gate, up, output_blob, sigmoid_scale, up_offset, activation_limit, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA SwiGLU forward failed  kernel launch error %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA SwiGLU forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA SwiGLU forward done");
 
         return 0;
     }

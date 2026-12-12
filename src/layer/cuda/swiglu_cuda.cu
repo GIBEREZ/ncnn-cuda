@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
 #include <float.h>
 
 namespace ncnn {
@@ -73,40 +74,84 @@ static __global__ void swiglu_channel_kernel(const float* __restrict__ gate, con
     }
 }
 
-int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit)
+template<bool bf16>
+static __global__ void swiglu_16_kernel(const unsigned short* gate, const unsigned short* up, unsigned short* output,
+                                       int count, int channel_size, int gate_padding, int up_padding, int output_padding,
+                                       float sigmoid_scale, float up_offset, float climit, float mlimit)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = gate_padding || up_padding || output_padding ? i / channel_size : 0;
+    const unsigned short gbits = gate[i + q * gate_padding];
+    const unsigned short ubits = up[i + q * up_padding];
+    const float g = bf16 ? __uint_as_float((unsigned int)gbits << 16) : __half2float(__ushort_as_half(gbits));
+    const float u = bf16 ? __uint_as_float((unsigned int)ubits << 16) : __half2float(__ushort_as_half(ubits));
+    const float y = swiglu_scalar(g, u, sigmoid_scale, up_offset, climit, mlimit);
+    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
+                                         : __half_as_ushort(__float2half_rn(y));
+}
+
+int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit, const Option& opt)
 {
     const int channel_size = gate.w * gate.h * gate.d;
-    if (channel_size <= 0 || gate.c <= 0 || gate.cstep < (size_t)channel_size)
+    if (channel_size <= 0 || gate.c <= 0 || gate.cstep < (size_t)channel_size
+        || up.cstep < (size_t)channel_size || output_blob.cstep < (size_t)channel_size)
+    {
+        NCNN_LOGE("  *  CUDA SwiGLU forward failed  invalid channel layout");
         return -1;
+    }
 
     const float climit = activation_limit > 0.f ? activation_limit : FLT_MAX;
     const float mlimit = -climit;
-    const float* gate_ptr = static_cast<const float*>(gate.gpu_data);
-    const float* up_ptr = static_cast<const float*>(up.gpu_data);
-    float* output_ptr = static_cast<float*>(output_blob.gpu_data);
-
-    const int block_size = 256;
-    const int vectors_per_channel = (channel_size + 3) / 4;
-
-    if (gate.c == 1)
+    if (gate.elemsize == 2u)
     {
-        const int grid_size = (vectors_per_channel + block_size - 1) / block_size;
-        swiglu_contiguous_kernel<<<grid_size, block_size>>>(gate_ptr, up_ptr, output_ptr, channel_size,
-                                                             sigmoid_scale, up_offset, climit, mlimit);
-    }
-    else if (gate.cstep == (size_t)channel_size)
-    {
-        const int total_size = channel_size * gate.c;
-        const int vector_count = (total_size + 3) / 4;
-        const int grid_size = (vector_count + block_size - 1) / block_size;
-        swiglu_contiguous_kernel<<<grid_size, block_size>>>(gate_ptr, up_ptr, output_ptr, total_size,
-                                                             sigmoid_scale, up_offset, climit, mlimit);
+        const int count = channel_size * gate.c;
+        const int gate_padding = (int)gate.cstep - channel_size;
+        const int up_padding = (int)up.cstep - channel_size;
+        const int output_padding = (int)output_blob.cstep - channel_size;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        const unsigned short* g = static_cast<const unsigned short*>(gate.gpu_data);
+        const unsigned short* u = static_cast<const unsigned short*>(up.gpu_data);
+        unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
+        if (opt.use_bf16_storage)
+            swiglu_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(g, u, dst, count, channel_size, gate_padding, up_padding,
+                                                                         output_padding, sigmoid_scale, up_offset, climit, mlimit);
+        else
+            swiglu_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(g, u, dst, count, channel_size, gate_padding, up_padding,
+                                                                          output_padding, sigmoid_scale, up_offset, climit, mlimit);
     }
     else
     {
-        const dim3 grid((vectors_per_channel + block_size - 1) / block_size, gate.c);
-        swiglu_channel_kernel<<<grid, block_size>>>(gate_ptr, up_ptr, output_ptr, channel_size, gate.cstep,
-                                                     sigmoid_scale, up_offset, climit, mlimit);
+        const float* gate_ptr = static_cast<const float*>(gate.gpu_data);
+        const float* up_ptr = static_cast<const float*>(up.gpu_data);
+        float* output_ptr = static_cast<float*>(output_blob.gpu_data);
+
+        const int block_size = 256;
+        const int vectors_per_channel = (channel_size + 3) / 4;
+
+        if (gate.c == 1)
+        {
+            const int grid_size = (vectors_per_channel + block_size - 1) / block_size;
+            swiglu_contiguous_kernel<<<grid_size, block_size>>>(gate_ptr, up_ptr, output_ptr, channel_size,
+                                                                 sigmoid_scale, up_offset, climit, mlimit);
+        }
+        else if (gate.cstep == (size_t)channel_size)
+        {
+            const int total_size = channel_size * gate.c;
+            const int vector_count = (total_size + 3) / 4;
+            const int grid_size = (vector_count + block_size - 1) / block_size;
+            swiglu_contiguous_kernel<<<grid_size, block_size>>>(gate_ptr, up_ptr, output_ptr, total_size,
+                                                                 sigmoid_scale, up_offset, climit, mlimit);
+        }
+        else
+        {
+            const dim3 grid((vectors_per_channel + block_size - 1) / block_size, gate.c);
+            swiglu_channel_kernel<<<grid, block_size>>>(gate_ptr, up_ptr, output_ptr, channel_size, gate.cstep,
+                                                         sigmoid_scale, up_offset, climit, mlimit);
+        }
     }
 
     const cudaError_t err = cudaGetLastError();

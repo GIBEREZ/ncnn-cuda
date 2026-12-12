@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit);
+    int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit, const Option& opt);
 
     class SwiGLU_cuda : public SwiGLU
     {
