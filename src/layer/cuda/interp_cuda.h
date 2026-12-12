@@ -11,7 +11,7 @@
 namespace ncnn {
 
     int interp_cuda(const CudaMat& bottom, CudaMat& top, int resize_type,
-                            float scale_x, float scale_y, int align_corner);
+                    float scale_x, float scale_y, int align_corner, bool bf16);
 
     class Interp_cuda : public Interp
     {
