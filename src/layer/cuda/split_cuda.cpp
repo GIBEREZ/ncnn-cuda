@@ -10,6 +10,9 @@ namespace ncnn {
     Split_cuda::Split_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int Split_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
@@ -24,8 +27,7 @@ namespace ncnn {
         for (size_t i = 0; i < output_blobs.size(); i++)
         {
             output_blobs[i] = input_blob;
-            const CudaMat& out = output_blobs[i];
-            NCNN_LOGE("  *  forward output_blob[%zu] w=%d,h=%d,d=%d,c=%d,dims=%d", i, out.w, out.h, out.d, out.c, out.dims);
+            NCNN_LOGE("  *  forward output_blob[%zu] w=%d,h=%d,d=%d,c=%d,dims=%d", i, output_blobs[i].w, output_blobs[i].h, output_blobs[i].d, output_blobs[i].c, output_blobs[i].dims);
         }
 
         NCNN_LOGE("  *  CUDA Split forward done");
