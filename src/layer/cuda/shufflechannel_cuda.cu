@@ -11,9 +11,9 @@ namespace ncnn {
 
 namespace {
 
-template<bool VECTOR>
-__global__ void shufflechannel_kernel(const float* __restrict__ bottom,
-                                      float* __restrict__ top,
+template<bool VECTOR, typename Vec4, typename T>
+__global__ void shufflechannel_kernel(const T* __restrict__ bottom,
+                                      T* __restrict__ top,
                                       int channels,
                                       int group_channels,
                                       int channels_per_group,
@@ -26,8 +26,8 @@ __global__ void shufflechannel_kernel(const float* __restrict__ bottom,
         return;
 
     const size_t source_channel = (size_t)(output_channel % group_channels) * channels_per_group + output_channel / group_channels;
-    const float* src = bottom + source_channel * in_cstep;
-    float* dst = top + (size_t)output_channel * out_cstep;
+    const T* src = bottom + source_channel * in_cstep;
+    T* dst = top + (size_t)output_channel * out_cstep;
 
     const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -36,7 +36,7 @@ __global__ void shufflechannel_kernel(const float* __restrict__ bottom,
         const size_t vector_count = feature_elems / 4;
         if (index < vector_count)
         {
-            reinterpret_cast<float4*>(dst)[index] = reinterpret_cast<const float4*>(src)[index];
+            reinterpret_cast<Vec4*>(dst)[index] = reinterpret_cast<const Vec4*>(src)[index];
             return;
         }
 
@@ -54,6 +54,7 @@ __global__ void shufflechannel_kernel(const float* __restrict__ bottom,
     }
 }
 
+template<typename T, typename Vec4>
 static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
 {
     const int channels = input_blob.c;
@@ -61,21 +62,22 @@ static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob
     const int channels_per_group = channels / group_channels;
     const size_t feature_elems = (size_t)input_blob.w * input_blob.h * input_blob.d;
 
-    const int threads = 256;
+    const int threads_per_block = 256;
     const size_t channels_per_grid = channels < 65535 ? channels : 65535;
     const size_t channel_blocks = ((size_t)channels + channels_per_grid - 1) / channels_per_grid;
-    const bool vectorized = input_blob.cstep % 4 == 0 && output_blob.cstep % 4 == 0;
+    const bool vectorized = input_blob.cstep % 4 == 0 && output_blob.cstep % 4 == 0
+                            && (size_t)input_blob.gpu_data % alignof(Vec4) == 0
+                            && (size_t)output_blob.gpu_data % alignof(Vec4) == 0;
     const size_t work_items = vectorized ? feature_elems / 4 + (feature_elems % 4 != 0) : feature_elems;
-    const dim3 grid((unsigned int)((work_items + threads - 1) / threads),
-                    (unsigned int)channels_per_grid,
-                    (unsigned int)channel_blocks);
-    const dim3 block(threads);
+    const dim3 blocks_per_grid((unsigned int)((work_items + threads_per_block - 1) / threads_per_block),
+                               (unsigned int)channels_per_grid,
+                               (unsigned int)channel_blocks);
 
     if (vectorized)
     {
-        shufflechannel_kernel<true><<<grid, block>>>(
-            static_cast<const float*>(input_blob.gpu_data),
-            static_cast<float*>(output_blob.gpu_data),
+        shufflechannel_kernel<true, Vec4><<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const T*>(input_blob.gpu_data),
+            static_cast<T*>(output_blob.gpu_data),
             channels,
             group_channels,
             channels_per_group,
@@ -85,9 +87,9 @@ static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob
     }
     else
     {
-        shufflechannel_kernel<false><<<grid, block>>>(
-            static_cast<const float*>(input_blob.gpu_data),
-            static_cast<float*>(output_blob.gpu_data),
+        shufflechannel_kernel<false, Vec4><<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const T*>(input_blob.gpu_data),
+            static_cast<T*>(output_blob.gpu_data),
             channels,
             group_channels,
             channels_per_group,
@@ -110,7 +112,10 @@ static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob
 
 int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
 {
-    return launch_shufflechannel(input_blob, output_blob, group, reverse);
+    if (input_blob.elemsize == 2u)
+        return launch_shufflechannel<unsigned short, ushort4>(input_blob, output_blob, group, reverse);
+
+    return launch_shufflechannel<float, float4>(input_blob, output_blob, group, reverse);
 }
 
 } // namespace ncnn
