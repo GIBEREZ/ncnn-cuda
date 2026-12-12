@@ -10,6 +10,8 @@ namespace ncnn {
     BatchNorm_cuda::BatchNorm_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int BatchNorm_cuda::load_model(const ModelBin& mb)
@@ -41,12 +43,12 @@ namespace ncnn {
         return 0;
     }
 
-    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA BatchNorm inplace  channels=%d eps=%g", channels, eps);
-        if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(float))
+        if (input_blob.empty() || !input_blob.gpu_data || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  input_blob is empty or not FP32");
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  empty input or unsupported storage type");
             return -100;
         }
         if (input_blob.dims < 1 || input_blob.dims > 4)
@@ -64,7 +66,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = batchnorm_cuda_inplace(input_blob, a_data_gpu, b_data_gpu);
+        const int ret = batchnorm_cuda_inplace(input_blob, a_data_gpu, b_data_gpu, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BatchNorm inplace failed  batchnorm_cuda_inplace returned %d", ret);

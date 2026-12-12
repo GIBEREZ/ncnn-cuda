@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data);
+    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, const Option& opt);
 
     class BatchNorm_cuda : public BatchNorm
     {
