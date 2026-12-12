@@ -13,6 +13,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int SELU_cuda::load_param(const ParamDict& pd)
@@ -42,7 +44,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = selu_cuda(input_blob, output_blob, alpha, lambda);
+        const int ret = selu_cuda(input_blob, output_blob, alpha, lambda, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA SELU forward failed  selu_cuda returned %d", ret);
@@ -54,7 +56,7 @@ namespace ncnn {
         return 0;
     }
 
-    int SELU_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int SELU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA SELU inplace  alpha=%.4f lambda=%.4f", alpha, lambda);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -63,7 +65,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = selu_cuda_inplace(input_blob, alpha, lambda);
+        const int ret = selu_cuda_inplace(input_blob, alpha, lambda, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA SELU inplace failed  selu_cuda_inplace returned %d", ret);

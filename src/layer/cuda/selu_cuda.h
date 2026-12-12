@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int selu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float lambda);
-    int selu_cuda_inplace(CudaMat& input_blob, float alpha, float lambda);
+    int selu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float lambda, const Option& opt);
+    int selu_cuda_inplace(CudaMat& input_blob, float alpha, float lambda, const Option& opt);
 
     class SELU_cuda : public Layer
     {
