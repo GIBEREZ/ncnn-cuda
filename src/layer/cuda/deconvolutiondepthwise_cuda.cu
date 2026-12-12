@@ -388,6 +388,81 @@ __global__ void deconvolutiondepthwise_group_kernel(
     output[(size_t)oc * out_cstep + spatial] = encode<T>(deconvolutiondepthwise_cuda_activation(sum, activation_type, act_param0, act_param1));
 }
 
+// Two output channels share a six-row input strip. Traverse it backwards
+// so each of the four output rows keeps the generic q, ky, kx order.
+static __global__ void deconvolutiondepthwise_group_3x3s1_kernel(
+    const float* __restrict__ input, const float* __restrict__ weight, const float* bias, float* output,
+    size_t in_cstep, size_t out_cstep, size_t weight_cstep, int inw, int inh, int outw, int outh,
+    int inch_g, int outch_g, int crop_left, int crop_top, int activation_type, float act_param0, float act_param1)
+{
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    const int oy = (blockIdx.y * blockDim.y + threadIdx.y) * 4;
+    if (ox >= outw || oy >= outh)
+        return;
+
+    const int oc = blockIdx.z * 2;
+    const int g = oc / outch_g;
+    const int p = oc - g * outch_g;
+    const int raw_x = ox + crop_left;
+    const int raw_y = oy + crop_top;
+
+    float sums[2][4];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+    {
+        const float initial = bias ? bias[oc + i] : 0.f;
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+            sums[i][r] = initial;
+    }
+
+    for (int q = 0; q < inch_g; q++)
+    {
+        const int ic = g * inch_g + q;
+        const float* inptr = input + (size_t)ic * in_cstep;
+        const float* kptr = weight + (size_t)ic * weight_cstep + (size_t)p * 9;
+#pragma unroll
+        for (int dy = 3; dy >= -2; dy--)
+        {
+            const unsigned int sy = (unsigned int)raw_y + dy;
+            if (sy >= (unsigned int)inh)
+                continue;
+
+#pragma unroll
+            for (int kx = 0; kx < 3; kx++)
+            {
+                const int sx = raw_x - kx;
+                if ((unsigned int)sx >= (unsigned int)inw)
+                    continue;
+
+                const float v = inptr[(size_t)sy * inw + sx];
+#pragma unroll
+                for (int r = 0; r < 4; r++)
+                {
+                    const int ky = r - dy;
+                    if ((unsigned int)ky < 3u)
+                    {
+                        sums[0][r] += v * kptr[ky * 3 + kx];
+                        sums[1][r] += v * kptr[9 + ky * 3 + kx];
+                    }
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+    {
+        float* outptr = output + (size_t)(oc + i) * out_cstep + oy * outw + ox;
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+        {
+            if (oy + r < outh)
+                outptr[r * outw] = deconvolutiondepthwise_cuda_activation(sums[i][r], activation_type, act_param0, act_param1);
+        }
+    }
+}
+
 static int deconvolutiondepthwise_cuda_launch(
     const CudaMat& input_blob,
     const CudaMat& weight_blob,
@@ -455,17 +530,22 @@ static int deconvolutiondepthwise_cuda_launch(
         return ret;
 
     const bool reuse_top_blob = !output_blob.empty()
+                                && output_blob.allocator == opt.blob_cudaallocator
+                                && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1
                                 && output_blob.gpu_data != input_blob.gpu_data
+                                && output_blob.gpu_data != weight_blob.gpu_data
+                                && output_blob.gpu_data != bias_blob.gpu_data
                                 && output_blob.elemsize == bytes
                                 && output_blob.w == shape.out_w
                                 && output_blob.h == shape.out_h
                                 && output_blob.c == outch
                                 && output_blob.dims == 3;
+    CudaMat new_output;
+    CudaMat& output = reuse_top_blob ? output_blob : new_output;
     if (!reuse_top_blob)
     {
-        output_blob.release();
-        output_blob.create(shape.out_w, shape.out_h, outch, bytes);
-        if (output_blob.empty())
+        output.create(shape.out_w, shape.out_h, outch, bytes, opt.blob_cudaallocator);
+        if (output.empty())
             return deconvolutiondepthwise_cuda_error(-100, "output allocation failed");
     }
 
@@ -478,19 +558,19 @@ static int deconvolutiondepthwise_cuda_launch(
         const T* input_ptr = static_cast<const T*>(input_blob.gpu_data);
         const T* weight_ptr = static_cast<const T*>(weight_blob.gpu_data);
         const T* bias_ptr = bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0;
-        T* output_ptr = static_cast<T*>(output_blob.gpu_data);
+        T* output_ptr = static_cast<T*>(output.gpu_data);
 
-        const int threads = 256;
-        const int blocks = ((int)total + threads - 1) / threads;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = ((int)total - 1) / threads_per_block + 1;
         if (inch == group && outch == group)
         {
-            deconvolutiondepthwise_depthwise_kernel<<<blocks, threads>>>(
+            deconvolutiondepthwise_depthwise_kernel<<<blocks_per_grid, threads_per_block>>>(
                 input_ptr,
                 weight_ptr,
                 bias_ptr,
                 output_ptr,
                 input_blob.cstep,
-                output_blob.cstep,
+                output.cstep,
                 weight_cstep,
                 inw,
                 inh,
@@ -512,13 +592,13 @@ static int deconvolutiondepthwise_cuda_launch(
         }
         else
         {
-            deconvolutiondepthwise_group_kernel<<<blocks, threads>>>(
+            deconvolutiondepthwise_group_kernel<<<blocks_per_grid, threads_per_block>>>(
                 input_ptr,
                 weight_ptr,
                 bias_ptr,
                 output_ptr,
                 input_blob.cstep,
-                output_blob.cstep,
+                output.cstep,
                 weight_cstep,
                 inw,
                 inh,
@@ -542,7 +622,20 @@ static int deconvolutiondepthwise_cuda_launch(
         }
 
     };
-    if (bytes == 4u)
+    // Channel pairs never straddle a group. Other layouts use the scalar kernel.
+    if (bytes == 4u && kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1
+        && dilation_w == 1 && dilation_h == 1 && (outch / group) % 2 == 0
+        && outch / 2 <= 65535 && shape.out_h <= 65535 * 16)
+    {
+        const dim3 threads_per_block(32, 4);
+        const dim3 blocks_per_grid((shape.out_w - 1) / 32 + 1, (shape.out_h - 1) / 16 + 1, outch / 2);
+        deconvolutiondepthwise_group_3x3s1_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
+            bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output.gpu_data),
+            input_blob.cstep, output.cstep, weight_cstep, inw, inh, shape.out_w, shape.out_h,
+            inch / group, outch / group, shape.crop_left, shape.crop_top, activation_type, act_param0, act_param1);
+    }
+    else if (bytes == 4u)
         dispatch(float{});
     else if (opt.use_bf16_storage)
         dispatch(BFloat16{});
@@ -554,6 +647,9 @@ static int deconvolutiondepthwise_cuda_launch(
     {
         return deconvolutiondepthwise_cuda_error(-1, cudaGetErrorString(error));
     }
+
+    if (!reuse_top_blob)
+        output_blob = output;
 
     return 0;
 }
