@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value);
+    int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value, bool bf16);
 
     class Quantize_cuda : public Quantize
     {

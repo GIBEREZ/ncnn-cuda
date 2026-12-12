@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <stdlib.h>
-
 namespace ncnn {
-
-    static bool quantize_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     static bool quantize_cuda_output_matches(const CudaMat& output_blob, const CudaMat& input_blob)
     {
@@ -40,6 +32,8 @@ namespace ncnn {
     Quantize_cuda::Quantize_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Quantize_cuda::load_model(const ModelBin& mb)
@@ -64,22 +58,21 @@ namespace ncnn {
         return 0;
     }
 
-    int Quantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Quantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = quantize_cuda_debug_enabled();
         const float scale_value = scale_data.empty() ? 1.f : scale_data[0];
 
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA Quantize forward  scale_data_size=%d scale=%.8g", scale_data_size, scale_value);
+        NCNN_LOGE("  *  Running CUDA Quantize forward  scale_data_size=%d scale=%.8g", scale_data_size, scale_value);
 
         if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.dims < 1 || input_blob.dims > 4)
         {
             NCNN_LOGE("  *  CUDA Quantize forward failed  input_blob is empty or has an invalid rank");
             return -100;
         }
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            NCNN_LOGE("  *  CUDA Quantize forward failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA Quantize forward failed  unsupported input storage type");
             return -100;
         }
 
@@ -100,16 +93,17 @@ namespace ncnn {
             return -100;
         }
 
-        if (!quantize_cuda_output_matches(output_blob, input_blob))
+        if (!quantize_cuda_output_matches(output_blob, input_blob) || output_blob.allocator != opt.blob_cudaallocator
+            || output_blob.gpu_data == input_blob.gpu_data)
         {
             if (input_blob.dims == 1)
-                output_blob.create(input_blob.w, (size_t)1u);
+                output_blob.create(input_blob.w, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 2)
-                output_blob.create(input_blob.w, input_blob.h, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 3)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.c, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, input_blob.c, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 4)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, (size_t)1u, opt.blob_cudaallocator);
         }
 
         if (output_blob.empty() || output_blob.gpu_data == 0)
@@ -118,18 +112,15 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = quantize_cuda(input_blob, output_blob, scale_data_gpu, scale_data_size, scale_value);
+        const int ret = quantize_cuda(input_blob, output_blob, scale_data_gpu, scale_data_size, scale_value, opt.use_bf16_storage);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Quantize forward failed  kernel launch failed  %d", ret);
+            NCNN_LOGE("  *  CUDA Quantize forward failed  quantize_cuda returned %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA Quantize forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Quantize forward done");
 
         return 0;
     }
