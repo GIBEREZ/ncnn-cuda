@@ -18,6 +18,12 @@ namespace ncnn {
         type_from = pd.get(0, 0);
         type_to = pd.get(1, 0);
 
+        support_cuda = type_from >= 1 && type_from <= 4 && type_to >= 1 && type_to <= 4
+                       && (type_from == type_to || type_from == 1 || type_to == 1);
+        support_fp16_storage = support_cuda && (type_from == 2 || type_to == 2);
+        support_bf16_storage = support_cuda && (type_from == 4 || type_to == 4);
+        support_int8_storage = support_cuda && (type_from == 3 || type_to == 3);
+
         return 0;
     }
 
