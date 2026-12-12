@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int celu_cuda_inplace(CudaMat& input_blob, float alpha);
+    int celu_cuda_inplace(CudaMat& input_blob, float alpha, const Option& opt);
 
     class CELU_cuda : public Layer
     {
