@@ -3662,7 +3662,21 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
         CudaMat gpu_mat;
         ret = extract(blob_index, gpu_mat, CUDA);
         if (ret == 0)
-            ret = CUDA.Download_Device(gpu_mat, feat);
+        {
+            // CPU detection layers return an empty Mat when no boxes survive.
+            bool empty_detection = false;
+            if (gpu_mat.dims == 0 && d->blob_mats[blob_index].dims == 0)
+            {
+                const int layer_index = d->net->blobs()[blob_index].producer;
+                const Layer* layer = layer_index >= 0 && layer_index < (int)d->net->layers().size() ? d->net->layers()[layer_index] : 0;
+                empty_detection = layer && !layer->support_cuda && (layer->typeindex == LayerType::DetectionOutput || layer->typeindex == LayerType::Yolov3DetectionOutput);
+            }
+
+            if (empty_detection)
+                feat.release();
+            else
+                ret = CUDA.Download_Device(gpu_mat, feat);
+        }
 
         set_kmp_blocktime(old_blocktime);
         set_flush_denormals(old_flush_denormals);
