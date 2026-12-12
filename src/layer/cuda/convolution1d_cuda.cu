@@ -5,10 +5,30 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
+#include <climits>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct Convolution1DStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 Convolution1D_cuda::~Convolution1D_cuda()
 {
@@ -55,8 +75,9 @@ static __device__ __forceinline__ float convolution1d_activation(float v, int ac
     return v;
 }
 
+template<typename T>
 __global__ void convolution1d_im2col_kernel(
-    const float* input,
+    const T* input,
     float* col,
     int inch,
     int inw,
@@ -93,8 +114,10 @@ __global__ void convolution1d_im2col_kernel(
     }
 }
 
+template<typename T>
 __global__ void convolution1d_bias_activation_kernel(
-    float* output,
+    const float* product,
+    T* output,
     const float* bias,
     int outw,
     int num_output,
@@ -109,11 +132,38 @@ __global__ void convolution1d_bias_activation_kernel(
         return;
 
     const int oc = index / outw;
-    float v = output[index];
+    float v = product[index];
     if (bias_term)
         v += bias[oc];
 
     output[index] = convolution1d_activation(v, activation_type, param0, param1);
+}
+
+// A dynamic 3-D filter has padding between output channels. Accumulate
+// directly from its native storage without flattening the padding.
+template<typename T>
+__global__ void convolution1d_dynamic_kernel(const T* input, const T* weights, const T* bias, T* output,
+                                             int total, int inw, int outw, int inch, size_t weight_stride,
+                                             int kernel_w, int stride_w, int dilation_w, int pad_left, float pad_value,
+                                             int activation_type, float param0, float param1)
+{
+    const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const int oc = index / outw;
+    const int start = (int)(index % outw) * stride_w - pad_left;
+    const T* filter = weights + (size_t)oc * weight_stride;
+    float sum = bias ? (float)bias[oc] : 0.f;
+    for (int q = 0; q < inch; q++)
+    {
+        for (int k = 0; k < kernel_w; k++)
+        {
+            const int x = start + k * dilation_w;
+            const float v = (unsigned)x < (unsigned)inw ? (float)input[(size_t)q * inw + x] : pad_value;
+            sum += v * filter[(size_t)q * kernel_w + k];
+        }
+    }
+    output[index] = convolution1d_activation(sum, activation_type, param0, param1);
 }
 
 static int convolution1d_compute_output_width(
@@ -151,17 +201,21 @@ static int convolution1d_compute_output_width(
     return (inw - kernel_extent_w) / stride_w + 1;
 }
 
-int Convolution1D_cuda::convolution1d_cuda(
+template<typename T>
+int Convolution1D_cuda::convolution1d_typed(
     const CudaMat& input_blob,
     const CudaMat& weight_blob,
     const CudaMat& bias_blob,
     int output_channels,
     int kernel_size,
-    CudaMat& output_blob) const
+    CudaMat& output_blob,
+    const Option& opt) const
 {
     if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
         return -100;
-    if (input_blob.elemsize != sizeof(float) || weight_blob.elemsize != sizeof(float))
+    if (weight_blob.elemsize != 4u && weight_blob.elemsize != sizeof(T))
+        return -100;
+    if (bias_term && (bias_blob.elemsize != weight_blob.elemsize || bias_blob.w < output_channels))
         return -100;
     if (input_blob.dims != 1 && input_blob.dims != 2)
         return -100;
@@ -170,27 +224,70 @@ int Convolution1D_cuda::convolution1d_cuda(
     const int inch = input_blob.dims == 2 ? input_blob.h : 1;
     const int in_cstep = input_blob.dims == 2 ? inw : 1;
 
+    if (kernel_size <= 0 || stride_w <= 0 || dilation_w <= 0 || inch > INT_MAX / kernel_size)
+        return -100;
+
     int effective_pad_left = 0;
     const int outw = convolution1d_compute_output_width(inw, kernel_size, dilation_w, stride_w, pad_left, pad_right, effective_pad_left);
     if (outw <= 0 || inch <= 0 || output_channels <= 0)
         return -100;
 
+    if (outw > INT_MAX / output_channels)
+        return -100;
     const int K = inch * kernel_size;
+    if (weight_blob.dims == 3 ? (weight_blob.w != kernel_size || weight_blob.h != inch || weight_blob.c < output_channels || weight_blob.cstep < (size_t)K)
+                              : (size_t)weight_blob.w < (size_t)K * output_channels)
+    {
+        NCNN_LOGE("  *  CUDA Convolution1D forward failed  filter dimensions do not match input");
+        return -100;
+    }
 
-    if (output_blob.empty() || output_blob.dims != 2 || output_blob.w != outw || output_blob.h != output_channels || output_blob.elemsize != sizeof(float) || output_blob.gpu_data == input_blob.gpu_data)
+    if (output_blob.empty() || output_blob.dims != 2 || output_blob.w != outw || output_blob.h != output_channels || output_blob.elemsize != sizeof(T) || output_blob.allocator != opt.blob_cudaallocator || output_blob.gpu_data == input_blob.gpu_data)
     {
         CudaMat output;
-        output.create(outw, output_channels, sizeof(float));
+        output.create(outw, output_channels, sizeof(T), opt.blob_cudaallocator);
         if (output.empty())
             return -100;
 
         output_blob = output;
     }
 
-    if (workspace_blob.empty() || workspace_blob.dims != 2 || workspace_blob.w != outw || workspace_blob.h != K)
+    float param0 = 0.f;
+    float param1 = 0.f;
+    if (activation_type == 2 || activation_type == 3 || activation_type == 6)
+        param0 = activation_params[0];
+    if (activation_type == 3 || activation_type == 6)
+        param1 = activation_params[1];
+
+    const int total = outw * output_channels;
+    if (weight_blob.elemsize == 2u)
+    {
+        const int threads_per_block = 256;
+        const int blocks_per_grid = (total - 1) / threads_per_block + 1;
+        convolution1d_dynamic_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const T*>(input_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
+            bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
+            total, inw, outw, inch, weight_blob.cstep, kernel_size, stride_w, dilation_w, effective_pad_left,
+            pad_value, activation_type, param0, param1);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Convolution1D forward failed  dynamic kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    // Keep cuBLAS and the epilogue in FP32. Narrow outputs need a product
+    // buffer after the im2col rows until bias and activation have been applied.
+    const int product_rows = sizeof(T) == 2u ? output_channels : 0;
+    if (K > INT_MAX - product_rows)
+        return -100;
+    const int workspace_rows = K + product_rows;
+    if (workspace_blob.empty() || workspace_blob.dims != 2 || workspace_blob.w != outw || workspace_blob.h != workspace_rows)
     {
         CudaMat workspace;
-        workspace.create(outw, K, sizeof(float));
+        workspace.create(outw, workspace_rows, sizeof(float));
         if (workspace.empty())
             return -100;
 
@@ -200,7 +297,7 @@ int Convolution1D_cuda::convolution1d_cuda(
     const int col_tiles = (outw + 3) / 4;
     const dim3 im2col_grid((col_tiles + 127) / 128, K);
     convolution1d_im2col_kernel<<<im2col_grid, 128>>>(
-        static_cast<const float*>(input_blob.gpu_data),
+        static_cast<const T*>(input_blob.gpu_data),
         static_cast<float*>(workspace_blob.gpu_data),
         inch,
         inw,
@@ -235,6 +332,8 @@ int Convolution1D_cuda::convolution1d_cuda(
 
     const float alpha = 1.f;
     const float beta = 0.f;
+    float* product = product_rows ? static_cast<float*>(workspace_blob.gpu_data) + (size_t)K * outw
+                                  : static_cast<float*>(output_blob.gpu_data);
     const int weight_ld = weight_blob.dims == 3 ? (int)weight_blob.cstep : K;
     const cublasStatus_t status = cublasSgemm(
                                        handle,
@@ -249,21 +348,17 @@ int Convolution1D_cuda::convolution1d_cuda(
                                        static_cast<const float*>(weight_blob.gpu_data),
                                        weight_ld,
                                        &beta,
-                                       static_cast<float*>(output_blob.gpu_data),
+                                       product,
                                        outw);
     if (status != CUBLAS_STATUS_SUCCESS)
+    {
+        NCNN_LOGE("  *  CUDA Convolution1D forward failed  cuBLAS SGEMM status %d", (int)status);
         return -233;
+    }
 
-    float param0 = 0.f;
-    float param1 = 0.f;
-    if (activation_type == 2 || activation_type == 3 || activation_type == 6)
-        param0 = activation_params[0];
-    if (activation_type == 3 || activation_type == 6)
-        param1 = activation_params[1];
-
-    const int total = outw * output_channels;
-    convolution1d_bias_activation_kernel<<<(total + 255) / 256, 256>>>(
-        static_cast<float*>(output_blob.gpu_data),
+    convolution1d_bias_activation_kernel<<<(total - 1) / 256 + 1, 256>>>(
+        product,
+        static_cast<T*>(output_blob.gpu_data),
         bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
         outw,
         output_channels,
@@ -279,6 +374,19 @@ int Convolution1D_cuda::convolution1d_cuda(
         return -1;
     }
     return 0;
+}
+
+int Convolution1D_cuda::convolution1d_cuda(const CudaMat& input_blob, const CudaMat& weight_blob, const CudaMat& bias_blob,
+                                           int output_channels, int kernel_size, CudaMat& output_blob, const Option& opt) const
+{
+    if (input_blob.elemsize == 4u)
+        return convolution1d_typed<float>(input_blob, weight_blob, bias_blob, output_channels, kernel_size, output_blob, opt);
+    if (input_blob.elemsize == 2u && opt.use_bf16_storage)
+        return convolution1d_typed<Convolution1DStorage16<true>>(input_blob, weight_blob, bias_blob, output_channels, kernel_size, output_blob, opt);
+    if (input_blob.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
+        return convolution1d_typed<Convolution1DStorage16<false>>(input_blob, weight_blob, bias_blob, output_channels, kernel_size, output_blob, opt);
+    NCNN_LOGE("  *  CUDA Convolution1D forward failed  unsupported input storage");
+    return -1;
 }
 
 } // namespace ncnn

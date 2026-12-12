@@ -30,7 +30,12 @@ namespace ncnn {
             const CudaMat& bias_blob,
             int output_channels,
             int kernel_size,
-            CudaMat& output_blob) const;
+            CudaMat& output_blob,
+            const Option& opt) const;
+
+        template<typename T>
+        int convolution1d_typed(const CudaMat& input_blob, const CudaMat& weight_blob, const CudaMat& bias_blob,
+                                int output_channels, int kernel_size, CudaMat& output_blob, const Option& opt) const;
 
         CudaMat weight_blob;
         CudaMat bias_blob;
