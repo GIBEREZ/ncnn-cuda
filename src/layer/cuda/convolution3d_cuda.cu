@@ -1161,7 +1161,8 @@ int convolution3d_cuda(
     const Mat& activation_params,
     CudaMat& output_blob,
     CudaMat& workspace_blob,
-    CudaMat& weight_winograd_blob)
+    CudaMat& weight_winograd_blob,
+    const Option& opt)
 {
     if (input_blob.empty() || input_blob.dims != 4 || input_blob.elemsize != sizeof(float))
         return -100;
@@ -1206,14 +1207,18 @@ int convolution3d_cuda(
     if (ret != 0)
         return ret;
 
-    const int outsize = outw * outh * outd;
     if (!output_blob.gpu_data || output_blob.dims != 4 || output_blob.w != outw || output_blob.h != outh || output_blob.d != outd ||
-            output_blob.c != num_output || output_blob.elemsize != sizeof(float))
+        output_blob.c != num_output || output_blob.elemsize != sizeof(float) || output_blob.allocator != opt.blob_cudaallocator ||
+        !output_blob.refcount || NCNN_XADD(output_blob.refcount, 0) != 1)
     {
-        output_blob.create(outw, outh, outd, num_output, sizeof(float));
+        output_blob.create(outw, outh, outd, num_output, sizeof(float), opt.blob_cudaallocator);
     }
     if (!output_blob.gpu_data)
+    {
+        NCNN_LOGE("  *  CUDA Convolution3D forward failed  output allocation failed");
         return -100;
+    }
+    const int outsize = outw * outh * outd;
 
     if (activation_type == 2 && activation_params.w < 1)
         return -100;
@@ -1319,7 +1324,12 @@ int convolution3d_cuda(
             if (!workspace_blob.gpu_data || workspace_blob.total() < scratch_size)
             {
                 workspace_blob.release();
-                workspace_blob.create(scratch_size, sizeof(float));
+                workspace_blob.create(scratch_size, sizeof(float), opt.workspace_cudaallocator);
+                if (!workspace_blob.gpu_data)
+                {
+                    NCNN_LOGE("  *  CUDA Convolution3D forward failed  Winograd workspace allocation failed");
+                    return -100;
+                }
             }
             if (weight_winograd_blob.gpu_data && workspace_blob.gpu_data)
             {
@@ -1447,10 +1457,13 @@ int convolution3d_cuda(
         if (!workspace_blob.gpu_data || workspace_blob.elemsize != sizeof(float) || workspace_blob.total() < (int)workspace_size)
         {
             workspace_blob.release();
-            workspace_blob.create((int)workspace_size, sizeof(float));
+            workspace_blob.create((int)workspace_size, sizeof(float), opt.workspace_cudaallocator);
         }
         if (!workspace_blob.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  im2col workspace allocation failed");
             return -100;
+        }
 
         float* col = static_cast<float*>(workspace_blob.gpu_data);
         const int threads = 256;

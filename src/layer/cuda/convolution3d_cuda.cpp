@@ -106,14 +106,40 @@ namespace ncnn {
             pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_behind,
             bias_term, activation_type);
 
+        if (&input_blob == &output_blob)
+        {
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  input and output must be distinct");
+            return -1;
+        }
+
         // Keep each scratch-buffer producer and consumer together on the legacy stream.
         std::lock_guard<std::mutex> lock(submission_mutex);
-        const int ret = input_blob.elemsize == 2u ? convolution3d_cuda_16bit(input_blob, output_blob, opt) : convolution3d_cuda(input_blob, weight_blob, bias_blob, cublas_handle, num_output, kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d, stride_w, stride_h, stride_d, pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_behind, pad_value, bias_term, activation_type, activation_params, output_blob, workspace_blob, weight_winograd_blob);
-
+        int ret;
+        if (input_blob.elemsize == 2u)
+        {
+            ret = convolution3d_cuda_16bit(input_blob, output_blob, opt);
+        }
+        else
+        {
+            // Only unpooled scratch can be kept beyond the caller's allocator lifetime.
+            CudaMat local_workspace;
+            CudaMat& workspace = opt.workspace_cudaallocator ? local_workspace : workspace_blob;
+            ret = convolution3d_cuda(
+                input_blob, weight_blob, bias_blob, cublas_handle, num_output,
+                kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d,
+                stride_w, stride_h, stride_d, pad_left, pad_right, pad_top, pad_bottom,
+                pad_front, pad_behind, pad_value, bias_term, activation_type, activation_params,
+                output_blob, workspace, weight_winograd_blob, opt);
+        }
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed  ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  %s returned %d", input_blob.elemsize == 2u ? "convolution3d_cuda_16bit" : "convolution3d_cuda", ret);
             return ret;
+        }
+        if (output_blob.empty() || !output_blob.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  output_blob is empty");
+            return -100;
         }
 
         NCNN_LOGE(

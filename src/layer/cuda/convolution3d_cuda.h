@@ -42,7 +42,8 @@ namespace ncnn {
         const Mat& activation_params,
         CudaMat& output_blob,
         CudaMat& workspace_blob,
-        CudaMat& weight_winograd_blob);
+        CudaMat& weight_winograd_blob,
+        const Option& opt);
 
     class Convolution3D_cuda : public Convolution3D
     {
