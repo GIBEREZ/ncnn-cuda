@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Clip_cuda::load_param(const ParamDict& pd)
@@ -42,7 +44,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = clip_cuda(input_blob, output_blob, min, max);
+        const int ret = clip_cuda(input_blob, output_blob, min, max, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Clip forward failed  clip_cuda returned %d", ret);
@@ -54,7 +56,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Clip_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int Clip_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Clip inplace  min=%.4f max=%.4f", min, max);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -63,7 +65,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = clip_cuda_inplace(input_blob, min, max);
+        const int ret = clip_cuda_inplace(input_blob, min, max, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Clip inplace failed  clip_cuda_inplace returned %d", ret);

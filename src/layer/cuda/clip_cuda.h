@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max);
-    int clip_cuda_inplace(CudaMat& input_blob, float min, float max);
+    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt);
+    int clip_cuda_inplace(CudaMat& input_blob, float min, float max, const Option& opt);
 
     class Clip_cuda : public Layer
     {
