@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int absval_cuda_inplace(CudaMat& input_blob);
+    int absval_cuda_inplace(CudaMat& input_blob, const Option& opt);
 
     class AbsVal_cuda : public Layer
     {
