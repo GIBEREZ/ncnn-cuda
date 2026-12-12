@@ -4,10 +4,30 @@
 #include "pooling_cuda.h"
 
 #if NCNN_CUDA
+
+#include <cuda_fp16.h>
+
 #include <cuda_runtime.h>
 #include <float.h>
 
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct PoolingStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 static bool pooling_output_matches(const CudaMat& blob, const CudaMat& input, CudaAllocator* allocator, int dims, int w, int h, int c)
 {
@@ -15,14 +35,14 @@ static bool pooling_output_matches(const CudaMat& blob, const CudaMat& input, Cu
            && blob.elemsize == input.elemsize && blob.allocator == allocator && blob.gpu_data != input.gpu_data;
 }
 
-template<bool MAX_POOL>
-__global__ void pooling_global_kernel(const float* input, float* output, int size, int cstep)
+template<bool MAX_POOL, typename T>
+__global__ void pooling_global_kernel(const T* input, T* output, int size, int cstep)
 {
     __shared__ float scratch[64];
 
     const int q = blockIdx.x;
     const int tid = threadIdx.x;
-    const float* ptr = input + q * cstep;
+    const T* ptr = input + q * cstep;
 
     float value = MAX_POOL ? -FLT_MAX : 0.f;
     for (int i = tid; i < size; i += blockDim.x)
@@ -54,15 +74,15 @@ __global__ void pooling_global_kernel(const float* input, float* output, int siz
 }
 
 // A warp reduces one small plane. A 3-D 1x1 output still has padded channel strides.
-template<bool MAX_POOL>
-__global__ void pooling_small_plane_kernel(const float* input, float* output, int size, size_t cstep,
+template<bool MAX_POOL, typename T>
+__global__ void pooling_small_plane_kernel(const T* input, T* output, int size, size_t cstep,
                                            int channels, size_t output_stride)
 {
     const int q = blockIdx.x * blockDim.y + threadIdx.y;
     if (q >= channels)
         return;
 
-    const float* plane = input + q * cstep;
+    const T* plane = input + q * cstep;
     float value = MAX_POOL ? -FLT_MAX : 0.f;
     for (int i = threadIdx.x; i < size; i += 32)
         value = MAX_POOL ? fmaxf(value, plane[i]) : value + plane[i];
@@ -76,12 +96,13 @@ __global__ void pooling_small_plane_kernel(const float* input, float* output, in
         output[q * output_stride] = MAX_POOL ? value : value / size;
 }
 
+template<typename T>
 static int launch_small_plane(const CudaMat& input, CudaMat& output, int method)
 {
     const dim3 block(32, 4);
     const int blocks = (input.c + block.y - 1) / block.y;
-    const float* src = static_cast<const float*>(input.gpu_data);
-    float* dst = static_cast<float*>(output.gpu_data);
+    const T* src = static_cast<const T*>(input.gpu_data);
+    T* dst = static_cast<T*>(output.gpu_data);
     const size_t output_stride = output.dims == 1 ? 1 : output.cstep;
     if (method == Pooling::PoolMethod_MAX)
         pooling_small_plane_kernel<true><<<blocks, block>>>(src, dst, input.w * input.h, input.cstep, input.c, output_stride);
@@ -91,7 +112,15 @@ static int launch_small_plane(const CudaMat& input, CudaMat& output, int method)
 }
 
 // Each lane loads two adjacent columns. The third column belongs to a neighboring lane.
-__global__ void pooling_max_3x3s2_kernel(const float* input, float* output, int w, int h, size_t cstep,
+template<typename T>
+struct alignas(2 * sizeof(T)) PoolingPair
+{
+    T x;
+    T y;
+};
+
+template<typename T>
+__global__ void pooling_max_3x3s2_kernel(const T* input, T* output, int w, int h, size_t cstep,
                                         int outw, int outh, size_t out_cstep, int pad_left, int pad_top)
 {
     const int lane = threadIdx.x;
@@ -100,7 +129,7 @@ __global__ void pooling_max_3x3s2_kernel(const float* input, float* output, int 
     if (oy >= outh)
         return;
 
-    const float* plane = input + blockIdx.z * cstep;
+    const T* plane = input + blockIdx.z * cstep;
     const int x = ox * 2;
     const int y = oy * 2 - pad_top;
     float left = -FLT_MAX;
@@ -110,7 +139,7 @@ __global__ void pooling_max_3x3s2_kernel(const float* input, float* output, int 
     {
         if ((unsigned)(y + dy) < (unsigned)h && x < w)
         {
-            const float2 pair = *reinterpret_cast<const float2*>(plane + (y + dy) * w + x);
+            const PoolingPair<T> pair = *reinterpret_cast<const PoolingPair<T>*>(plane + (y + dy) * w + x);
             left = fmaxf(left, pair.x);
             right = fmaxf(right, pair.y);
         }
@@ -137,8 +166,19 @@ __global__ void pooling_max_3x3s2_kernel(const float* input, float* output, int 
         output[blockIdx.z * out_cstep + oy * outw + ox] = fmaxf(fmaxf(left, right), third);
 }
 
-template<int KW, int KH, int POOL_METHOD, int INCLUDE_PAD>
-__global__ void pooling_window_kernel(const float* input, float* output,
+template<typename T>
+static __device__ __forceinline__ float pooling_load(const T* ptr)
+{
+    return *ptr;
+}
+
+static __device__ __forceinline__ float pooling_load(const float* ptr)
+{
+    return __ldg(ptr);
+}
+
+template<int KW, int KH, int POOL_METHOD, int INCLUDE_PAD, typename T>
+__global__ void pooling_window_kernel(const T* input, T* output,
                                       int w, int h, int cstep,
                                       int outw, int outh, size_t out_cstep,
                                       int kernel_w, int kernel_h, int stride_w, int stride_h,
@@ -156,7 +196,7 @@ __global__ void pooling_window_kernel(const float* input, float* output,
     const int kh_count = KH > 0 ? KH : kernel_h;
     const int sy0 = oy * stride_h;
     const int sx0 = ox * stride_w;
-    const float* channel = input + q * cstep;
+    const T* channel = input + q * cstep;
 
     if (POOL_METHOD == 0)
     {
@@ -175,7 +215,7 @@ __global__ void pooling_window_kernel(const float* input, float* output,
                 const int ix = sx - input_pad_left;
                 if (ix < 0 || ix >= w)
                     continue;
-                value = fmaxf(value, __ldg(channel + iy * w + ix));
+                value = fmaxf(value, pooling_load(channel + iy * w + ix));
             }
         }
         output[q * out_cstep + oy * outw + ox] = value;
@@ -197,7 +237,7 @@ __global__ void pooling_window_kernel(const float* input, float* output,
                 const int sx = sx0 + kx;
                 const int ix = sx - input_pad_left;
                 if (y_inside && ix >= 0 && ix < w)
-                    sum += __ldg(channel + iy * w + ix);
+                    sum += pooling_load(channel + iy * w + ix);
             }
         }
         output[q * out_cstep + oy * outw + ox] = sum / (kernel_w * kernel_h);
@@ -228,7 +268,7 @@ __global__ void pooling_window_kernel(const float* input, float* output,
 
             const int ix = sx - input_pad_left;
             if (y_inside && ix >= 0 && ix < w)
-                sum += __ldg(channel + iy * w + ix);
+                sum += pooling_load(channel + iy * w + ix);
             area++;
         }
     }
@@ -236,8 +276,8 @@ __global__ void pooling_window_kernel(const float* input, float* output,
     output[q * out_cstep + oy * outw + ox] = sum / area;
 }
 
-template<bool MAX_POOL>
-__global__ void pooling_adaptive_kernel(const float* input, float* output,
+template<bool MAX_POOL, typename T>
+__global__ void pooling_adaptive_kernel(const T* input, T* output,
                                         int w, int h, int cstep,
                                         int outw, int outh, size_t out_cstep)
 {
@@ -253,14 +293,14 @@ __global__ void pooling_adaptive_kernel(const float* input, float* output,
     const int ih1 = (h * (oy + 1) + outh - 1) / outh;
     const int wk = iw1 - iw0;
     const int hk = ih1 - ih0;
-    const float* channel = input + q * cstep;
+    const T* channel = input + q * cstep;
 
     float value = MAX_POOL ? -FLT_MAX : 0.f;
     for (int iy = ih0; iy < ih1; iy++)
     {
         for (int ix = iw0; ix < iw1; ix++)
         {
-            const float v = __ldg(channel + iy * w + ix);
+            const float v = pooling_load(channel + iy * w + ix);
             if (MAX_POOL)
                 value = fmaxf(value, v);
             else
@@ -273,7 +313,7 @@ __global__ void pooling_adaptive_kernel(const float* input, float* output,
     output[q * out_cstep + oy * outw + ox] = value;
 }
 
-template<int KW, int KH>
+template<int KW, int KH, typename T>
 static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob,
                                  int pooling_type, int include_pad,
                                  int kernel_w, int kernel_h, int stride_w, int stride_h,
@@ -288,8 +328,8 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
     const dim3 block(small_plane ? 8 : 16, small_plane ? 8 : 16, channels_per_block);
     const dim3 grid((outw + block.x - 1) / block.x, (outh + block.y - 1) / block.y, input_blob.c / channels_per_block);
 
-    const float* input = static_cast<const float*>(input_blob.gpu_data);
-    float* output = static_cast<float*>(output_blob.gpu_data);
+    const T* input = static_cast<const T*>(input_blob.gpu_data);
+    T* output = static_cast<T*>(output_blob.gpu_data);
 
     if (pooling_type == 0)
     {
@@ -325,7 +365,8 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
     return (int)cudaGetLastError();
 }
 
-int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, CudaAllocator* allocator)
+template<typename T>
+static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, CudaAllocator* allocator)
 {
     const int w = input_blob.w;
     const int h = input_blob.h;
@@ -343,21 +384,21 @@ int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& outpu
 
         const int size = w * h;
         if (size <= 256)
-            return launch_small_plane(input_blob, output_blob, layer.pooling_type);
+            return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type);
 
         const int threads = 64;
         if (layer.pooling_type == Pooling::PoolMethod_MAX)
         {
             pooling_global_kernel<true><<<channels, threads>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
+                static_cast<const T*>(input_blob.gpu_data),
+                static_cast<T*>(output_blob.gpu_data),
                 size, (int)input_blob.cstep);
         }
         else
         {
             pooling_global_kernel<false><<<channels, threads>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
+                static_cast<const T*>(input_blob.gpu_data),
+                static_cast<T*>(output_blob.gpu_data),
                 size, (int)input_blob.cstep);
         }
 
@@ -388,20 +429,23 @@ int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& outpu
         if (layer.pooling_type == Pooling::PoolMethod_MAX)
         {
             pooling_adaptive_kernel<true><<<grid, block>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
+                static_cast<const T*>(input_blob.gpu_data),
+                static_cast<T*>(output_blob.gpu_data),
                 w, h, (int)input_blob.cstep, outw, outh, output_blob.cstep);
         }
         else
         {
             pooling_adaptive_kernel<false><<<grid, block>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
+                static_cast<const T*>(input_blob.gpu_data),
+                static_cast<T*>(output_blob.gpu_data),
                 w, h, (int)input_blob.cstep, outw, outh, output_blob.cstep);
         }
 
         return (int)cudaGetLastError();
     }
+
+    if (layer.kernel_w <= 0 || layer.kernel_h <= 0 || layer.stride_w <= 0 || layer.stride_h <= 0)
+        return (int)cudaErrorInvalidValue;
 
     int pad_left_actual = layer.pad_left;
     int pad_right_actual = layer.pad_right;
@@ -463,23 +507,23 @@ int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& outpu
     if (outw == 1 && outh == 1 && layer.kernel_w == w && layer.kernel_h == h && w * h <= 256
             && pad_left_actual == 0 && pad_right_actual == 0 && pad_top_actual == 0 && pad_bottom_actual == 0
             && layer.pad_left == 0 && layer.pad_right == 0 && layer.pad_top == 0 && layer.pad_bottom == 0)
-        return launch_small_plane(input_blob, output_blob, layer.pooling_type);
+        return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type);
 
     if (layer.pooling_type == Pooling::PoolMethod_MAX && layer.kernel_w == 3 && layer.kernel_h == 3
             && layer.stride_w == 2 && layer.stride_h == 2 && (pad_left_actual == 0 || pad_left_actual == 1)
-            && w >= 32 && w % 2 == 0 && input_blob.cstep % 2 == 0 && (uintptr_t)input_blob.gpu_data % alignof(float2) == 0)
+            && w >= 32 && w % 2 == 0 && input_blob.cstep % 2 == 0 && (uintptr_t)input_blob.gpu_data % alignof(PoolingPair<T>) == 0)
     {
         const dim3 block(32, 4);
         const dim3 grid((outw + 31) / 32, (outh + block.y - 1) / block.y, channels);
-        pooling_max_3x3s2_kernel<<<grid, block>>>(static_cast<const float*>(input_blob.gpu_data),
-                                                   static_cast<float*>(output_blob.gpu_data), w, h, input_blob.cstep,
+        pooling_max_3x3s2_kernel<<<grid, block>>>(static_cast<const T*>(input_blob.gpu_data),
+                                                   static_cast<T*>(output_blob.gpu_data), w, h, input_blob.cstep,
                                                    outw, outh, output_blob.cstep, pad_left_actual, pad_top_actual);
         return (int)cudaGetLastError();
     }
 
     if (layer.kernel_w == 2 && layer.kernel_h == 2)
     {
-        return launch_pooling_window<2, 2>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
+        return launch_pooling_window<2, 2, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                            layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
                                            pad_left_actual, pad_top_actual,
                                            layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
@@ -487,18 +531,29 @@ int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& outpu
     }
     if (layer.kernel_w == 3 && layer.kernel_h == 3)
     {
-        return launch_pooling_window<3, 3>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
+        return launch_pooling_window<3, 3, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                            layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
                                            pad_left_actual, pad_top_actual,
                                            layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
                                            outw, outh, border_w, border_h, wtailpad, htailpad);
     }
 
-    return launch_pooling_window<0, 0>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
+    return launch_pooling_window<0, 0, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                        layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
                                        pad_left_actual, pad_top_actual,
                                        layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
                                        outw, outh, border_w, border_h, wtailpad, htailpad);
+}
+
+int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+{
+    if (input_blob.elemsize == 4u)
+        return pooling_typed<float>(layer, input_blob, output_blob, opt.blob_cudaallocator);
+    if (input_blob.elemsize == 2u && opt.use_bf16_storage)
+        return pooling_typed<PoolingStorage16<true>>(layer, input_blob, output_blob, opt.blob_cudaallocator);
+    if (input_blob.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
+        return pooling_typed<PoolingStorage16<false>>(layer, input_blob, output_blob, opt.blob_cudaallocator);
+    return (int)cudaErrorInvalidValue;
 }
 
 } // namespace ncnn
