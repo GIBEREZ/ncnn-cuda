@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob);
-    int sigmoid_cuda_inplace(CudaMat& input_blob);
+    int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
+    int sigmoid_cuda_inplace(CudaMat& input_blob, const Option& opt);
 
     class Sigmoid_cuda : public Layer
     {
