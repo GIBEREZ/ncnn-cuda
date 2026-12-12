@@ -24,7 +24,7 @@ namespace ncnn {
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
     private:
-        int instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob) const;
+        int instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
 
         CudaMat gamma_data_cuda;
         CudaMat beta_data_cuda;

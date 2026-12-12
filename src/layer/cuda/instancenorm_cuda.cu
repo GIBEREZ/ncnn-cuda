@@ -5,7 +5,26 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct InstanceNormStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 static __device__ float instancenorm_warp_sum(float sum)
 {
@@ -40,8 +59,8 @@ static __device__ float instancenorm_block_sum(float sum, float* warp_sums)
     return warp_sums[0];
 }
 
-template<int block_size>
-__global__ void instancenorm_kernel(const float* input, float* output, size_t cstep, int size, float eps,
+template<int block_size, typename T>
+__global__ void instancenorm_kernel(const T* input, T* output, size_t cstep, size_t out_cstep, int size, float eps,
                                     const float* gamma, const float* beta)
 {
     __shared__ float mean_sums[block_size / 32];
@@ -49,8 +68,8 @@ __global__ void instancenorm_kernel(const float* input, float* output, size_t cs
 
     const int q = blockIdx.x;
     const int tid = threadIdx.x;
-    const float* ptr = input + q * cstep;
-    float* outptr = output + q * cstep;
+    const T* ptr = input + q * cstep;
+    T* outptr = output + q * out_cstep;
 
     float sum = 0.f;
     for (int i = tid; i < size; i += block_size)
@@ -73,9 +92,9 @@ __global__ void instancenorm_kernel(const float* input, float* output, size_t cs
         outptr[i] = __fadd_rn(__fmul_rn(ptr[i], a), b);
 }
 
-int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob) const
+int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
 {
-    if (!input_blob.gpu_data || input_blob.empty() || input_blob.elemsize != sizeof(float))
+    if (!input_blob.gpu_data || input_blob.empty() || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         return -1;
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data || input_blob.c > channels))
         return -1;
@@ -88,10 +107,14 @@ int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& out
     const int channels = input_blob.c;
     const size_t cstep = input_blob.cstep;
 
-    if (size <= 128)
-        instancenorm_kernel<32><<<channels, 32>>>(input, output, cstep, size, eps, gamma, beta);
+    if (input_blob.elemsize == 2u && opt.use_bf16_storage)
+        instancenorm_kernel<128><<<channels, 128>>>(static_cast<const InstanceNormStorage16<true>*>(input_blob.gpu_data), static_cast<InstanceNormStorage16<true>*>(output_blob.gpu_data), cstep, output_blob.cstep, size, eps, gamma, beta);
+    else if (input_blob.elemsize == 2u)
+        instancenorm_kernel<128><<<channels, 128>>>(static_cast<const InstanceNormStorage16<false>*>(input_blob.gpu_data), static_cast<InstanceNormStorage16<false>*>(output_blob.gpu_data), cstep, output_blob.cstep, size, eps, gamma, beta);
+    else if (size <= 128)
+        instancenorm_kernel<32><<<channels, 32>>>(input, output, cstep, output_blob.cstep, size, eps, gamma, beta);
     else
-        instancenorm_kernel<128><<<channels, 128>>>(input, output, cstep, size, eps, gamma, beta);
+        instancenorm_kernel<128><<<channels, 128>>>(input, output, cstep, output_blob.cstep, size, eps, gamma, beta);
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
