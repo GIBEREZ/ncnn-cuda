@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data);
+    int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, const Option& opt);
 
     class Scale_cuda : public Scale
     {

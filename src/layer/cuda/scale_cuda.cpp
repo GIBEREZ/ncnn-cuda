@@ -5,19 +5,11 @@
 
 #if NCNN_CUDA
 
-#include <cstdlib>
-
 namespace ncnn {
 
-    static bool scale_cuda_debug_enabled()
+    static bool scale_cuda_blob_valid(const CudaMat& blob, const Option& opt)
     {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
-
-    static bool scale_cuda_blob_valid(const CudaMat& blob)
-    {
-        if (blob.empty() || blob.gpu_data == 0 || blob.elemsize != sizeof(float))
+        if (blob.empty() || blob.gpu_data == 0 || (blob.elemsize != sizeof(float) && !(blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
             return false;
         if (blob.dims < 1 || blob.dims > 4)
             return false;
@@ -45,6 +37,8 @@ namespace ncnn {
     Scale_cuda::Scale_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Scale_cuda::load_model(const ModelBin& mb)
@@ -79,20 +73,18 @@ namespace ncnn {
         return 0;
     }
 
-    int Scale_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int Scale_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        const bool debug = scale_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=model", scale_data_size, bias_term);
+        NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=model", scale_data_size, bias_term);
 
         if (scale_data_size == -233)
         {
             NCNN_LOGE("  *  CUDA Scale inplace failed  dynamic scale input was not supplied");
             return -100;
         }
-        if (!scale_cuda_blob_valid(input_blob))
+        if (!scale_cuda_blob_valid(input_blob, opt))
         {
-            NCNN_LOGE("  *  CUDA Scale inplace failed  input_blob must be non-empty FP32");
+            NCNN_LOGE("  *  CUDA Scale inplace failed  empty input or invalid storage type");
             return -100;
         }
 
@@ -111,27 +103,22 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = scale_cuda_inplace(input_blob, scale_data_gpu, bias_term ? bias_data_gpu : CudaMat());
+        const int ret = scale_cuda_inplace(input_blob, scale_data_gpu, bias_term ? bias_data_gpu : CudaMat(), opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Scale inplace failed  kernel launch failed ret=%d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA Scale inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA Scale inplace done");
 
         return 0;
     }
 
-    int Scale_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& /*opt*/) const
+    int Scale_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const
     {
-        const bool debug = scale_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=input_blob", scale_data_size, bias_term);
+        NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=input_blob", scale_data_size, bias_term);
 
         if (input_blobs.size() != 2)
         {
@@ -142,12 +129,12 @@ namespace ncnn {
         CudaMat& input_blob = input_blobs[0];
         const CudaMat& scale_blob = input_blobs[1];
 
-        if (!scale_cuda_blob_valid(input_blob))
+        if (!scale_cuda_blob_valid(input_blob, opt))
         {
-            NCNN_LOGE("  *  CUDA Scale inplace failed  input_blob must be non-empty FP32");
+            NCNN_LOGE("  *  CUDA Scale inplace failed  empty input or invalid storage type");
             return -100;
         }
-        if (scale_blob.empty() || scale_blob.gpu_data == 0 || scale_blob.elemsize != sizeof(float)
+        if (scale_blob.empty() || scale_blob.gpu_data == 0 || (scale_blob.elemsize != sizeof(float) && scale_blob.elemsize != input_blob.elemsize)
             || scale_blob.total() < scale_cuda_required_scale_count(input_blob))
         {
             NCNN_LOGE("  *  CUDA Scale inplace failed  scale input does not cover the input layout");
@@ -162,18 +149,15 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = scale_cuda_inplace(input_blob, scale_blob, bias_term ? bias_data_gpu : CudaMat());
+        const int ret = scale_cuda_inplace(input_blob, scale_blob, bias_term ? bias_data_gpu : CudaMat(), opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Scale inplace failed  kernel launch failed ret=%d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA Scale inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA Scale inplace done");
 
         return 0;
     }

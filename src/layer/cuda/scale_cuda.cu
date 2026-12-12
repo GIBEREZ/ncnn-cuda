@@ -5,9 +5,28 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct ScaleStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 static int scale_check_launch()
 {
@@ -223,13 +242,41 @@ int scale_cuda_launch(float* data, const float* scale, const float* bias, int di
 
 } // namespace
 
-int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data)
+template<typename T>
+__global__ static void scale_inplace_storage_kernel(T* data, const float* scale, const T* dynamic_scale, const float* bias,
+                                                    int count, int size, size_t stride)
 {
-    if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.elemsize != sizeof(float))
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    const int q = i / size;
+    const size_t offset = q * stride + (i - q * size);
+    const float factor = dynamic_scale ? (float)dynamic_scale[q] : scale[q];
+    const float x = data[offset];
+    data[offset] = bias ? scale_cuda_apply_bias(x, factor, bias[q]) : scale_cuda_apply(x, factor);
+}
+
+template<typename T>
+static int scale_launch_storage(CudaMat& input, const CudaMat& scales, const float* bias, int channels)
+{
+    const int size = input.dims == 1 ? 1 : input.dims == 2 ? input.w : input.w * input.h * input.d;
+    const size_t stride = input.dims <= 2 ? size : input.cstep;
+    const int count = size * channels;
+    const float* scale = scales.elemsize == 4u ? static_cast<const float*>(scales.gpu_data) : nullptr;
+    const T* dynamic_scale = scale ? nullptr : static_cast<const T*>(scales.gpu_data);
+    const int threads_per_block = 256;
+    const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+    scale_inplace_storage_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<T*>(input.gpu_data), scale, dynamic_scale, bias, count, size, stride);
+    return scale_check_launch();
+}
+
+int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, const Option& opt)
+{
+    if (input_blob.empty() || input_blob.gpu_data == 0 || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         return -100;
     if (input_blob.dims < 1 || input_blob.dims > 4)
         return -100;
-    if (scale_data.empty() || scale_data.gpu_data == 0 || scale_data.elemsize != sizeof(float))
+    if (scale_data.empty() || scale_data.gpu_data == 0 || (scale_data.elemsize != sizeof(float) && scale_data.elemsize != input_blob.elemsize))
         return -100;
 
     int required_scale_count = 0;
@@ -253,6 +300,13 @@ int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const Cud
     float* data = static_cast<float*>(input_blob.gpu_data);
     const float* scale = static_cast<const float*>(scale_data.gpu_data);
     const float* bias = has_bias ? static_cast<const float*>(bias_data.gpu_data) : 0;
+
+    if (input_blob.elemsize == 2u)
+    {
+        if (opt.use_bf16_storage)
+            return scale_launch_storage<ScaleStorage16<true>>(input_blob, scale_data, bias, required_scale_count);
+        return scale_launch_storage<ScaleStorage16<false>>(input_blob, scale_data, bias, required_scale_count);
+    }
 
     if (has_bias)
     {
