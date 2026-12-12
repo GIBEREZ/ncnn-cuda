@@ -149,6 +149,105 @@ __global__ void groupnorm_small_kernel(const float* input, float* output, size_t
     }
 }
 
+// Split long spatial planes across blocks. Keep each tile in registers for
+// the centered second pass, then merge the moments without subtracting E[x]^2.
+struct GroupNormTile
+{
+    double mean;
+    double m2;
+    int count;
+};
+
+template<int block_size, int items>
+static __global__ void groupnorm_tile_kernel(const float* input, size_t cstep, int size, GroupNormTile* partials)
+{
+    __shared__ double mean_sums[block_size / 32];
+    __shared__ double variance_sums[block_size / 32];
+
+    const int start = blockIdx.x * (block_size * items);
+    const int count = min(size - start, block_size * items);
+    const float* ptr = input + blockIdx.y * cstep + start;
+    float values[items];
+    double sum = 0.0;
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        const int i = threadIdx.x + j * block_size;
+        values[j] = i < count ? ptr[i] : 0.f;
+        sum += values[j];
+    }
+    sum = groupnorm_block_sum<block_size>(sum, mean_sums);
+    const double mean = count == block_size * items ? sum / (block_size * items) : sum / count;
+
+    double m2 = 0.0;
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        const double delta = values[j] - mean;
+        const int i = threadIdx.x + j * block_size;
+        if (i < count)
+            m2 += delta * delta;
+    }
+    m2 = groupnorm_block_sum<block_size>(m2, variance_sums);
+    if (threadIdx.x == 0)
+    {
+        GroupNormTile& tile = partials[blockIdx.y * gridDim.x + blockIdx.x];
+        tile.mean = mean;
+        tile.m2 = m2;
+        tile.count = count;
+    }
+}
+
+template<int block_size>
+static __global__ void groupnorm_merge_kernel(const GroupNormTile* partials, int tiles, int size, int channels_g,
+                                             float eps, const float* gamma, const float* beta, float2* coeffs)
+{
+    __shared__ double mean_sums[block_size / 32];
+    __shared__ double variance_sums[block_size / 32];
+
+    const int channel_begin = blockIdx.x * channels_g;
+    const int entries = tiles * channels_g;
+    const int group_area = size * channels_g;
+    partials += channel_begin * tiles;
+    double sum = 0.0;
+    for (int i = threadIdx.x; i < entries; i += block_size)
+        sum += partials[i].mean * partials[i].count;
+    const double mean = groupnorm_block_sum<block_size>(sum, mean_sums) / group_area;
+
+    // Correct each tile's centered sum of squares for its offset from the group mean.
+    double m2 = 0.0;
+    for (int i = threadIdx.x; i < entries; i += block_size)
+    {
+        const double delta = partials[i].mean - mean;
+        m2 += partials[i].m2 + delta * delta * partials[i].count;
+    }
+    const double var = groupnorm_block_sum<block_size>(m2, variance_sums) / group_area;
+    const double inv_stddev = 1.0 / sqrt(var + eps);
+    for (int q = threadIdx.x; q < channels_g; q += block_size)
+    {
+        const int channel = channel_begin + q;
+        const float pa = gamma ? (float)(inv_stddev * gamma[channel]) : (float)inv_stddev;
+        const float pb = gamma ? (float)(-mean * inv_stddev * gamma[channel] + beta[channel]) : (float)(-mean * inv_stddev);
+        coeffs[channel] = make_float2(pa, pb);
+    }
+}
+
+template<int block_size, int items>
+static __global__ void groupnorm_apply_kernel(float* data, size_t cstep, int size, const float2* coeffs)
+{
+    const float2 coeff = coeffs[blockIdx.y];
+    const int start = blockIdx.x * (block_size * items);
+    const int count = min(size - start, block_size * items);
+    float* ptr = data + blockIdx.y * cstep + start;
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        const int i = threadIdx.x + j * block_size;
+        if (i < count)
+            ptr[i] = ptr[i] * coeff.x + coeff.y;
+    }
+}
+
 // Each block normalizes one group. Offset calculations skip channel padding.
 template<typename T>
 static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, int channels_g,
@@ -214,6 +313,35 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
             groupnorm_16bit_kernel<<<group, 256>>>(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
         else
             groupnorm_16bit_kernel<<<group, 256>>>(static_cast<__half*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+    }
+    else if (opt.workspace_cudaallocator && size >= 16384 && channels <= 65535)
+    {
+        const int threads_per_block = 128;
+        const int items = 8;
+        const int tiles = (size - 1) / (threads_per_block * items) + 1;
+        const dim3 blocks_per_grid(tiles, channels);
+        CudaMat workspace;
+        workspace.create(tiles * channels + channels, sizeof(GroupNormTile), opt.workspace_cudaallocator);
+        if (workspace.empty())
+            return groupnorm_cuda_error(path, "tile workspace allocation failed", -100);
+
+        GroupNormTile* partials = static_cast<GroupNormTile*>(workspace.gpu_data);
+        float2* coeffs = reinterpret_cast<float2*>(partials + tiles * channels);
+        groupnorm_tile_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, cstep, size, partials);
+        cudaError_t status = cudaGetLastError();
+        if (status != cudaSuccess)
+            return groupnorm_cuda_error(path, cudaGetErrorString(status));
+
+        groupnorm_merge_kernel<threads_per_block><<<group, threads_per_block, 0, cudaStreamLegacy>>>(partials, tiles, size, channels_g, eps, gamma, beta, coeffs);
+        status = cudaGetLastError();
+        if (status != cudaSuccess)
+            return groupnorm_cuda_error(path, cudaGetErrorString(status));
+
+        groupnorm_apply_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(output, cstep, size, coeffs);
+        status = cudaGetLastError();
+        if (status != cudaSuccess)
+            return groupnorm_cuda_error(path, cudaGetErrorString(status));
+        return 0;
     }
     else if (group_area <= 32)
     {
