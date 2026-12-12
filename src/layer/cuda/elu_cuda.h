@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int elu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha);
-    int elu_cuda_inplace(CudaMat& input_blob, float alpha);
+    int elu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, const Option& opt);
+    int elu_cuda_inplace(CudaMat& input_blob, float alpha, const Option& opt);
 
     class ELU_cuda : public Layer
     {
