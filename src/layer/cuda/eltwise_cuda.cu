@@ -5,11 +5,30 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 #include <cuda_runtime.h>
 
 #include <climits>
 
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct EltwiseStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 static int eltwise_check_launch()
 {
@@ -26,9 +45,10 @@ namespace {
 
 const int eltwise_cuda_max_chunk_inputs = 8;
 
+template<typename T>
 struct EltwiseParam
 {
-    const float* inputs[eltwise_cuda_max_chunk_inputs];
+    const T* inputs[eltwise_cuda_max_chunk_inputs];
     float coeffs[eltwise_cuda_max_chunk_inputs];
     int count;
     int accumulate;
@@ -63,7 +83,7 @@ __device__ __forceinline__ float4 eltwise_max_vector(float4 value, float4 input)
 }
 
 template<int OperationType>
-__global__ void eltwise_scalar_kernel(EltwiseParam param, float* output, int count, int plane, int cstep)
+__global__ void eltwise_scalar_kernel(EltwiseParam<float> param, float* output, int count, int plane, int cstep)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
@@ -102,7 +122,7 @@ __global__ void eltwise_scalar_kernel(EltwiseParam param, float* output, int cou
 }
 
 template<int OperationType>
-__global__ void eltwise_vector_kernel(EltwiseParam param, float4* output, int count, int plane, int cstep)
+__global__ void eltwise_vector_kernel(EltwiseParam<float> param, float4* output, int count, int plane, int cstep)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
@@ -167,7 +187,8 @@ __global__ void eltwise_sum2_dense_kernel(const float4* a, const float4* b, floa
     output[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
 }
 
-__global__ void eltwise_sum2_strided_kernel(const float* a, const float* b, float* output, int count, int plane,
+template<typename T>
+__global__ void eltwise_sum2_strided_kernel(const T* a, const T* b, T* output, int count, int plane,
                                     size_t a_stride, size_t b_stride, size_t output_stride)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -207,7 +228,8 @@ bool output_matches(const CudaMat& output_blob, const CudaMat& reference)
            && output_blob.h == reference.h
            && output_blob.d == reference.d
            && output_blob.c == reference.c
-           && output_blob.elemsize == sizeof(float)
+           && output_blob.elemsize == reference.elemsize
+           && (reference.c == 1 || output_blob.cstep == reference.cstep)
            && output_blob.gpu_data != 0;
 }
 
@@ -236,7 +258,8 @@ bool ensure_output(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob
     return true;
 }
 
-void fill_chunk_param(const std::vector<CudaMat>& input_blobs, const Mat& coeffs, int begin, int end, bool accumulate, EltwiseParam& param)
+template<typename T>
+void fill_chunk_param(const std::vector<CudaMat>& input_blobs, const Mat& coeffs, int begin, int end, bool accumulate, EltwiseParam<T>& param)
 {
     param.count = end - begin;
     param.accumulate = accumulate ? 1 : 0;
@@ -244,13 +267,13 @@ void fill_chunk_param(const std::vector<CudaMat>& input_blobs, const Mat& coeffs
     for (int i = 0; i < param.count; i++)
     {
         const int input_index = begin + i;
-        param.inputs[i] = static_cast<const float*>(input_blobs[input_index].gpu_data);
+        param.inputs[i] = static_cast<const T*>(input_blobs[input_index].gpu_data);
         param.coeffs[i] = coeffs.w == 0 ? 1.f : coeffs[input_index];
     }
 }
 
 template<int OperationType>
-void launch_eltwise(EltwiseParam param, float* output, int plane, int channels, size_t output_cstep, bool use_vector)
+void launch_eltwise(EltwiseParam<float> param, float* output, int plane, int channels, size_t output_cstep, bool use_vector)
 {
     const int threads = 256;
     const int cstep = (int)output_cstep;
@@ -281,7 +304,7 @@ int launch_eltwise_chunks(const std::vector<CudaMat>& input_blobs, const Mat& co
     for (int begin = 0; begin < input_count; begin += eltwise_cuda_max_chunk_inputs)
     {
         const int end = begin + eltwise_cuda_max_chunk_inputs < input_count ? begin + eltwise_cuda_max_chunk_inputs : input_count;
-        EltwiseParam param = {};
+        EltwiseParam<float> param = {};
         fill_chunk_param(input_blobs, coeffs, begin, end, begin != 0, param);
 
         if (op_type == 0)
@@ -290,26 +313,111 @@ int launch_eltwise_chunks(const std::vector<CudaMat>& input_blobs, const Mat& co
             launch_eltwise<1>(param, output, plane, channels, output_blob.cstep, use_vector);
         else
             launch_eltwise<2>(param, output, plane, channels, output_blob.cstep, use_vector);
+        const int ret = eltwise_check_launch();
+        if (ret != 0)
+            return ret;
     }
 
-    return eltwise_check_launch();
+    return 0;
+}
+
+template<typename T>
+struct EltwiseNarrowParam
+{
+    EltwiseParam<T> chunk;
+    size_t strides[eltwise_cuda_max_chunk_inputs];
+};
+
+template<typename T>
+__global__ void eltwise_narrow_kernel(EltwiseNarrowParam<T> args, T* output, float* partial, int op_type,
+                                      int count, int plane, size_t cstep, bool last)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const EltwiseParam<T>& param = args.chunk;
+    const unsigned int q = i / plane;
+    const unsigned int inner = i - q * plane;
+    float value = param.accumulate ? partial[i] : (float)param.inputs[0][q * args.strides[0] + inner];
+    if (!param.accumulate && op_type == Eltwise::Operation_SUM)
+        value = __fmul_rn(value, param.coeffs[0]);
+
+    for (int j = param.accumulate ? 0 : 1; j < param.count; j++)
+    {
+        const float input = param.inputs[j][q * args.strides[j] + inner];
+        if (op_type == Eltwise::Operation_PROD)
+            value = __fmul_rn(value, input);
+        else if (op_type == Eltwise::Operation_SUM)
+            value = eltwise_sum_scalar(value, input, param.coeffs[j]);
+        else
+            value = eltwise_max_scalar(value, input);
+    }
+    if (last)
+        output[q * cstep + inner] = value;
+    else
+        partial[i] = value;
+}
+
+template<typename T>
+int launch_eltwise_narrow(const std::vector<CudaMat>& inputs, const Mat& coeffs, CudaMat& output,
+                          int op_type, int plane, CudaAllocator* workspace_allocator)
+{
+    const int count = plane * output.c;
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+    T* dst = static_cast<T*>(output.gpu_data);
+    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && inputs.size() == 2)
+    {
+        eltwise_sum2_strided_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const T*>(inputs[0].gpu_data), static_cast<const T*>(inputs[1].gpu_data),
+            dst, count, plane, inputs[0].cstep, inputs[1].cstep, output.cstep);
+        return eltwise_check_launch();
+    }
+
+    // Preserve FP32 state between chunks and round only on the last write.
+    const int input_count = (int)inputs.size();
+    CudaMat partial;
+    if (input_count > eltwise_cuda_max_chunk_inputs)
+    {
+        partial.create(count, sizeof(float), workspace_allocator);
+        if (partial.empty())
+            return -100;
+    }
+
+    for (int begin = 0; begin < input_count; begin += eltwise_cuda_max_chunk_inputs)
+    {
+        const int end = begin + eltwise_cuda_max_chunk_inputs < input_count ? begin + eltwise_cuda_max_chunk_inputs : input_count;
+        EltwiseNarrowParam<T> param = {};
+        fill_chunk_param(inputs, coeffs, begin, end, begin != 0, param.chunk);
+        for (int j = begin; j < end; j++)
+            param.strides[j - begin] = inputs[j].cstep;
+        eltwise_narrow_kernel<<<blocks_per_grid, threads_per_block>>>(
+            param, dst, static_cast<float*>(partial.gpu_data), op_type, count, plane, output.cstep, end == input_count);
+        const int ret = eltwise_check_launch();
+        if (ret != 0)
+            return ret;
+    }
+    return 0;
 }
 
 } // namespace
 
-int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int op_type, const Mat& coeffs, CudaAllocator* allocator)
+int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int op_type, const Mat& coeffs, const Option& opt)
 {
     if (input_blobs.size() < 2 || op_type < 0 || op_type > 2)
         return -1;
 
     const CudaMat& first = input_blobs[0];
-    if (first.dims < 1 || first.dims > 4 || first.elemsize != sizeof(float) || first.gpu_data == 0)
+    if (first.dims < 1 || first.dims > 4 || first.gpu_data == 0
+        || (first.elemsize != 4u && (first.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))))
         return -1;
 
     const size_t plane = (size_t)first.w * first.h * first.d;
-    if (plane == 0 || plane > INT_MAX)
+    if (plane == 0 || first.c <= 0 || plane > (size_t)INT_MAX / first.c)
         return -1;
 
+    const bool sum2 = op_type == Eltwise::Operation_SUM && coeffs.w == 0 && input_blobs.size() == 2;
     for (size_t i = 0; i < input_blobs.size(); i++)
     {
         const CudaMat& input_blob = input_blobs[i];
@@ -318,23 +426,34 @@ int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, 
                 || input_blob.h != first.h
                 || input_blob.d != first.d
                 || input_blob.c != first.c
-                || input_blob.elemsize != sizeof(float)
+                || input_blob.elemsize != first.elemsize
+                || input_blob.cstep < plane
+                || (first.elemsize == 4u && !sum2 && input_blob.c > 1 && input_blob.cstep != first.cstep)
                 || input_blob.gpu_data == 0)
             return -1;
     }
 
     if (coeffs.w != 0)
     {
-        if (coeffs.w != (int)input_blobs.size() || !coeffs.data)
+        if (coeffs.w != (int)input_blobs.size() || !coeffs.data || coeffs.elemsize != sizeof(float) || coeffs.elempack != 1)
             return -1;
     }
 
-    if (!ensure_output(input_blobs, output_blob, allocator))
+    if (!ensure_output(input_blobs, output_blob, opt.blob_cudaallocator))
         return -100;
 
-    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && input_blobs.size() == 2)
+    if (first.elemsize == 2u)
+    {
+        if (opt.use_bf16_storage)
+            return launch_eltwise_narrow<EltwiseStorage16<true>>(input_blobs, coeffs, output_blob, op_type, (int)plane, opt.workspace_cudaallocator);
+        return launch_eltwise_narrow<EltwiseStorage16<false>>(input_blobs, coeffs, output_blob, op_type, (int)plane, opt.workspace_cudaallocator);
+    }
+
+    if (sum2)
         return launch_sum2(first, input_blobs[1], output_blob, (int)plane);
 
+    if (first.c > 1 && output_blob.cstep != first.cstep)
+        return -1;
     return launch_eltwise_chunks(input_blobs, coeffs, output_blob, op_type);
 }
 

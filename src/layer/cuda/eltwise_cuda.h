@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int op_type, const Mat& coeffs, CudaAllocator* allocator);
+    int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int op_type, const Mat& coeffs, const Option& opt);
 
     class Eltwise_cuda : public Eltwise
     {
