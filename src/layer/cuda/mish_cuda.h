@@ -11,8 +11,8 @@
 
 namespace ncnn {
 
-    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob);
-    int mish_cuda_inplace(CudaMat& input_blob);
+    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
+    int mish_cuda_inplace(CudaMat& input_blob, const Option& opt);
 
     class Mish_cuda : public Layer
     {
