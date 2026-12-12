@@ -9,15 +9,12 @@
 
 #include <stdint.h>
 
-#ifndef NCNN_TILE_CUDA_DEBUG
-#define NCNN_TILE_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
-    static bool tile_output_shape_matches(const CudaMat& output_blob, int dims, int w, int h, int d, int c)
+    static bool tile_output_shape_matches(const CudaMat& output_blob, int dims, int w, int h, int d, int c, size_t elemsize, CudaAllocator* allocator)
     {
-        if (output_blob.dims != dims || output_blob.w != w || output_blob.elemsize != sizeof(float) || output_blob.gpu_data == 0)
+        if (output_blob.dims != dims || output_blob.w != w || output_blob.elemsize != elemsize
+            || output_blob.allocator != allocator || output_blob.gpu_data == 0)
             return false;
 
         const int top_h = dims >= 2 ? h : 1;
@@ -30,22 +27,22 @@ namespace ncnn {
         if (output_blob.cstep < logical_plane)
             return false;
 
-        const size_t required_bytes = output_blob.cstep * top_c * sizeof(float);
+        const size_t required_bytes = output_blob.cstep * top_c * elemsize;
         return output_blob.alloc_bytes >= required_bytes;
     }
 
-    static int tile_create_output(CudaMat& output_blob, int dims, int w, int h, int d, int c)
+    static int tile_create_output(CudaMat& output_blob, int dims, int w, int h, int d, int c, size_t elemsize, CudaAllocator* allocator)
     {
         output_blob.release();
 
         if (dims == 1)
-            output_blob.create(w, sizeof(float));
+            output_blob.create(w, elemsize, allocator);
         else if (dims == 2)
-            output_blob.create(w, h, sizeof(float));
+            output_blob.create(w, h, elemsize, allocator);
         else if (dims == 3)
-            output_blob.create(w, h, c, sizeof(float));
+            output_blob.create(w, h, c, elemsize, allocator);
         else if (dims == 4)
-            output_blob.create(w, h, d, c, sizeof(float));
+            output_blob.create(w, h, d, c, elemsize, allocator);
         else
             return -1;
 
@@ -65,18 +62,21 @@ namespace ncnn {
     Tile_cuda::Tile_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int Tile_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Tile_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
             NCNN_LOGE("  *  CUDA Tile forward failed  input is empty");
             return -1;
         }
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            NCNN_LOGE("  *  CUDA Tile forward failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA Tile forward failed  expected FP32 or enabled FP16/BF16 pack1 input");
             return -1;
         }
         if (input_blob.dims < 1 || input_blob.dims > 4)
@@ -178,21 +178,17 @@ namespace ncnn {
             return -1;
         }
 
-#if NCNN_TILE_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Tile forward  dims=%d axis=%d tiles=%d repeats=%d repeat_w=%d repeat_h=%d repeat_d=%d repeat_c=%d",
                   input_blob.dims, axis, tiles, repeats_num, repeat_w, repeat_h, repeat_d, repeat_c);
-#endif
 
         const int outdims = repeats_num > input_blob.dims ? repeats_num : input_blob.dims;
         if (repeat_w == 1 && repeat_h == 1 && repeat_d == 1 && repeat_c == 1
             && (repeats_num == 0 || input_blob.dims == repeats_num))
         {
             output_blob = input_blob;
-#if NCNN_TILE_CUDA_DEBUG
             NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                       output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
             NCNN_LOGE("  *  CUDA Tile forward done");
-#endif
             return 0;
         }
 
@@ -209,11 +205,11 @@ namespace ncnn {
             return -1;
         }
 
-        const bool reuse_top = tile_output_shape_matches(output_blob, outdims, outw, outh, outd, outc)
+        const bool reuse_top = tile_output_shape_matches(output_blob, outdims, outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator)
                                && output_blob.gpu_data != input_blob.gpu_data;
         if (!reuse_top)
         {
-            const int ret = tile_create_output(output_blob, outdims, outw, outh, outd, outc);
+            const int ret = tile_create_output(output_blob, outdims, outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Tile forward failed  output allocation failed");
@@ -227,11 +223,9 @@ namespace ncnn {
             return -1;
         }
 
-#if NCNN_TILE_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                   output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Tile forward done");
-#endif
 
         return 0;
     }

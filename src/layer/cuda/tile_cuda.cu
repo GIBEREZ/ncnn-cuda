@@ -108,14 +108,14 @@ bool tile_cuda_use_vector(const CudaMat& input_blob, const CudaMat& output_blob)
 template<typename T>
 int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d)
 {
-    const int vector_width = sizeof(T) / sizeof(float);
+    const int vector_width = (int)(sizeof(T) / input_blob.elemsize);
     const int in_w = input_blob.w / vector_width;
     const int out_w = output_blob.w / vector_width;
     const size_t in_cstep = input_blob.cstep / vector_width;
     const size_t out_cstep = output_blob.cstep / vector_width;
 
-    const int threads = 256;
-    const int blocks_x = (out_w + threads - 1) / threads;
+    const int threads_per_block = 256;
+    const int blocks_x = (out_w + threads_per_block - 1) / threads_per_block;
     const int rows = output_blob.d * output_blob.h;
 
     const T* src = static_cast<const T*>(input_blob.gpu_data);
@@ -124,9 +124,8 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     // clang-format off
     if (rows <= 65535 && input_blob.c <= 65535)
     {
-        const dim3 block(threads);
-        const dim3 grid(blocks_x, rows, input_blob.c);
-        tile_copy_kernel<T><<<grid, block>>>(src, dst,
+        const dim3 blocks_per_grid(blocks_x, rows, input_blob.c);
+        tile_copy_kernel<T><<<blocks_per_grid, threads_per_block>>>(src, dst,
                                                   in_w, input_blob.h, input_blob.d, in_cstep,
                                                   out_w, output_blob.h, output_blob.d, out_cstep,
                                                   repeat_w, repeat_h, repeat_d);
@@ -134,8 +133,8 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     else
     {
         const size_t total = (size_t)out_w * output_blob.h * output_blob.d * input_blob.c;
-        const int blocks = (int)((total + threads - 1) / threads);
-        tile_copy_flat_kernel<T><<<blocks, threads>>>(src, dst,
+        const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
+        tile_copy_flat_kernel<T><<<blocks_per_grid, threads_per_block>>>(src, dst,
                                                            in_w, input_blob.h, input_blob.d, in_cstep,
                                                            out_w, output_blob.h, output_blob.d, input_blob.c, out_cstep,
                                                            repeat_w, repeat_h, repeat_d, total);
@@ -153,7 +152,15 @@ int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int
         return -1;
 
     int ret;
-    if (tile_cuda_use_vector(input_blob, output_blob))
+    const bool vectorized = tile_cuda_use_vector(input_blob, output_blob);
+    if (input_blob.elemsize == 2u)
+    {
+        if (vectorized)
+            ret = tile_cuda_launch<ushort4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
+        else
+            ret = tile_cuda_launch<unsigned short>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
+    }
+    else if (vectorized)
         ret = tile_cuda_launch<float4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
     else
         ret = tile_cuda_launch<float>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
@@ -163,13 +170,17 @@ int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int
 
     if (repeat_c > 1)
     {
-        const size_t group_bytes = (size_t)input_blob.c * output_blob.cstep * sizeof(float);
-        float* dst = static_cast<float*>(output_blob.gpu_data);
+        const size_t group_bytes = (size_t)input_blob.c * output_blob.cstep * output_blob.elemsize;
+        unsigned char* dst = static_cast<unsigned char*>(output_blob.gpu_data);
         for (int p = 1; p < repeat_c; p++)
         {
-            float* dst_group = dst + (size_t)p * input_blob.c * output_blob.cstep;
-            if (cudaMemcpyAsync(dst_group, dst, group_bytes, cudaMemcpyDeviceToDevice, 0) != cudaSuccess)
+            unsigned char* dst_group = dst + (size_t)p * group_bytes;
+            const cudaError_t err = cudaMemcpyAsync(dst_group, dst, group_bytes, cudaMemcpyDeviceToDevice, 0);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Tile forward failed  device copy failed  %s", cudaGetErrorString(err));
                 return -1;
+            }
         }
     }
 
