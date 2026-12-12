@@ -12,8 +12,8 @@
 
 namespace ncnn {
 
-    int dropout_cuda(const CudaMat& input_blob, CudaMat& output_blob, float scale);
-    int dropout_cuda_inplace(CudaMat& input_blob, float scale);
+    int dropout_cuda(const CudaMat& input_blob, CudaMat& output_blob, float scale, const Option& opt);
+    int dropout_cuda_inplace(CudaMat& input_blob, float scale, const Option& opt);
 
     class Dropout_cuda : public Layer
     {
