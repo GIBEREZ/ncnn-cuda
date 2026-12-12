@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace ncnn {
@@ -61,16 +62,53 @@ static int erf_cuda_launch(const float* input, float* output, int size)
     return erf_check_launch(input == output ? "inplace" : "forward");
 }
 
-int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob)
+template<bool bf16>
+static __global__ void erf_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
+                                      int input_padding, int output_padding)
 {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = input_padding || output_padding ? i / channel_size : 0;
+    const unsigned short bits = input[i + q * input_padding];
+    const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    const float y = erff(x);
+    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
+                                          : __half_as_ushort(__float2half_rn(y));
+}
+
+int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+{
+    if (input_blob.elemsize != sizeof(float))
+    {
+        const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+        const int count = channel_size * input_blob.c;
+        const int input_padding = (int)input_blob.cstep - channel_size;
+        const int output_padding = (int)output_blob.cstep - channel_size;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
+        unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
+        if (opt.use_bf16_storage)
+            erf_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
+        else
+            erf_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
+        return erf_check_launch(path);
+    }
+
     if (!erf_cuda_valid(input_blob) || !output_blob.gpu_data || output_blob.elemsize != sizeof(float))
         return -100;
 
     return erf_cuda_launch(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), input_blob.total());
 }
 
-int erf_cuda_inplace(CudaMat& input_blob)
+int erf_cuda_inplace(CudaMat& input_blob, const Option& opt)
 {
+    if (input_blob.elemsize != sizeof(float))
+        return erf_cuda(input_blob, input_blob, opt);
+
     if (!erf_cuda_valid(input_blob))
         return -100;
 

@@ -5,21 +5,13 @@
 
 #if NCNN_CUDA
 
-#include <stdlib.h>
-
 namespace ncnn {
 
-    static bool erf_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
-
-    static bool erf_cuda_input_valid(const CudaMat& input_blob)
+    static bool erf_cuda_input_valid(const CudaMat& input_blob, const Option& opt)
     {
         return !input_blob.empty() && input_blob.gpu_data
                && input_blob.dims >= 1 && input_blob.dims <= 4
-               && input_blob.elemsize == sizeof(float);
+               && (input_blob.elemsize == sizeof(float) || (input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)));
     }
 
     static bool erf_cuda_output_matches(const CudaMat& output_blob, const CudaMat& input_blob)
@@ -37,22 +29,22 @@ namespace ncnn {
         : Erf()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int Erf_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Erf_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = erf_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA Erf forward");
+        NCNN_LOGE("  *  Running CUDA Erf forward");
 
-        if (!erf_cuda_input_valid(input_blob))
+        if (!erf_cuda_input_valid(input_blob, opt))
         {
-            NCNN_LOGE("  *  CUDA Erf forward failed  invalid FP32 input tensor");
+            NCNN_LOGE("  *  CUDA Erf forward failed  invalid input tensor");
             return -1;
         }
 
         if (!erf_cuda_output_matches(output_blob, input_blob))
-            output_blob.create_like(input_blob);
+            output_blob.create_like(input_blob, opt.blob_cudaallocator);
 
         if (output_blob.empty() || !output_blob.gpu_data)
         {
@@ -60,46 +52,38 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = erf_cuda(input_blob, output_blob);
+        const int ret = erf_cuda(input_blob, output_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Erf forward failed  kernel launch error %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA Erf forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Erf forward done");
 
         return 0;
     }
 
-    int Erf_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int Erf_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        const bool debug = erf_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA Erf inplace");
+        NCNN_LOGE("  *  Running CUDA Erf inplace");
 
-        if (!erf_cuda_input_valid(input_blob))
+        if (!erf_cuda_input_valid(input_blob, opt))
         {
-            NCNN_LOGE("  *  CUDA Erf inplace failed  invalid FP32 tensor");
+            NCNN_LOGE("  *  CUDA Erf inplace failed  invalid tensor");
             return -1;
         }
 
-        const int ret = erf_cuda_inplace(input_blob);
+        const int ret = erf_cuda_inplace(input_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Erf inplace failed  kernel launch error %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA Erf inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA Erf inplace done");
 
         return 0;
     }

@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob);
-    int erf_cuda_inplace(CudaMat& input_blob);
+    int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
+    int erf_cuda_inplace(CudaMat& input_blob, const Option& opt);
 
     class Erf_cuda : public Erf
     {
