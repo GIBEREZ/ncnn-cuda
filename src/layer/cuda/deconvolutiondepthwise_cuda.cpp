@@ -5,12 +5,6 @@
 
 #if NCNN_CUDA
 
-#if !defined(NDEBUG)
-#define DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#else
-#define DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(...) ((void)0)
-#endif
-
 namespace ncnn {
 
     DeconvolutionDepthWise_cuda::DeconvolutionDepthWise_cuda()
@@ -111,7 +105,7 @@ namespace ncnn {
 
     int DeconvolutionDepthWise_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  Running CUDA DeconvolutionDepthWise forward  kernel=%dx%d dilation=%dx%d stride=%dx%d group=%d activation=%d",
             kernel_w, kernel_h, dilation_w, dilation_h, stride_w, stride_h, group, activation_type);
 
@@ -150,9 +144,9 @@ namespace ncnn {
             return ret;
         }
 
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG("  *  CUDA DeconvolutionDepthWise forward done");
+        NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward done");
         return 0;
     }
 
@@ -167,7 +161,7 @@ namespace ncnn {
             return forward(input_blobs[0], output_blobs[0], opt);
         }
 
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  Running CUDA DeconvolutionDepthWise forward  dynamic=1 dilation=%dx%d stride=%dx%d group=%d activation=%d",
             dilation_w, dilation_h, stride_w, stride_h, group, activation_type);
 
@@ -183,15 +177,13 @@ namespace ncnn {
             return ret;
         }
 
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
             output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
-        DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG("  *  CUDA DeconvolutionDepthWise forward done");
+        NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward done");
         return 0;
     }
 
 } // namespace ncnn
-
-#undef DECONVOLUTIONDEPTHWISE_CUDA_DEBUG_LOG
 
 #endif // NCNN_CUDA

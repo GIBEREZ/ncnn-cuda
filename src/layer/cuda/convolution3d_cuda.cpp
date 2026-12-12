@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <cstdlib>
-
 namespace ncnn {
-
-    static bool convolution3d_cuda_debug_enabled()
-    {
-        static const bool enabled = std::getenv("NCNN_CONV3D_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     Convolution3D_cuda::Convolution3D_cuda()
     {
@@ -106,17 +98,13 @@ namespace ncnn {
 
     int Convolution3D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = convolution3d_cuda_debug_enabled();
-        if (debug)
-        {
-            NCNN_LOGE(
-                "  *  Running CUDA Convolution3D forward  kernel=%dx%dx%d stride=%dx%dx%d dilation=%dx%dx%d pad=%d,%d,%d,%d,%d,%d bias=%d activation=%d",
-                kernel_w, kernel_h, kernel_d,
-                stride_w, stride_h, stride_d,
-                dilation_w, dilation_h, dilation_d,
-                pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_behind,
-                bias_term, activation_type);
-        }
+        NCNN_LOGE(
+            "  *  Running CUDA Convolution3D forward  kernel=%dx%dx%d stride=%dx%dx%d dilation=%dx%dx%d pad=%d,%d,%d,%d,%d,%d bias=%d activation=%d",
+            kernel_w, kernel_h, kernel_d,
+            stride_w, stride_h, stride_d,
+            dilation_w, dilation_h, dilation_d,
+            pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_behind,
+            bias_term, activation_type);
 
         // Keep each scratch-buffer producer and consumer together on the legacy stream.
         std::lock_guard<std::mutex> lock(submission_mutex);
@@ -128,13 +116,10 @@ namespace ncnn {
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE(
-                "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA Convolution3D forward done");
-        }
+        NCNN_LOGE(
+            "  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+            output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Convolution3D forward done");
 
         return 0;
     }

@@ -5,10 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_RESHAPE_CUDA_DEBUG
-#define NCNN_RESHAPE_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     Reshape_cuda::Reshape_cuda()
@@ -52,9 +48,7 @@ namespace ncnn {
 
     int Reshape_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-#if NCNN_RESHAPE_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Reshape forward  w=%d h=%d d=%d c=%d expr=%s", w, h, d, c, shape_expr.c_str());
-#endif
         if (input_blobs.empty() || output_blobs.empty())
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  missing input or output");
@@ -278,10 +272,8 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Reshape forward failed  empty output");
             return -100;
         }
-#if NCNN_RESHAPE_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output.w, output.h, output.d, output.c, output.dims);
         NCNN_LOGE("  *  CUDA Reshape forward done");
-#endif
         return 0;
     }
 

@@ -33,9 +33,7 @@ namespace ncnn {
 
     int SDPA_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-#if !defined(NDEBUG)
         NCNN_LOGE("  *  Running CUDA SDPA forward  attn_mask=%d scale=%.6f kv_cache=%d int8_scale_term=%d", attn_mask, scale, kv_cache, int8_scale_term);
-#endif
 
         if (int8_scale_term)
         {
@@ -106,14 +104,12 @@ namespace ncnn {
             return ret;
         }
 
-#if !defined(NDEBUG)
         for (int i = 0; i < required_top_blobs; i++)
         {
             NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, output_blobs[i].w, output_blobs[i].h,
                       output_blobs[i].d, output_blobs[i].c, output_blobs[i].dims);
         }
         NCNN_LOGE("  *  CUDA SDPA forward done");
-#endif
 
         return 0;
     }

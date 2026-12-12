@@ -5,10 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_SLICE_CUDA_DEBUG
-#define NCNN_SLICE_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     Slice_cuda::Slice_cuda()
@@ -143,9 +139,7 @@ namespace ncnn {
 
     int Slice_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-#if NCNN_SLICE_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Slice forward  axis=%d outputs=%zu", axis, output_blobs.size());
-#endif
         if (input_blobs.empty() || input_blobs[0].empty() || output_blobs.empty())
         {
             NCNN_LOGE("  *  CUDA Slice forward failed  missing input or output");
@@ -279,14 +273,11 @@ namespace ncnn {
             start += slice;
         }
 
-#if NCNN_SLICE_CUDA_DEBUG
         for (int i = 0; i < output_count; i++)
         {
-            const CudaMat& out = output_blobs[i];
-            NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, out.w, out.h, out.d, out.c, out.dims);
+            NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, output_blobs[i].w, output_blobs[i].h, output_blobs[i].d, output_blobs[i].c, output_blobs[i].dims);
         }
         NCNN_LOGE("  *  CUDA Slice forward done");
-#endif
         return 0;
     }
 

@@ -7,10 +7,6 @@
 
 #include <cuda_runtime_api.h>
 
-#ifndef NCNN_CROP_CUDA_DEBUG
-#define NCNN_CROP_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     static Mat cuda_mat_shape(const CudaMat& m)
@@ -155,19 +151,15 @@ namespace ncnn {
             resolve_crop_roi(cuda_mat_shape(input_blob), _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
         }
 
-#if NCNN_CROP_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Crop forward  dims=%d woffset=%d hoffset=%d doffset=%d coffset=%d outw=%d outh=%d outd=%d outc=%d",
                   input_blob.dims, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
-#endif
 
         const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, opt.blob_cudaallocator);
         if (ret != 0)
             return ret;
 
-#if NCNN_CROP_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Crop forward done");
-#endif
 
         return 0;
     }
@@ -245,19 +237,15 @@ namespace ncnn {
             resolve_crop_roi(cuda_mat_shape(input_blob), cuda_mat_shape(input_blobs[1]), _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
         }
 
-#if NCNN_CROP_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Crop forward  dims=%d woffset=%d hoffset=%d doffset=%d coffset=%d outw=%d outh=%d outd=%d outc=%d",
                   input_blob.dims, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
-#endif
 
         const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, opt.blob_cudaallocator);
         if (ret != 0)
             return ret;
 
-#if NCNN_CROP_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Crop forward done");
-#endif
 
         return 0;
     }

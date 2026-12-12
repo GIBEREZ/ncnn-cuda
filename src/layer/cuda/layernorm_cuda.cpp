@@ -67,9 +67,7 @@ namespace ncnn {
     int LayerNorm_cuda::run(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, bool inplace) const
     {
         const char* path = inplace ? "inplace" : "forward";
-#if NCNN_LAYERNORM_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA LayerNorm %s  affine_size=%d eps=%g affine=%d elemsize=%zu bf16=%d fp16=%d fp16a=%d", path, affine_size, eps, affine, input_blob.elemsize, opt.use_bf16_storage, opt.use_fp16_storage, opt.use_fp16_arithmetic);
-#endif
         if (input_blob.empty() || !input_blob.gpu_data)
             return layernorm_cuda_error(path, "empty input");
 
@@ -92,10 +90,8 @@ namespace ncnn {
             return ret;
         if (!inplace)
             output_blob = copy;
-#if NCNN_LAYERNORM_CUDA_DEBUG
         NCNN_LOGE("  *  %s output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", path, output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA LayerNorm %s done", path);
-#endif
         return 0;
     }
 

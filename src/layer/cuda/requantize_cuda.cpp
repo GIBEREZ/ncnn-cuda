@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <cstdlib>
-
 namespace ncnn {
-
-    static bool requantize_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     static int requantize_cuda_required_data_count(int dims, const CudaMat& input_blob)
     {
@@ -115,12 +107,8 @@ namespace ncnn {
 
     int Requantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
     {
-        const bool debug = requantize_cuda_debug_enabled();
-        if (debug)
-        {
-            NCNN_LOGE("  *  Running CUDA Requantize forward  scale_in_data_size=%d scale_out_data_size=%d bias_data_size=%d activation_type=%d",
-                      scale_in_data_size, scale_out_data_size, bias_data_size, activation_type);
-        }
+        NCNN_LOGE("  *  Running CUDA Requantize forward  scale_in_data_size=%d scale_out_data_size=%d bias_data_size=%d activation_type=%d",
+                  scale_in_data_size, scale_out_data_size, bias_data_size, activation_type);
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
@@ -205,11 +193,8 @@ namespace ncnn {
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA Requantize forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Requantize forward done");
 
         return 0;
     }

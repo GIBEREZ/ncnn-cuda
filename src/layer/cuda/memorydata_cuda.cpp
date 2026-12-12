@@ -90,9 +90,7 @@ namespace ncnn {
 
     int MemoryData_cuda::forward(const std::vector<CudaMat>& /*input_blobs*/, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
     {
-#ifndef NDEBUG
         NCNN_LOGE("  *  Running CUDA MemoryData forward  w=%d,h=%d,d=%d,c=%d,dims=%d load_type=%d", data_gpu.w, data_gpu.h, data_gpu.d, data_gpu.c, data_gpu.dims, load_type);
-#endif
 
         if (output_blobs.empty())
         {
@@ -112,11 +110,8 @@ namespace ncnn {
             return ret;
         }
 
-#ifndef NDEBUG
-        const CudaMat& output_blob = output_blobs[0];
-        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
         NCNN_LOGE("  *  CUDA MemoryData forward done");
-#endif
 
         return 0;
     }

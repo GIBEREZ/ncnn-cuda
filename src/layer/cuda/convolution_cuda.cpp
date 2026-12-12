@@ -195,10 +195,8 @@ namespace ncnn {
 
     int Convolution_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-#if !defined(NDEBUG)
         NCNN_LOGE("  *  Running CUDA Convolution forward  out=%d kernel=%dx%d stride=%dx%d dilation=%dx%d pad=%d,%d,%d,%d pad_value=%g bias=%d activation=%d scale_term=%d",
                   num_output, kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h, pad_left, pad_right, pad_top, pad_bottom, pad_value, bias_term, activation_type, int8_scale_term);
-#endif
         int ret;
 #if NCNN_INT8
         if (int8_scale_term)
@@ -220,10 +218,8 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Convolution forward failed  output is empty");
             return -100;
         }
-#if !defined(NDEBUG)
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Convolution forward done");
-#endif
         return 0;
     }
 
@@ -232,10 +228,8 @@ namespace ncnn {
         output_blobs.resize(1);
         if (!dynamic_weight && input_blobs.size() == 1)
             return forward(input_blobs[0], output_blobs[0], opt);
-#if !defined(NDEBUG)
         NCNN_LOGE("  *  Running CUDA Convolution forward  dynamic=%d stride=%dx%d dilation=%dx%d bias=%d activation=%d",
                   dynamic_weight, stride_w, stride_h, dilation_w, dilation_h, bias_term, activation_type);
-#endif
         const int ret = convolution_cuda_dynamic(input_blobs, output_blobs[0], opt);
         if (ret)
         {
@@ -247,11 +241,8 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Convolution forward failed  output is empty");
             return -100;
         }
-#if !defined(NDEBUG)
-        const CudaMat& out = output_blobs[0];
-        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, out.dims);
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
         NCNN_LOGE("  *  CUDA Convolution forward done");
-#endif
         return 0;
     }
 

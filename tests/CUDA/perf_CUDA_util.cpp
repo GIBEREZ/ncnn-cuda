@@ -417,14 +417,18 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
 bool supports_cuda_case(std::string_view layer, Precision precision)
 {
     if (precision == Precision::fp32) return true;
-    if (native_quantization(layer)) return precision == Precision::int8;
-    if (layer == "Cast") return precision != Precision::bf16;
-    if (named(layer, {"Crop", "DeepCopy", "MemoryData", "Noop", "Padding", "Reshape", "Split"})) return true;
-    if (layer == "Flatten") return precision == Precision::int8;
-    if (precision == Precision::int8) return false;
-    return named(layer, {"BinaryOp", "Concat", "Convolution", "Convolution3D", "ConvolutionDepthWise", "Deconvolution",
-                         "DeconvolutionDepthWise", "GELU", "GroupNorm", "LayerNorm", "Permute", "Reduction", "RMSNorm",
-                         "RotaryEmbed", "SDPA", "Slice", "Swish"});
+    if (named(layer, {"Cast", "Crop", "DeepCopy", "Flatten", "MemoryData", "Noop", "Padding", "Reshape", "Split"})) return true;
+    if (precision == Precision::int8) return native_quantization(layer);
+
+    // FP16/BF16 select the input of Quantize or the output of Dequantize.
+    // Requantize has no floating-point activation tensor.
+    return named(layer, {"AbsVal", "BatchNorm", "BinaryOp", "CELU", "Clip", "Concat", "Convolution", "Convolution1D",
+                         "Convolution3D", "ConvolutionDepthWise", "ConvolutionDepthWise1D", "Deconvolution", "Deconvolution1D",
+                         "DeconvolutionDepthWise", "Dequantize", "Dropout", "Eltwise", "ELU", "Erf", "GELU", "Gemm",
+                         "GroupNorm", "HardSigmoid", "HardSwish", "InnerProduct", "InstanceNorm", "Interp", "LayerNorm",
+                         "LRN", "Mish", "Normalize", "Packing", "Permute", "PixelShuffle", "Pooling", "PReLU", "PriorBox",
+                         "Quantize", "Reduction", "ReLU", "Reorg", "RMSNorm", "RotaryEmbed", "Scale", "SDPA", "SELU",
+                         "ShuffleChannel", "Sigmoid", "Slice", "Softmax", "SwiGLU", "Swish", "TanH", "Tile", "UnaryOp"});
 }
 
 Mat encode(const Mat& input, Precision precision)

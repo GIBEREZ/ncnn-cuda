@@ -5,10 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_PERMUTE_CUDA_DEBUG
-#define NCNN_PERMUTE_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     static const int axis_permutations_2d[2][2] = {
@@ -60,9 +56,7 @@ namespace ncnn {
 
     int Permute_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-#if NCNN_PERMUTE_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Permute forward  order_type=%d", order_type);
-#endif
         if (input_blob.empty() || !input_blob.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Permute forward failed  input is empty");
@@ -122,10 +116,8 @@ namespace ncnn {
                 return ret;
         }
 
-#if NCNN_PERMUTE_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Permute forward done");
-#endif
         return 0;
     }
 

@@ -5,16 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_BINARYOP_CUDA_DEBUG
-#define NCNN_BINARYOP_CUDA_DEBUG 0
-#endif
-
-#if NCNN_BINARYOP_CUDA_DEBUG
-#define BINARYOP_CUDA_DEBUG_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#else
-#define BINARYOP_CUDA_DEBUG_LOG(...) ((void)0)
-#endif
-
 namespace ncnn {
 
     static bool binaryop_cuda_supported(int op_type, int scalar)
@@ -52,7 +42,7 @@ namespace ncnn {
 
     int BinaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        BINARYOP_CUDA_DEBUG_LOG("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
+        NCNN_LOGE("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
         if (!binaryop_cuda_supported(op_type, with_scalar) || !with_scalar)
         {
@@ -105,14 +95,14 @@ namespace ncnn {
         }
 
         output_blob = output;
-        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-        BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp forward done");
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA BinaryOp forward done");
         return 0;
     }
 
     int BinaryOp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-        BINARYOP_CUDA_DEBUG_LOG("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
+        NCNN_LOGE("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
         if (!binaryop_cuda_supported(op_type, with_scalar) || with_scalar || input_blobs.size() != 2)
         {
@@ -128,14 +118,14 @@ namespace ncnn {
             return ret;
         }
 
-        BINARYOP_CUDA_DEBUG_LOG("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
-        BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp forward done");
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
+        NCNN_LOGE("  *  CUDA BinaryOp forward done");
         return 0;
     }
 
     int BinaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        BINARYOP_CUDA_DEBUG_LOG("  *  Running CUDA BinaryOp inplace  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
+        NCNN_LOGE("  *  Running CUDA BinaryOp inplace  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
         if (!binaryop_cuda_supported(op_type, with_scalar) || !with_scalar)
         {
@@ -156,8 +146,8 @@ namespace ncnn {
             return ret;
         }
 
-        BINARYOP_CUDA_DEBUG_LOG("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-        BINARYOP_CUDA_DEBUG_LOG("  *  CUDA BinaryOp inplace done");
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA BinaryOp inplace done");
         return 0;
     }
 
@@ -175,5 +165,3 @@ namespace ncnn {
 } // namespace ncnn
 
 #endif // NCNN_CUDA
-
-#undef BINARYOP_CUDA_DEBUG_LOG

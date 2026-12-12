@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <stdlib.h>
-
 namespace ncnn {
-
-    static bool rotaryembed_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     RotaryEmbed_cuda::RotaryEmbed_cuda()
     {
@@ -26,9 +18,7 @@ namespace ncnn {
 
     int RotaryEmbed_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-        const bool debug = rotaryembed_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA RotaryEmbed forward  interleaved=%d", interleaved);
+        NCNN_LOGE("  *  Running CUDA RotaryEmbed forward  interleaved=%d", interleaved);
 
         if (input_blobs.size() != 3)
         {
@@ -82,11 +72,8 @@ namespace ncnn {
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA RotaryEmbed forward done");
 
         return 0;
     }

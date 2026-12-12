@@ -18,10 +18,6 @@
 #define NCNN_PADDING_CUDA_LOG_ERROR(...) NCNN_LOGE(__VA_ARGS__)
 #endif
 
-#ifndef NCNN_PADDING_CUDA_DEBUG
-#define NCNN_PADDING_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     static int padded_extent(int size, int before, int after)
@@ -85,10 +81,8 @@ namespace ncnn {
 
     int Padding_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-#if NCNN_PADDING_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Padding forward  top=%d bottom=%d left=%d right=%d front=%d behind=%d type=%d value=%g per_channel=%d",
                   top, bottom, left, right, front, behind, type, value, per_channel_pad_data_size);
-#endif
         if (input_blob.empty() || !input_blob.gpu_data)
         {
             NCNN_PADDING_CUDA_LOG_ERROR("  *  CUDA Padding forward failed  empty input");
@@ -180,11 +174,9 @@ namespace ncnn {
             }
         }
 
-#if NCNN_PADDING_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                   output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Padding forward done");
-#endif
         return 0;
     }
 

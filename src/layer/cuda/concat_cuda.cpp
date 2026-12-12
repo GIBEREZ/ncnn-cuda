@@ -25,9 +25,7 @@ namespace ncnn {
 
     int Concat_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-#if NCNN_CONCAT_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Concat forward  axis=%d inputs=%zu", axis, input_blobs.size());
-#endif
         if (input_blobs.empty() || output_blobs.empty())
         {
             NCNN_LOGE("  *  CUDA Concat forward failed  missing input or output blob");
@@ -105,10 +103,8 @@ namespace ncnn {
             return -1;
         }
 
-#if NCNN_CONCAT_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, out.dims);
         NCNN_LOGE("  *  CUDA Concat forward done");
-#endif
         return 0;
     }
 

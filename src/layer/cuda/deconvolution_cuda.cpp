@@ -5,12 +5,6 @@
 
 #if NCNN_CUDA
 
-#ifndef NDEBUG
-#define DECONVOLUTION_DEBUG(...) NCNN_LOGE(__VA_ARGS__)
-#else
-#define DECONVOLUTION_DEBUG(...) ((void)0)
-#endif
-
 namespace ncnn {
 
     Deconvolution_cuda::Deconvolution_cuda()
@@ -108,7 +102,7 @@ namespace ncnn {
 
     int Deconvolution_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        DECONVOLUTION_DEBUG("  *  Running CUDA Deconvolution forward  kernel=%dx%d stride=%dx%d bias=%d activation=%d",
+        NCNN_LOGE("  *  Running CUDA Deconvolution forward  kernel=%dx%d stride=%dx%d bias=%d activation=%d",
                             kernel_w, kernel_h, stride_w, stride_h, bias_term, activation_type);
         if (dynamic_weight)
             return deconvolution_cuda_error(-1, "dynamic model requires the vector input overload");
@@ -140,9 +134,9 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Deconvolution forward failed  ret=%d", ret);
             return ret;
         }
-        DECONVOLUTION_DEBUG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                             output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-        DECONVOLUTION_DEBUG("  *  CUDA Deconvolution forward done");
+        NCNN_LOGE("  *  CUDA Deconvolution forward done");
         return 0;
     }
 
@@ -157,7 +151,7 @@ namespace ncnn {
             return forward(input_blobs[0], output_blobs[0], opt);
         }
 
-        DECONVOLUTION_DEBUG("  *  Running CUDA Deconvolution forward  dynamic=1 stride=%dx%d bias=%d activation=%d",
+        NCNN_LOGE("  *  Running CUDA Deconvolution forward  dynamic=1 stride=%dx%d bias=%d activation=%d",
                             stride_w, stride_h, bias_term, activation_type);
         const int ret = deconvolution_cuda_dynamic(input_blobs, output_blobs, opt);
         if (ret != 0)
@@ -165,9 +159,9 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Deconvolution forward failed  ret=%d", ret);
             return ret;
         }
-        DECONVOLUTION_DEBUG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                             output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
-        DECONVOLUTION_DEBUG("  *  CUDA Deconvolution forward done");
+        NCNN_LOGE("  *  CUDA Deconvolution forward done");
         return 0;
     }
 
