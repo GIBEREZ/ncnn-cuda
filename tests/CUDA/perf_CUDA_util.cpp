@@ -21,6 +21,8 @@
 #include <vector>
 
 #if NCNN_CUDA
+#include "cuda/matmul_cuda.h"
+
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
@@ -294,7 +296,17 @@ PrecisionInfo cuda_precision(const PerfCase& c, const Option& opt, bool inplace)
                 narrow && !c.weights.empty() ? "weights=FP32" : ""};
     }
 
-    // The benchmark requests storage only. Do not infer half arithmetic from
+    if (layer == "MatMul")
+    {
+        MatMulCudaOperation operation;
+        if (matmul_cuda_operation(input.elemsize, opt, operation) != 0)
+            return {storage};
+
+        const char* type = operation == MatMulCudaOperation::FP16 ? "FP16" : operation == MatMulCudaOperation::BF16 ? "BF16" : "FP32";
+        return {storage, type, "FP32"};
+    }
+
+    // Other layers request storage only. Do not infer half arithmetic from
     // 16-bit storage or claim FP32 for an unclassified arithmetic mode.
     if (narrow && opt.use_fp16_arithmetic)
         return {storage};
@@ -348,6 +360,11 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
         p.opt.workspace_cudaallocator = p.opt.blob_cudaallocator;
     p.opt.use_fp16_storage = c.precision == Precision::fp16;
     p.opt.use_bf16_storage = c.precision == Precision::bf16;
+    if (std::string_view(c.layer) == "MatMul" && (p.opt.use_fp16_storage || p.opt.use_bf16_storage))
+    {
+        p.opt.use_fp16_arithmetic = p.opt.use_fp16_storage;
+        p.opt.use_cooperative_matrix = true;
+    }
     p.opt.use_int8_storage = c.precision == Precision::int8;
     p.opt.use_int8_inference = p.opt.use_int8_storage;
     if (p.op->load_param(c.params) != 0) return fail("CUDA load_param");
@@ -435,7 +452,7 @@ bool supports_cuda_case(std::string_view layer, Precision precision)
                          "Convolution3D", "ConvolutionDepthWise", "ConvolutionDepthWise1D", "Deconvolution", "Deconvolution1D",
                          "DeconvolutionDepthWise", "Dequantize", "Dropout", "Eltwise", "ELU", "Erf", "GELU", "Gemm",
                          "GroupNorm", "HardSigmoid", "HardSwish", "InnerProduct", "InstanceNorm", "Interp", "LayerNorm",
-                         "LRN", "Mish", "Normalize", "Packing", "Permute", "PixelShuffle", "Pooling", "PReLU", "PriorBox",
+                         "LRN", "MatMul", "Mish", "Normalize", "Packing", "Permute", "PixelShuffle", "Pooling", "PReLU", "PriorBox",
                          "Quantize", "Reduction", "ReLU", "Reorg", "RMSNorm", "RotaryEmbed", "Scale", "SDPA", "SELU",
                          "ShuffleChannel", "Sigmoid", "Slice", "Softmax", "SwiGLU", "Swish", "TanH", "Tile", "UnaryOp"});
 }
@@ -655,6 +672,11 @@ Timing measure_vk(const PerfCase& c, const char* cuda_uuid, bool& same_device)
         return skip("no Vulkan shader for requested packing");
     p.opt.use_fp16_storage = c.precision == Precision::fp16 || cast;
     p.opt.use_bf16_storage = c.precision == Precision::bf16;
+    if (std::string_view(c.layer) == "MatMul" && (p.opt.use_fp16_storage || p.opt.use_bf16_storage))
+    {
+        p.opt.use_fp16_arithmetic = p.opt.use_fp16_storage && device->info.support_fp16_arithmetic();
+        p.opt.use_cooperative_matrix = device->info.support_cooperative_matrix();
+    }
     p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer);
     if ((p.opt.use_fp16_storage && !device->info.support_fp16_storage()) ||
         (p.opt.use_bf16_storage && !device->info.support_bf16_storage()) ||
