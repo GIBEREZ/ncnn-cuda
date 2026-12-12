@@ -5,21 +5,13 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_DECONVOLUTION1D_CUDA_DEBUG
-#define NCNN_DECONVOLUTION1D_CUDA_DEBUG 0
-#endif
-
-#if NCNN_DECONVOLUTION1D_CUDA_DEBUG
-#define DECONVOLUTION1D_CUDA_DEBUG_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#else
-#define DECONVOLUTION1D_CUDA_DEBUG_LOG(...) ((void)0)
-#endif
-
 namespace ncnn {
 
     Deconvolution1D_cuda::Deconvolution1D_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
         support_packing = false;
         support_inplace = false;
         cublas_handle = 0;
@@ -109,9 +101,9 @@ namespace ncnn {
         return 0;
     }
 
-    int Deconvolution1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Deconvolution1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        DECONVOLUTION1D_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  Running CUDA Deconvolution1D forward  num_output=%d kernel_w=%d dilation_w=%d stride_w=%d pad_left=%d pad_right=%d output_pad_right=%d output_w=%d bias=%d activation=%d",
             num_output, kernel_w, dilation_w, stride_w, pad_left, pad_right, output_pad_right, output_w, bias_term, activation_type);
 
@@ -121,9 +113,9 @@ namespace ncnn {
             return -100;
         }
 
-        if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.elemsize != sizeof(float))
+        if (input_blob.empty() || input_blob.gpu_data == 0 || (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  input must be non-empty FP32");
+            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  input empty or unsupported storage");
             return -100;
         }
 
@@ -167,21 +159,27 @@ namespace ncnn {
             false,
             cublas_handle,
             col_blob,
-            output_blob);
+            output_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  execution failed ret=%d", ret);
             return ret;
         }
 
-        DECONVOLUTION1D_CUDA_DEBUG_LOG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-        DECONVOLUTION1D_CUDA_DEBUG_LOG("  *  CUDA Deconvolution1D forward done");
+        if (output_blob.empty())
+        {
+            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  output allocation failed");
+            return -100;
+        }
+
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Deconvolution1D forward done");
         return 0;
     }
 
-    int Deconvolution1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
+    int Deconvolution1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
     {
-        DECONVOLUTION1D_CUDA_DEBUG_LOG(
+        NCNN_LOGE(
             "  *  Running CUDA Deconvolution1D forward  dynamic_weight=%d dilation_w=%d stride_w=%d pad_left=%d pad_right=%d output_pad_right=%d output_w=%d bias=%d activation=%d",
             dynamic_weight, dilation_w, stride_w, pad_left, pad_right, output_pad_right, output_w, bias_term, activation_type);
 
@@ -194,7 +192,7 @@ namespace ncnn {
             }
 
             output_blobs.resize(1);
-            return forward(input_blobs[0], output_blobs[0], Option());
+            return forward(input_blobs[0], output_blobs[0], opt);
         }
 
         if (input_blobs.size() < 2 || (bias_term && input_blobs.size() < 3))
@@ -208,20 +206,20 @@ namespace ncnn {
         CudaMat empty_bias;
         const CudaMat& dynamic_bias_blob = bias_term ? input_blobs[2] : empty_bias;
 
-        if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.elemsize != sizeof(float))
+        if (input_blob.empty() || input_blob.gpu_data == 0 || (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  dynamic input must be non-empty FP32");
+            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  dynamic input empty or unsupported storage");
             return -100;
         }
 
-        if ((input_blob.dims != 1 && input_blob.dims != 2) || dynamic_weight_blob.dims != 3 || dynamic_weight_blob.elemsize != sizeof(float) || dynamic_weight_blob.empty() || dynamic_weight_blob.w <= 0 || dynamic_weight_blob.h <= 0 || dynamic_weight_blob.c <= 0)
+        if ((input_blob.dims != 1 && input_blob.dims != 2) || dynamic_weight_blob.dims != 3 || (dynamic_weight_blob.elemsize != 4u && dynamic_weight_blob.elemsize != input_blob.elemsize) || dynamic_weight_blob.empty() || dynamic_weight_blob.w <= 0 || dynamic_weight_blob.h <= 0 || dynamic_weight_blob.c <= 0)
         {
             NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  invalid dynamic input or weight tensor");
             return -100;
         }
 
         const int inch = input_blob.dims == 2 ? input_blob.h : 1;
-        if (inch != dynamic_weight_blob.c || (bias_term && (dynamic_bias_blob.empty() || dynamic_bias_blob.elemsize != sizeof(float))))
+        if (inch != dynamic_weight_blob.c || (bias_term && (dynamic_bias_blob.empty() || dynamic_bias_blob.elemsize != dynamic_weight_blob.elemsize || dynamic_bias_blob.w < dynamic_weight_blob.h)))
         {
             NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  dynamic tensor shape mismatch");
             return -100;
@@ -250,19 +248,24 @@ namespace ncnn {
             true,
             cublas_handle,
             col_blob,
-            output_blobs[0]);
+            output_blobs[0], opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  dynamic execution failed ret=%d", ret);
             return ret;
         }
 
-        DECONVOLUTION1D_CUDA_DEBUG_LOG("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
-        DECONVOLUTION1D_CUDA_DEBUG_LOG("  *  CUDA Deconvolution1D forward done");
+        if (output_blobs[0].empty())
+        {
+            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  output allocation failed");
+            return -100;
+        }
+
+        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blobs[0].w, output_blobs[0].h, output_blobs[0].d, output_blobs[0].c, output_blobs[0].dims);
+        NCNN_LOGE("  *  CUDA Deconvolution1D forward done");
         return 0;
     }
 
 } // namespace ncnn
 
-#undef DECONVOLUTION1D_CUDA_DEBUG_LOG
 #endif // NCNN_CUDA

@@ -31,7 +31,8 @@ namespace ncnn {
         bool dynamic_weight,
         void* cublas_handle,
         CudaMat& col_blob,
-        CudaMat& output_blob);
+        CudaMat& output_blob,
+        const Option& opt);
 
     class Deconvolution1D_cuda : public Deconvolution1D
     {
