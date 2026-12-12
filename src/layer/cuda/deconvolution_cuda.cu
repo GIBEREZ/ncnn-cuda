@@ -426,6 +426,25 @@ void deconvolution_cuda_destroy_cublas_handle(void* handle)
         cublasDestroy((cublasHandle_t)handle);
 }
 
+static int deconvolution_cuda_prepare_output(const CudaMat& input_blob, CudaMat& output_blob,
+                                            const DeconvolutionCudaShape& shape, int outch, const Option& opt)
+{
+    if (&input_blob == &output_blob)
+        return deconvolution_cuda_error(-100, "input and output must be separate tensors");
+
+    if (output_blob.empty() || output_blob.dims != 3 || output_blob.w != shape.out_w || output_blob.h != shape.out_h ||
+        output_blob.d != 1 || output_blob.c != outch || output_blob.elemsize != input_blob.elemsize ||
+        output_blob.allocator != opt.blob_cudaallocator || output_blob.gpu_data == input_blob.gpu_data ||
+        !output_blob.refcount || NCNN_XADD(output_blob.refcount, 0) != 1)
+    {
+        output_blob.create(shape.out_w, shape.out_h, outch, input_blob.elemsize, opt.blob_cudaallocator);
+        if (output_blob.empty())
+            return deconvolution_cuda_error(-100, "output allocation failed");
+    }
+
+    return 0;
+}
+
 int Deconvolution_cuda::deconvolution_cuda(
     const CudaMat& input_blob,
     const CudaMat& weight_blob,
@@ -457,19 +476,9 @@ int Deconvolution_cuda::deconvolution_cuda(
     if (ret != 0)
         return ret;
 
-    const bool reuse_top_blob = !output_blob.empty()
-                                && output_blob.gpu_data != input_blob.gpu_data
-                                && output_blob.elemsize == bytes
-                                && output_blob.w == shape.out_w
-                                && output_blob.h == shape.out_h
-                                && output_blob.c == num_output;
-    if (!reuse_top_blob)
-    {
-        output_blob.release();
-        output_blob.create(shape.out_w, shape.out_h, num_output, bytes);
-        if (output_blob.empty())
-            return deconvolution_cuda_error(-100, "output allocation failed");
-    }
+    ret = deconvolution_cuda_prepare_output(input_blob, output_blob, shape, num_output, opt);
+    if (ret != 0)
+        return ret;
 
     float act_param0 = 0.f;
     float act_param1 = 0.f;
@@ -479,12 +488,12 @@ int Deconvolution_cuda::deconvolution_cuda(
         act_param1 = activation_params[1];
 
     const int total = num_output * shape.out_w * shape.out_h;
-    const int threads = 256;
-    const int blocks = (total + threads - 1) / threads;
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (total - 1) / threads_per_block + 1;
     if (bytes == 4u && inch <= 16 && kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1 &&
         dilation_w == 1 && dilation_h == 1 && total <= 8192)
     {
-        deconvolution_direct3x3_kernel<<<blocks, threads>>>(static_cast<const float*>(input_blob.gpu_data),
+        deconvolution_direct3x3_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const float*>(input_blob.gpu_data),
             static_cast<const float*>(weight_blob.gpu_data), bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
             static_cast<float*>(output_blob.gpu_data), w, h, inch, input_blob.cstep, shape.out_w, shape.out_h,
             output_blob.cstep, num_output, shape.crop_left, shape.crop_top, activation_type, act_param0, act_param1);
@@ -492,15 +501,17 @@ int Deconvolution_cuda::deconvolution_cuda(
         return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
     }
 
-    // The handle and column buffer belong to the layer. Submit GEMM and col2im
-    // together on its default stream when extractors share a model.
+    // Serialize the shared cuBLAS handle and unpooled scratch. A caller's
+    // workspace pool may expire after forward, so release its buffer on the
+    // same legacy stream after GEMM and col2im have been submitted.
     std::lock_guard<std::mutex> lock(weight_mutex);
+    CudaMat local_col;
+    CudaMat& columns = opt.workspace_cudaallocator ? local_col : col_blob;
     const int col_size = n * m;
-    if (col_blob.empty() || col_blob.elemsize != sizeof(float) || col_blob.w != col_size)
+    if (columns.empty() || columns.w != col_size || columns.elemsize != sizeof(float))
     {
-        col_blob.release();
-        col_blob.create(col_size, sizeof(float));
-        if (col_blob.empty())
+        columns.create(col_size, sizeof(float), opt.workspace_cudaallocator);
+        if (columns.empty())
             return deconvolution_cuda_error(-100, "GEMM workspace allocation failed");
     }
 
@@ -516,7 +527,7 @@ int Deconvolution_cuda::deconvolution_cuda(
                                           ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
         status = cublasGemmEx((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
                               n, m, inch, &alpha, input_blob.gpu_data, data_type, (int)input_blob.cstep,
-                              weight_blob.gpu_data, data_type, inch, &beta, col_blob.gpu_data, CUDA_R_32F,
+                              weight_blob.gpu_data, data_type, inch, &beta, columns.gpu_data, CUDA_R_32F,
                               n, compute, CUBLAS_GEMM_DEFAULT);
     }
     else
@@ -524,7 +535,7 @@ int Deconvolution_cuda::deconvolution_cuda(
         status = cublasSgemm((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
                              n, m, inch, &alpha, static_cast<const float*>(input_blob.gpu_data),
                              (int)input_blob.cstep, static_cast<const float*>(weight_blob.gpu_data),
-                             inch, &beta, static_cast<float*>(col_blob.gpu_data), n);
+                             inch, &beta, static_cast<float*>(columns.gpu_data), n);
     }
     // Some CUDA devices do not implement the requested mixed-precision GEMM.
     const bool direct = bytes == 2u && (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH);
@@ -538,7 +549,7 @@ int Deconvolution_cuda::deconvolution_cuda(
         using T = decltype(type);
         if (direct)
         {
-            deconvolution_dynamic_kernel<T, true><<<blocks, threads>>>(
+            deconvolution_dynamic_kernel<T, true><<<blocks_per_grid, threads_per_block>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
                 static_cast<const T*>(bias_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 input_blob.cstep, 0, output_blob.cstep, inch, h, w, shape.out_h, shape.out_w, num_output,
@@ -546,8 +557,8 @@ int Deconvolution_cuda::deconvolution_cuda(
                 bias_term, activation_type, act_param0, act_param1, false);
             return;
         }
-        deconvolution_col2im_kernel<<<blocks, threads>>>(
-            static_cast<const float*>(col_blob.gpu_data),
+        deconvolution_col2im_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const float*>(columns.gpu_data),
             bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0,
             static_cast<T*>(output_blob.gpu_data),
             inch,
@@ -615,12 +626,14 @@ int Deconvolution_cuda::deconvolution_cuda_dynamic(const std::vector<CudaMat>& i
     if (ret != 0)
         return ret;
 
+    if (&input_blobs == &output_blobs)
+        return deconvolution_cuda_error(-100, "dynamic inputs and outputs must be separate vectors");
+
     output_blobs.resize(1);
     CudaMat& output_blob = output_blobs[0];
-    output_blob.release();
-    output_blob.create(shape.out_w, shape.out_h, outch, bytes);
-    if (output_blob.empty())
-        return deconvolution_cuda_error(-100, "output allocation failed");
+    ret = deconvolution_cuda_prepare_output(input_blob, output_blob, shape, outch, opt);
+    if (ret != 0)
+        return ret;
 
     float act_param0 = 0.f;
     float act_param1 = 0.f;
@@ -630,11 +643,11 @@ int Deconvolution_cuda::deconvolution_cuda_dynamic(const std::vector<CudaMat>& i
         act_param1 = activation_params[1];
 
     const int total = outch * shape.out_w * shape.out_h;
-    const int threads = 256;
-    const int blocks = (total + threads - 1) / threads;
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (total - 1) / threads_per_block + 1;
     auto launch = [&](auto type) {
         using T = decltype(type);
-        deconvolution_dynamic_kernel<T, false><<<blocks, threads>>>(
+        deconvolution_dynamic_kernel<T, false><<<blocks_per_grid, threads_per_block>>>(
             static_cast<const T*>(input_blob.gpu_data),
             static_cast<const T*>(weight.gpu_data),
             bias_term ? static_cast<const T*>(input_blobs[2].gpu_data) : 0,
