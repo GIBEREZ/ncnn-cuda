@@ -10,7 +10,7 @@
 namespace ncnn {
 
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1);
+                          int num_input, int activation_type, float param0, float param1, const Option& opt);
 
 #if NCNN_INT8
     int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale);

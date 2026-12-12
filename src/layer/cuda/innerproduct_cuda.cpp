@@ -7,16 +7,14 @@
 
 #include "innerproduct.h"
 
-#ifndef NCNN_INNERPRODUCT_CUDA_DEBUG
-#define NCNN_INNERPRODUCT_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     InnerProduct_cuda::InnerProduct_cuda()
     {
         one_blob_only = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int InnerProduct_cuda::load_param(const ParamDict& pd)
@@ -32,6 +30,8 @@ namespace ncnn {
 #if NCNN_INT8
         int8_scale_term = params.int8_scale_term;
         support_int8_storage = params.support_int8_storage;
+        support_fp16_storage = !int8_scale_term;
+        support_bf16_storage = !int8_scale_term;
 #endif
         activation_type = params.activation_type;
         activation_params = params.activation_params;
@@ -108,15 +108,14 @@ namespace ncnn {
 
     int InnerProduct_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-#if NCNN_INNERPRODUCT_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA InnerProduct forward  num_output=%d bias=%d activation=%d weight_bits=%d", num_output, bias_term, activation_type, (int)(weight_blob.elemsize * 8));
-#endif
         if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
         {
             NCNN_LOGE("  *  CUDA InnerProduct forward failed  missing input, weights or bias");
             return -100;
         }
-        bool valid_type = weight_blob.elemsize == 4u && input_blob.elemsize == 4u;
+        const bool narrow = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        bool valid_type = weight_blob.elemsize == 4u && (input_blob.elemsize == 4u || narrow);
 #if NCNN_INT8
         const bool int8 = opt.use_int8_inference && weight_blob.elemsize == 1u && !descale_blob.empty();
         valid_type = valid_type || (int8 && (input_blob.elemsize == 4u || input_blob.elemsize == 1u));
@@ -140,13 +139,14 @@ namespace ncnn {
             return -1;
         }
         const int rows = matrix ? input_blob.h : 1;
+        const size_t output_elemsize = narrow ? 2u : 4u;
         if (output_blob.empty() || output_blob.dims != (matrix ? 2 : 1) || output_blob.w != num_output
-            || output_blob.h != rows || output_blob.elemsize != 4u || output_blob.allocator != opt.blob_cudaallocator)
+            || output_blob.h != rows || output_blob.elemsize != output_elemsize || output_blob.allocator != opt.blob_cudaallocator)
         {
             if (matrix)
-                output_blob.create(num_output, rows, (size_t)4u, opt.blob_cudaallocator);
+                output_blob.create(num_output, rows, output_elemsize, opt.blob_cudaallocator);
             else
-                output_blob.create(num_output, (size_t)4u, opt.blob_cudaallocator);
+                output_blob.create(num_output, output_elemsize, opt.blob_cudaallocator);
         }
         if (output_blob.empty())
         {
@@ -189,17 +189,15 @@ namespace ncnn {
         }
         else
 #endif
-            err = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, num_input, activation_type, param0, param1);
+            err = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, num_input, activation_type, param0, param1, opt);
         if (err != cudaSuccess)
         {
             NCNN_LOGE("  *  CUDA InnerProduct forward failed  kernel launch: %s", cudaGetErrorString((cudaError_t)err));
             return -1;
         }
 
-#if NCNN_INNERPRODUCT_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA InnerProduct forward done");
-#endif
         return 0;
     }
 

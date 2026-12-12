@@ -4,9 +4,30 @@
 #include "innerproduct_cuda.h"
 
 #if NCNN_CUDA
+
+#include <cuda_fp16.h>
+
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+    // Storage only. Match NCNN BF16 rounding, including halfway values.
+    template<bool bf16>
+    struct InnerProductStorage16
+    {
+        unsigned short bits;
+
+        __device__ operator float() const
+        {
+            return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+        }
+
+        __device__ void operator=(float value)
+        {
+            bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+        }
+    };
+
     struct InnerProductEpilogue
     {
         const float* bias;
@@ -47,10 +68,19 @@ namespace ncnn {
         }
     };
 
+    template<typename T>
+    struct alignas(4 * sizeof(T)) InnerProductInput4
+    {
+        T x;
+        T y;
+        T z;
+        T w;
+    };
+
     // Each block owns one output and streams one contiguous row of weights.
     // Pooling's 1x1 channels may have padding even when their weights are dense.
-    template<bool vectorized>
-    static __global__ void innerproduct_vector_kernel(const float* input, const float* weights, float* output, int k,
+    template<bool vectorized, typename T>
+    static __global__ void innerproduct_vector_kernel(const T* input, const float* weights, T* output, int k,
                                                int spatial, int cstep, InnerProductEpilogue epilogue)
     {
         const int col = blockIdx.x;
@@ -65,10 +95,13 @@ namespace ncnn {
                 const float4 w = ((const float4*)weights)[i];
                 float4 x;
                 if (cstep == spatial)
-                    x = ((const float4*)input)[i];
+                {
+                    const InnerProductInput4<T> v = reinterpret_cast<const InnerProductInput4<T>*>(input)[i];
+                    x = make_float4(v.x, v.y, v.z, v.w);
+                }
                 else
                 {
-                    const float* p = input + (size_t)i * 4 * cstep;
+                    const T* p = input + (size_t)i * 4 * cstep;
                     x = make_float4(p[0], p[cstep], p[2 * cstep], p[3 * cstep]);
                 }
                 sum += x.x * w.x;
@@ -115,7 +148,8 @@ namespace ncnn {
     }
 
     // Matrix inputs reuse each tile of weights across 16 input rows.
-    static __global__ void innerproduct_matrix_kernel(const float* input, const float* weights, float* output,
+    template<typename T>
+    static __global__ void innerproduct_matrix_kernel(const T* input, const float* weights, T* output,
                                                int m, int n, int k, int column_tiles, InnerProductEpilogue epilogue)
     {
         __shared__ float a[16][16];
@@ -236,12 +270,13 @@ namespace ncnn {
     }
 #endif
 
-    int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+    template<typename T>
+    static int launch_innerproduct(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
                           int num_input, int activation_type, float param0, float param1)
     {
-        const float* x = static_cast<const float*>(input.gpu_data);
+        const T* x = static_cast<const T*>(input.gpu_data);
         const float* w = static_cast<const float*>(weights.gpu_data);
-        float* y = static_cast<float*>(output.gpu_data);
+        T* y = static_cast<T*>(output.gpu_data);
         const InnerProductEpilogue epilogue = {static_cast<const float*>(bias.gpu_data), activation_type, param0, param1};
         if (output.h == 1)
         {
@@ -261,6 +296,18 @@ namespace ncnn {
             innerproduct_matrix_kernel<<<blocks, block, 0, cudaStreamLegacy>>>(x, w, y, output.h, output.w, num_input, column_tiles, epilogue);
         }
         return cudaGetLastError();
+    }
+
+    int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+                          int num_input, int activation_type, float param0, float param1, const Option& opt)
+    {
+        if (input.elemsize == 4u)
+            return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1);
+        if (input.elemsize == 2u && opt.use_bf16_storage)
+            return launch_innerproduct<InnerProductStorage16<true>>(input, output, weights, bias, num_input, activation_type, param0, param1);
+        if (input.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
+            return launch_innerproduct<InnerProductStorage16<false>>(input, output, weights, bias, num_input, activation_type, param0, param1);
+        return (int)cudaErrorInvalidValue;
     }
 } // namespace ncnn
 
