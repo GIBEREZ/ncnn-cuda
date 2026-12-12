@@ -113,6 +113,12 @@ int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& out
         instancenorm_kernel<128><<<channels, 128>>>(static_cast<const InstanceNormStorage16<false>*>(input_blob.gpu_data), static_cast<InstanceNormStorage16<false>*>(output_blob.gpu_data), cstep, output_blob.cstep, size, eps, gamma, beta);
     else if (size <= 128)
         instancenorm_kernel<32><<<channels, 32>>>(input, output, cstep, output_blob.cstep, size, eps, gamma, beta);
+    else if (size >= 8192)
+    {
+        // Large planes have enough work for a full block even with few channels.
+        const int threads_per_block = 1024;
+        instancenorm_kernel<threads_per_block><<<channels, threads_per_block>>>(input, output, cstep, output_blob.cstep, size, eps, gamma, beta);
+    }
     else
         instancenorm_kernel<128><<<channels, 128>>>(input, output, cstep, output_blob.cstep, size, eps, gamma, beta);
 
