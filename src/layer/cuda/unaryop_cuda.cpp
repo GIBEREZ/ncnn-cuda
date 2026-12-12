@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <stdlib.h>
-
 namespace ncnn {
-
-    static bool unaryop_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     static bool unaryop_cuda_output_matches(const CudaMat& output_blob, const CudaMat& input_blob)
     {
@@ -30,24 +22,24 @@ namespace ncnn {
         : UnaryOp()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int UnaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int UnaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = unaryop_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA UnaryOp forward  op_type=%d", op_type);
+        NCNN_LOGE("  *  Running CUDA UnaryOp forward  op_type=%d", op_type);
 
         if (input_blob.empty() || !input_blob.gpu_data || input_blob.dims < 1 || input_blob.dims > 4
-            || input_blob.elemsize != sizeof(float))
+            || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA UnaryOp forward failed  invalid FP32 input tensor");
+            NCNN_LOGE("  *  CUDA UnaryOp forward failed  invalid input tensor");
             return -1;
         }
 
         if (!unaryop_cuda_output_matches(output_blob, input_blob))
         {
-            output_blob.create_like(input_blob);
+            output_blob.create_like(input_blob, opt.blob_cudaallocator);
         }
         if (output_blob.empty() || !output_blob.gpu_data)
         {
@@ -55,47 +47,39 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = unaryop_cuda(input_blob, output_blob, op_type);
+        const int ret = unaryop_cuda(input_blob, output_blob, op_type, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA UnaryOp forward failed  kernel launch error %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA UnaryOp forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA UnaryOp forward done");
 
         return 0;
     }
 
-    int UnaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int UnaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        const bool debug = unaryop_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA UnaryOp inplace  op_type=%d", op_type);
+        NCNN_LOGE("  *  Running CUDA UnaryOp inplace  op_type=%d", op_type);
 
         if (input_blob.empty() || !input_blob.gpu_data || input_blob.dims < 1 || input_blob.dims > 4
-            || input_blob.elemsize != sizeof(float))
+            || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         {
-            NCNN_LOGE("  *  CUDA UnaryOp inplace failed  invalid FP32 tensor");
+            NCNN_LOGE("  *  CUDA UnaryOp inplace failed  invalid tensor");
             return -1;
         }
 
-        const int ret = unaryop_cuda_inplace(input_blob, op_type);
+        const int ret = unaryop_cuda_inplace(input_blob, op_type, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA UnaryOp inplace failed  kernel launch error %d", ret);
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA UnaryOp inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA UnaryOp inplace done");
 
         return 0;
     }

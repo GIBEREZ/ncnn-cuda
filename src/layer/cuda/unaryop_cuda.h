@@ -11,8 +11,8 @@
 
 namespace ncnn {
 
-    int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type);
-    int unaryop_cuda_inplace(CudaMat& input_blob, int op_type);
+    int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, const Option& opt);
+    int unaryop_cuda_inplace(CudaMat& input_blob, int op_type, const Option& opt);
 
     class UnaryOp_cuda : public UnaryOp
     {
