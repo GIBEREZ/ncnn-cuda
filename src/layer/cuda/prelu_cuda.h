@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value);
+    int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value, const Option& opt);
 
     class PReLU_cuda : public PReLU
     {

@@ -5,15 +5,7 @@
 
 #if NCNN_CUDA
 
-#include <cstdlib>
-
 namespace ncnn {
-
-    static bool prelu_cuda_debug_enabled()
-    {
-        static const bool enabled = getenv("NCNN_CUDA_DEBUG") != 0;
-        return enabled;
-    }
 
     static bool prelu_cuda_shapes_match(const CudaMat& input_blob, const CudaMat& output_blob)
     {
@@ -37,6 +29,8 @@ namespace ncnn {
     PReLU_cuda::PReLU_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
 
         slope_value = 0.f;
     }
@@ -70,25 +64,23 @@ namespace ncnn {
         return 0;
     }
 
-    int PReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int PReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        const bool debug = prelu_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA PReLU forward  num_slope=%d", num_slope);
+        NCNN_LOGE("  *  Running CUDA PReLU forward  num_slope=%d", num_slope);
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
             NCNN_LOGE("  *  CUDA PReLU forward failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != 4)
+        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
-            NCNN_LOGE("  *  CUDA PReLU forward failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA PReLU forward failed  expected FP32, FP16 or BF16 input with matching storage options");
             return -100;
         }
 
         if (output_blob.empty())
-            output_blob.create_like(input_blob);
+            output_blob.create_like(input_blob, opt.blob_cudaallocator);
 
         if (output_blob.empty() || output_blob.gpu_data == 0)
         {
@@ -115,43 +107,38 @@ namespace ncnn {
         {
             const int required_slope_count = input_blob.dims == 1 ? input_blob.w : input_blob.dims == 2 ? input_blob.h
                                                                                                         : input_blob.c;
-            if (slope_data_gpu.empty() || slope_data_gpu.gpu_data == 0 || slope_data_gpu.total() < required_slope_count)
+            if (slope_data_gpu.empty() || slope_data_gpu.gpu_data == 0 || num_slope < required_slope_count || slope_data_gpu.total() < required_slope_count)
             {
                 NCNN_LOGE("  *  CUDA PReLU forward failed  slope data does not cover the input layout");
                 return -100;
             }
         }
 
-        int ret = prelu_cuda(input_blob, output_blob, slope_data_gpu, num_slope, slope_value);
+        int ret = prelu_cuda(input_blob, output_blob, slope_data_gpu, num_slope, slope_value, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA PReLU forward failed  kernel launch failed");
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
-            NCNN_LOGE("  *  CUDA PReLU forward done");
-        }
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA PReLU forward done");
 
         return 0;
     }
 
-    int PReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int PReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        const bool debug = prelu_cuda_debug_enabled();
-        if (debug)
-            NCNN_LOGE("  *  Running CUDA PReLU inplace  num_slope=%d", num_slope);
+        NCNN_LOGE("  *  Running CUDA PReLU inplace  num_slope=%d", num_slope);
 
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
             NCNN_LOGE("  *  CUDA PReLU inplace failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != 4)
+        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
-            NCNN_LOGE("  *  CUDA PReLU inplace failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA PReLU inplace failed  expected FP32, FP16 or BF16 input with matching storage options");
             return -100;
         }
 
@@ -159,25 +146,22 @@ namespace ncnn {
         {
             const int required_slope_count = input_blob.dims == 1 ? input_blob.w : input_blob.dims == 2 ? input_blob.h
                                                                                                         : input_blob.c;
-            if (slope_data_gpu.empty() || slope_data_gpu.gpu_data == 0 || slope_data_gpu.total() < required_slope_count)
+            if (slope_data_gpu.empty() || slope_data_gpu.gpu_data == 0 || num_slope < required_slope_count || slope_data_gpu.total() < required_slope_count)
             {
                 NCNN_LOGE("  *  CUDA PReLU inplace failed  slope data does not cover the input layout");
                 return -100;
             }
         }
 
-        int ret = prelu_cuda(input_blob, input_blob, slope_data_gpu, num_slope, slope_value);
+        int ret = prelu_cuda(input_blob, input_blob, slope_data_gpu, num_slope, slope_value, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA PReLU inplace failed  kernel launch failed");
             return ret;
         }
 
-        if (debug)
-        {
-            NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
-            NCNN_LOGE("  *  CUDA PReLU inplace done");
-        }
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);
+        NCNN_LOGE("  *  CUDA PReLU inplace done");
 
         return 0;
     }

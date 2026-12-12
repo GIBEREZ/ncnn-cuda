@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace ncnn {
@@ -186,11 +187,28 @@ static bool prelu_cuda_output_shape_matches(const CudaMat& input_blob, const Cud
     return false;
 }
 
-int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value)
+template<bool bf16>
+static __global__ void prelu_16_kernel(const unsigned short* input, unsigned short* output, const float* slopes, float slope_value,
+                                      int count, int channel_size, int input_padding, int output_padding, int slope_span)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = input_padding || output_padding ? i / channel_size : 0;
+    const unsigned short bits = input[i + q * input_padding];
+    const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    const float slope = slopes ? slopes[i / slope_span] : slope_value;
+    const float y = prelu_cuda_apply(x, slope);
+    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
+                                         : __half_as_ushort(__float2half_rn(y));
+}
+
+int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value, const Option& opt)
 {
     if (input_blob.empty() || input_blob.gpu_data == 0)
         return -100;
-    if (input_blob.elemsize != 4)
+    if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         return -100;
 
     if (output_blob.empty())
@@ -211,9 +229,31 @@ int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& s
         else
             required_slope_count = input_blob.c;
 
-        if (slope_data.empty() || slope_data.gpu_data == 0 || slope_data.total() < required_slope_count)
+        if (slope_data.empty() || slope_data.gpu_data == 0 || slope_data.elemsize != sizeof(float)
+            || num_slope < required_slope_count || slope_data.total() < required_slope_count)
             return -100;
         slope_ptr = static_cast<const float*>(slope_data.gpu_data);
+    }
+
+    if (input_blob.elemsize == 2u)
+    {
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+        const int count = channel_size * input_blob.c;
+        const int input_padding = (int)input_blob.cstep - channel_size;
+        const int output_padding = (int)output_blob.cstep - channel_size;
+        // Per-element in 1D, per-row in 2D and per-channel in 3D/4D, excluding padding.
+        const int slope_span = input_blob.dims == 1 ? 1 : input_blob.dims == 2 ? input_blob.w : channel_size;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
+        unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
+        if (opt.use_bf16_storage)
+            prelu_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, slope_ptr, slope_value, count, channel_size,
+                                                                        input_padding, output_padding, slope_span);
+        else
+            prelu_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, slope_ptr, slope_value, count, channel_size,
+                                                                         input_padding, output_padding, slope_span);
+        return prelu_check_launch(src == dst ? "inplace" : "forward");
     }
 
     const float* input = static_cast<const float*>(input_blob.gpu_data);
