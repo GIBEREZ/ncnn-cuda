@@ -6,7 +6,30 @@
 #include <cuda_runtime.h>
 
 #if NCNN_CUDA
+
+#include <cuda_fp16.h>
+
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct LRNStorage16
+{
+    unsigned short bits;
+
+    static __device__ float decode(unsigned short bits)
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    static __device__ unsigned short encode(float value)
+    {
+        return bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+
+    __device__ operator float() const { return decode(bits); }
+    __device__ void operator=(float value) { bits = encode(value); }
+};
 
 static __device__ __forceinline__ float4 lrn_load_float4(const float* ptr, int remaining)
 {
@@ -39,8 +62,49 @@ static __device__ __forceinline__ void lrn_store_float4(float* ptr, const float4
         ptr[2] = v.z;
 }
 
+// Only I/O uses 16-bit storage. Window snapshots and sums stay in FP32.
+template<bool bf16>
+static __device__ __forceinline__ float4 lrn_load_float4(const LRNStorage16<bf16>* ptr, int remaining)
+{
+    if (remaining >= 4)
+    {
+        using Storage = LRNStorage16<bf16>;
+        const ushort4 v = *reinterpret_cast<const ushort4*>(ptr);
+        return make_float4(Storage::decode(v.x), Storage::decode(v.y), Storage::decode(v.z), Storage::decode(v.w));
+    }
+
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (remaining > 0)
+        v.x = ptr[0];
+    if (remaining > 1)
+        v.y = ptr[1];
+    if (remaining > 2)
+        v.z = ptr[2];
+    return v;
+}
+
+template<bool bf16>
+static __device__ __forceinline__ void lrn_store_float4(LRNStorage16<bf16>* ptr, const float4& v, int remaining)
+{
+    if (remaining >= 4)
+    {
+        using Storage = LRNStorage16<bf16>;
+        *reinterpret_cast<ushort4*>(ptr) = make_ushort4(Storage::encode(v.x), Storage::encode(v.y),
+                                                       Storage::encode(v.z), Storage::encode(v.w));
+        return;
+    }
+
+    if (remaining > 0)
+        ptr[0] = v.x;
+    if (remaining > 1)
+        ptr[1] = v.y;
+    if (remaining > 2)
+        ptr[2] = v.z;
+}
+
 // Small channel counts leave most lanes idle when a warp owns one position.
-__global__ void lrn_across_small_kernel(const float* input, float* output,
+template<class T>
+__global__ void lrn_across_small_kernel(const T* input, T* output,
                                         int size, size_t cstep, int channels,
                                         int head, int tail, float alpha_div_size, float beta, float bias)
 {
@@ -68,8 +132,8 @@ __global__ void lrn_across_small_kernel(const float* input, float* output,
     }
 }
 
-template<int WARPS_PER_BLOCK>
-__global__ void lrn_across_channel_kernel(const float* input, float* output,
+template<int WARPS_PER_BLOCK, class T>
+__global__ void lrn_across_channel_kernel(const T* input, T* output,
                                           int size, size_t cstep, int channels,
                                           int head, int tail, float alpha_div_size, float beta, float bias,
                                           int vector_count)
@@ -124,7 +188,8 @@ __global__ void lrn_across_channel_kernel(const float* input, float* output,
     }
 }
 
-__global__ void lrn_square_kernel(const float* input, float* square, int size, size_t cstep,
+template<class T>
+__global__ void lrn_square_kernel(const T* input, float* square, int size, size_t cstep,
                                   unsigned int tiles)
 {
     const int q = blockIdx.x / tiles;
@@ -139,7 +204,8 @@ __global__ void lrn_square_kernel(const float* input, float* square, int size, s
     lrn_store_float4(square + q * cstep + position, result, remaining);
 }
 
-__global__ void lrn_across_workspace_kernel(const float* input, const float* square, float* output,
+template<class T>
+__global__ void lrn_across_workspace_kernel(const T* input, const float* square, T* output,
                                             int size, size_t cstep, int channels,
                                             unsigned int tiles, int head, int tail,
                                             float alpha_div_size, float beta, float bias)
@@ -203,8 +269,8 @@ static __device__ __forceinline__ float lrn_within_sum(const float* square, int 
     return sum;
 }
 
-template<bool WINDOW_3>
-__global__ void lrn_within_shared_kernel(const float* input, float* output, int w, int h, size_t cstep,
+template<bool WINDOW_3, class T>
+__global__ void lrn_within_shared_kernel(const T* input, T* output, int w, int h, size_t cstep,
                                          int head, int tail, float alpha_div_size, float beta, float bias)
 {
     extern __shared__ float square[];
@@ -226,9 +292,9 @@ __global__ void lrn_within_shared_kernel(const float* input, float* output, int 
     }
 }
 
-template<bool WINDOW_3>
-__global__ void lrn_within_workspace_kernel(const float* input, const float* square,
-                                            float* output, int w, int h, size_t cstep,
+template<bool WINDOW_3, class T>
+__global__ void lrn_within_workspace_kernel(const T* input, const float* square,
+                                            T* output, int w, int h, size_t cstep,
                                             unsigned int tiles_x, unsigned int tiles_per_channel,
                                             int head, int tail, float alpha_div_size, float beta, float bias)
 {
@@ -253,25 +319,26 @@ static int lrn_check_cuda(cudaError_t error, const char* path, const char* opera
     return ret;
 }
 
-int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
-             int region_type, int local_size, float alpha, float beta, float bias, const char* path)
+template<class T>
+static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int region_type, int local_size,
+                           float alpha, float beta, float bias, const char* path)
 {
     const int w = input_blob.w;
     const int h = input_blob.h;
     const int size = w * h;
     const int channels = input_blob.c;
     const size_t cstep = input_blob.cstep;
-    const float* input = static_cast<const float*>(input_blob.gpu_data);
-    float* output = static_cast<float*>(output_blob.gpu_data);
+    const T* input = static_cast<const T*>(input_blob.gpu_data);
+    T* output = static_cast<T*>(output_blob.gpu_data);
     const cudaStream_t stream = cudaStreamLegacy;
 
     // CPU LRN normalizes the first w*h values per channel. Keep the rest of
     // a four-dimensional input when the destination is separate.
     if (input != output && input_blob.d > 1)
     {
-        const cudaError_t error = cudaMemcpy2DAsync(output + size, cstep * sizeof(float),
-                                                    input + size, cstep * sizeof(float),
-                                                    (size_t)size * (input_blob.d - 1) * sizeof(float),
+        const cudaError_t error = cudaMemcpy2DAsync(output + size, cstep * sizeof(T),
+                                                    input + size, cstep * sizeof(T),
+                                                    (size_t)size * (input_blob.d - 1) * sizeof(T),
                                                     channels, cudaMemcpyDeviceToDevice, stream);
         const int ret = lrn_check_cuda(error, path, "copy of unnormalized depth planes");
         if (ret != 0)
@@ -392,6 +459,23 @@ int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
 #endif
     const int free_ret = lrn_check_cuda(error, path, "square workspace release");
     return ret != 0 ? ret : free_ret;
+}
+
+int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
+             int region_type, int local_size, float alpha, float beta, float bias, const char* path, const Option& opt)
+{
+    if (input_blob.elemsize == sizeof(float))
+        return lrn_cuda_launch<float>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
+
+    if (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
+    {
+        LRN_CUDA_ERROR_LOG("  *  CUDA LRN %s failed  invalid 16-bit storage options", path);
+        return -1;
+    }
+
+    if (opt.use_bf16_storage)
+        return lrn_cuda_launch<LRNStorage16<true>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
+    return lrn_cuda_launch<LRNStorage16<false>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
 }
 
 } // namespace ncnn

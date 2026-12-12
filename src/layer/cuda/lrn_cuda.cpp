@@ -5,21 +5,12 @@
 
 #if NCNN_CUDA
 
-#ifndef NCNN_LRN_CUDA_DEBUG
-#define NCNN_LRN_CUDA_DEBUG 0
-#endif
-
-#if NCNN_LRN_CUDA_DEBUG
-#define LRN_CUDA_DEBUG_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#else
-#define LRN_CUDA_DEBUG_LOG(...) ((void)0)
-#endif
-
 namespace ncnn {
 
-    static bool lrn_cuda_valid(const CudaMat& blob)
+    static bool lrn_cuda_valid(const CudaMat& blob, const Option& opt)
     {
-        return !blob.empty() && blob.gpu_data && blob.elemsize == sizeof(float);
+        return !blob.empty() && blob.gpu_data && blob.cstep >= (size_t)blob.w * blob.h * blob.d
+               && (blob.elemsize == sizeof(float) || (blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)));
     }
 
     static bool lrn_cuda_shapes_match(const CudaMat& a, const CudaMat& b)
@@ -37,16 +28,18 @@ namespace ncnn {
     LRN_cuda::LRN_cuda()
     {
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int LRN_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int LRN_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        LRN_CUDA_DEBUG_LOG("  *  Running CUDA LRN forward  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
+        NCNN_LOGE("  *  Running CUDA LRN forward  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
                            region_type, local_size, alpha, beta, bias);
 
-        if (!lrn_cuda_valid(input_blob))
+        if (!lrn_cuda_valid(input_blob, opt))
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  input must be a non-empty FP32 CudaMat");
+            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
             return -1;
         }
 
@@ -65,35 +58,35 @@ namespace ncnn {
         if (!lrn_cuda_shapes_match(input_blob, output_blob))
         {
             output_blob.release();
-            output_blob.create_like(input_blob);
+            output_blob.create_like(input_blob, opt.blob_cudaallocator);
         }
 
-        if (!lrn_cuda_valid(output_blob))
+        if (!lrn_cuda_shapes_match(input_blob, output_blob))
         {
             LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  output allocation failed");
             return -100;
         }
 
         const int ret = lrn_cuda(input_blob, output_blob,
-                                 region_type, local_size, alpha, beta, bias, "forward");
+                                 region_type, local_size, alpha, beta, bias, "forward", opt);
         if (ret != 0)
             return ret;
 
-        LRN_CUDA_DEBUG_LOG("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                            output_blob.w, output_blob.h, output_blob.d,
                            output_blob.c, output_blob.dims);
-        LRN_CUDA_DEBUG_LOG("  *  CUDA LRN forward done");
+        NCNN_LOGE("  *  CUDA LRN forward done");
         return 0;
     }
 
-    int LRN_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int LRN_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
-        LRN_CUDA_DEBUG_LOG("  *  Running CUDA LRN inplace  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
+        NCNN_LOGE("  *  Running CUDA LRN inplace  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
                            region_type, local_size, alpha, beta, bias);
 
-        if (!lrn_cuda_valid(input_blob))
+        if (!lrn_cuda_valid(input_blob, opt))
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN inplace failed  input must be a non-empty FP32 CudaMat");
+            LRN_CUDA_ERROR_LOG("  *  CUDA LRN inplace failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
             return -1;
         }
 
@@ -110,14 +103,14 @@ namespace ncnn {
         }
 
         const int ret = lrn_cuda(input_blob, input_blob,
-                                 region_type, local_size, alpha, beta, bias, "inplace");
+                                 region_type, local_size, alpha, beta, bias, "inplace", opt);
         if (ret != 0)
             return ret;
 
-        LRN_CUDA_DEBUG_LOG("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
+        NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                            input_blob.w, input_blob.h, input_blob.d,
                            input_blob.c, input_blob.dims);
-        LRN_CUDA_DEBUG_LOG("  *  CUDA LRN inplace done");
+        NCNN_LOGE("  *  CUDA LRN inplace done");
         return 0;
     }
 

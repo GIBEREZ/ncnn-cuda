@@ -22,7 +22,7 @@
 namespace ncnn {
 
     int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
-                 int region_type, int local_size, float alpha, float beta, float bias, const char* path);
+                 int region_type, int local_size, float alpha, float beta, float bias, const char* path, const Option& opt);
 
     class LRN_cuda : public LRN
     {
