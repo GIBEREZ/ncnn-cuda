@@ -25,7 +25,8 @@ namespace ncnn {
         int group,
         int activation_type,
         const Mat& activation_params,
-        CudaMat& output_blob);
+        CudaMat& output_blob,
+        const Option& opt);
 
     class ConvolutionDepthWise1D_cuda : public ConvolutionDepthWise1D
     {
