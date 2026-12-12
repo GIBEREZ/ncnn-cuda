@@ -11,8 +11,8 @@
 
 namespace ncnn {
 
-    int hardswish_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta);
-    int hardswish_cuda_inplace(CudaMat& input_blob, float alpha, float beta);
+    int hardswish_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, const Option& opt);
+    int hardswish_cuda_inplace(CudaMat& input_blob, float alpha, float beta, const Option& opt);
 
     class HardSwish_cuda : public Layer
     {
