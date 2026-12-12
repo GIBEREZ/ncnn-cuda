@@ -81,10 +81,11 @@ namespace ncnn {
         const int num_heads = input_blobs[0].c;
         const bool reuse_output = output_blob.gpu_data && output_blob.dims == 3 && output_blob.w == out_embed_dim
                                   && output_blob.h == src_seqlen && output_blob.c == num_heads
-                                  && output_blob.elemsize == elemsize;
+                                  && output_blob.elemsize == elemsize && output_blob.allocator == opt.blob_cudaallocator;
         if (!reuse_output)
         {
-            CudaMat output(out_embed_dim, src_seqlen, num_heads, elemsize);
+            CudaMat output;
+            output.create(out_embed_dim, src_seqlen, num_heads, elemsize, opt.blob_cudaallocator);
             if (!output.gpu_data)
             {
                 NCNN_LOGE("  *  CUDA SDPA forward failed  output allocation failed");
