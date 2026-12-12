@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int ReLU_cuda::load_param(const ParamDict& pd)
@@ -45,7 +47,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = relu_cuda(input_blob, output_blob, input_blob.total(), slope);
+        const int ret = relu_cuda(input_blob, output_blob, input_blob.total(), slope, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ReLU forward failed  relu_cuda returned %d", ret);
@@ -57,7 +59,7 @@ namespace ncnn {
         return 0;
     }
 
-    int ReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int ReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ReLU inplace  slope=%.4f", slope);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -66,7 +68,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = relu_cuda(input_blob, input_blob, input_blob.total(), slope);
+        const int ret = relu_cuda(input_blob, input_blob, input_blob.total(), slope, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ReLU inplace failed  relu_cuda returned %d", ret);

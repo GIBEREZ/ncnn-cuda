@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope);
+    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, const Option& opt);
 
     class ReLU_cuda : public Layer
     {
