@@ -7,10 +7,6 @@
 
 #include <limits.h>
 
-#ifndef NCNN_REORG_CUDA_DEBUG
-#define NCNN_REORG_CUDA_DEBUG 0
-#endif
-
 namespace ncnn {
 
     Reorg_cuda::Reorg_cuda()
@@ -18,13 +14,13 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = false;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
-    int Reorg_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Reorg_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-#if NCNN_REORG_CUDA_DEBUG
         NCNN_LOGE("  *  Running CUDA Reorg forward  stride=%d mode=%d", stride, mode);
-#endif
 
         if (input_blob.empty() || input_blob.gpu_data == nullptr || input_blob.dims != 3
             || input_blob.w <= 0 || input_blob.h <= 0 || input_blob.c <= 0)
@@ -32,9 +28,10 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Reorg forward failed  input must be a non-empty 3D tensor");
             return -1;
         }
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            NCNN_LOGE("  *  CUDA Reorg forward failed  only FP32 input is supported");
+            NCNN_LOGE("  *  CUDA Reorg forward failed  expected FP32 or enabled FP16/BF16 pack1 input");
             return -1;
         }
         if (stride <= 0 || stride > INT_MAX / stride)
@@ -68,11 +65,12 @@ namespace ncnn {
                                   && output_blob.w == outw
                                   && output_blob.h == outh
                                   && output_blob.c == outc
-                                  && output_blob.elemsize == sizeof(float)
+                                  && output_blob.elemsize == input_blob.elemsize
+                                  && output_blob.allocator == opt.blob_cudaallocator
                                   && output_blob.gpu_data != nullptr
                                   && output_blob.gpu_data != input_blob.gpu_data;
         if (!reuse_output)
-            output_blob.create(outw, outh, outc, sizeof(float));
+            output_blob.create(outw, outh, outc, input_blob.elemsize, opt.blob_cudaallocator);
 
         if (output_blob.empty() || output_blob.gpu_data == nullptr || output_blob.gpu_data == input_blob.gpu_data)
         {
@@ -87,11 +85,9 @@ namespace ncnn {
             return ret;
         }
 
-#if NCNN_REORG_CUDA_DEBUG
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                   output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Reorg forward done");
-#endif
 
         return 0;
     }

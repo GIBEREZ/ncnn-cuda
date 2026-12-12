@@ -31,9 +31,9 @@ namespace ncnn {
             return (sh * STRIDE + sw) * channels + q;
         }
 
-        template<int MODE>
-        __global__ void reorg_stride2_kernel(const float* __restrict__ bottom,
-                                             float* __restrict__ top,
+        template<int MODE, typename Vec2, typename Vec4, typename T>
+        __global__ void reorg_stride2_kernel(const T* __restrict__ bottom,
+                                             T* __restrict__ top,
                                              int in_w,
                                              int outw,
                                              int outh,
@@ -57,20 +57,20 @@ namespace ncnn {
 #pragma unroll
             for (int sh = 0; sh < 2; sh++)
             {
-                const float* src = bottom + (size_t)q * in_cstep + (size_t)(out_y * 2 + sh) * in_w + out_x * 2;
+                const T* src = bottom + (size_t)q * in_cstep + (size_t)(out_y * 2 + sh) * in_w + out_x * 2;
                 const int p0 = reorg_output_channel<2, MODE>(q, sh, 0, channels);
                 const int p1 = reorg_output_channel<2, MODE>(q, sh, 1, channels);
-                float* dst0 = top + (size_t)p0 * out_cstep + (size_t)out_y * outw + out_x;
-                float* dst1 = top + (size_t)p1 * out_cstep + (size_t)out_y * outw + out_x;
+                T* dst0 = top + (size_t)p0 * out_cstep + (size_t)out_y * outw + out_x;
+                T* dst1 = top + (size_t)p1 * out_cstep + (size_t)out_y * outw + out_x;
 
                 if (out_x + 1 < outw
-                    && ((size_t)src & 15) == 0
-                    && ((size_t)dst0 & 7) == 0
-                    && ((size_t)dst1 & 7) == 0)
+                    && ((size_t)src % alignof(Vec4)) == 0
+                    && ((size_t)dst0 % alignof(Vec2)) == 0
+                    && ((size_t)dst1 % alignof(Vec2)) == 0)
                 {
-                    const float4 v = *reinterpret_cast<const float4*>(src);
-                    *reinterpret_cast<float2*>(dst0) = make_float2(v.x, v.z);
-                    *reinterpret_cast<float2*>(dst1) = make_float2(v.y, v.w);
+                    const Vec4 v = *reinterpret_cast<const Vec4*>(src);
+                    *reinterpret_cast<Vec2*>(dst0) = Vec2{v.x, v.z};
+                    *reinterpret_cast<Vec2*>(dst1) = Vec2{v.y, v.w};
                 }
                 else
                 {
@@ -85,9 +85,9 @@ namespace ncnn {
             }
         }
 
-        template<int MODE>
-        __global__ void reorg_stride4_kernel(const float* __restrict__ bottom,
-                                             float* __restrict__ top,
+        template<int MODE, typename Vec4, typename T>
+        __global__ void reorg_stride4_kernel(const T* __restrict__ bottom,
+                                             T* __restrict__ top,
                                              int in_w,
                                              int outw,
                                              int outh,
@@ -109,15 +109,15 @@ namespace ncnn {
 #pragma unroll
             for (int sh = 0; sh < 4; sh++)
             {
-                const float* src = bottom + (size_t)q * in_cstep + (size_t)(out_y * 4 + sh) * in_w + out_x * 4;
-                float v0;
-                float v1;
-                float v2;
-                float v3;
+                const T* src = bottom + (size_t)q * in_cstep + (size_t)(out_y * 4 + sh) * in_w + out_x * 4;
+                T v0;
+                T v1;
+                T v2;
+                T v3;
 
-                if (((size_t)src & 15) == 0)
+                if (((size_t)src % alignof(Vec4)) == 0)
                 {
-                    const float4 v = *reinterpret_cast<const float4*>(src);
+                    const Vec4 v = *reinterpret_cast<const Vec4*>(src);
                     v0 = v.x;
                     v1 = v.y;
                     v2 = v.z;
@@ -144,8 +144,9 @@ namespace ncnn {
             }
         }
 
-        __global__ void reorg_generic_kernel(const float* __restrict__ bottom,
-                                             float* __restrict__ top,
+        template<typename T>
+        __global__ void reorg_generic_kernel(const T* __restrict__ bottom,
+                                             T* __restrict__ top,
                                              int in_w,
                                              int outw,
                                              int outh,
@@ -186,14 +187,15 @@ namespace ncnn {
                 bottom[(size_t)q * in_cstep + (size_t)in_y * in_w + in_x];
         }
 
+        template<typename T>
         static int reorg_launch_generic(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
         {
             const size_t total = (size_t)output_blob.w * output_blob.h * output_blob.c;
-            const int threads = 256;
-            const int blocks = (int)((total + threads - 1) / threads);
-            reorg_generic_kernel<<<blocks, threads>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
+            const int threads_per_block = 256;
+            const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
+            reorg_generic_kernel<<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data),
+                static_cast<T*>(output_blob.gpu_data),
                 input_blob.w,
                 output_blob.w,
                 output_blob.h,
@@ -208,15 +210,17 @@ namespace ncnn {
 
     } // namespace
 
-    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
+    template<typename T, typename Vec2, typename Vec4>
+    static int launch_reorg(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
     {
-        const float* bottom = static_cast<const float*>(input_blob.gpu_data);
-        float* top = static_cast<float*>(output_blob.gpu_data);
+        const T* bottom = static_cast<const T*>(input_blob.gpu_data);
+        T* top = static_cast<T*>(output_blob.gpu_data);
 
         if (stride == 1)
         {
-            const size_t bytes = (size_t)output_blob.c * output_blob.cstep * sizeof(float);
-            const cudaError_t err = cudaMemcpyAsync(top, bottom, bytes, cudaMemcpyDeviceToDevice, 0);
+            const size_t width = (size_t)input_blob.w * input_blob.h * sizeof(T);
+            const cudaError_t err = cudaMemcpy2DAsync(top, output_blob.cstep * sizeof(T), bottom, input_blob.cstep * sizeof(T),
+                                                      width, input_blob.c, cudaMemcpyDeviceToDevice, 0);
             if (err != cudaSuccess)
             {
                 NCNN_LOGE("  *  CUDA Reorg forward failed  CUDA device copy failed: %s", cudaGetErrorString(err));
@@ -225,22 +229,22 @@ namespace ncnn {
             return 0;
         }
 
-        const int threads = 256;
+        const int threads_per_block = 256;
         int ret = 0;
         if (stride == 2)
         {
             const int chunks = (output_blob.w + 1) / 2;
             const size_t total = (size_t)input_blob.c * output_blob.h * chunks;
-            const int blocks = (int)((total + threads - 1) / threads);
+            const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
             if (mode == 0)
             {
-                reorg_stride2_kernel<0><<<blocks, threads>>>(
+                reorg_stride2_kernel<0, Vec2, Vec4><<<blocks_per_grid, threads_per_block>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
-                reorg_stride2_kernel<1><<<blocks, threads>>>(
+                reorg_stride2_kernel<1, Vec2, Vec4><<<blocks_per_grid, threads_per_block>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
@@ -249,16 +253,16 @@ namespace ncnn {
         else if (stride == 4)
         {
             const size_t total = (size_t)input_blob.c * output_blob.h * output_blob.w;
-            const int blocks = (int)((total + threads - 1) / threads);
+            const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
             if (mode == 0)
             {
-                reorg_stride4_kernel<0><<<blocks, threads>>>(
+                reorg_stride4_kernel<0, Vec4><<<blocks_per_grid, threads_per_block>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
-                reorg_stride4_kernel<1><<<blocks, threads>>>(
+                reorg_stride4_kernel<1, Vec4><<<blocks_per_grid, threads_per_block>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
@@ -266,11 +270,18 @@ namespace ncnn {
         }
         else
         {
-            ret = reorg_launch_generic(input_blob, output_blob, stride, mode);
+            ret = reorg_launch_generic<T>(input_blob, output_blob, stride, mode);
         }
 
-
         return ret;
+    }
+
+    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
+    {
+        if (input_blob.elemsize == 2u)
+            return launch_reorg<unsigned short, ushort2, ushort4>(input_blob, output_blob, stride, mode);
+
+        return launch_reorg<float, float2, float4>(input_blob, output_blob, stride, mode);
     }
 
 } // namespace ncnn
