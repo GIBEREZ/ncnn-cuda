@@ -5,11 +5,30 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+
 #include <cuda_runtime.h>
 
 #include <float.h>
 
 namespace ncnn {
+
+// Storage only. Match NCNN BF16 rounding, including halfway values.
+template<bool bf16>
+struct SoftmaxStorage16
+{
+    unsigned short bits;
+
+    __device__ operator float() const
+    {
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float value)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+    }
+};
 
 static int softmax_check_launch(const char* path)
 {
@@ -163,7 +182,10 @@ __device__ __forceinline__ float block_reduce_sum(float value, float* shared)
     return result;
 }
 
-__global__ void softmax_thread_kernel(const float* input, float* output, SoftmaxParams p)
+// Only FP32 can use the output buffer as exponent scratch. Recompute
+// for narrow storage so normalization precedes the single rounding.
+template<typename T>
+__global__ void softmax_thread_kernel(const T* input, T* output, SoftmaxParams p)
 {
     const int group = blockIdx.x * blockDim.x + threadIdx.x;
     if (group >= p.num_groups)
@@ -184,7 +206,8 @@ __global__ void softmax_thread_kernel(const float* input, float* output, Softmax
     {
         const size_t index = base + (size_t)i * p.stride;
         const float value = __expf(input[index] - max_value);
-        output[index] = value;
+        if (sizeof(T) == sizeof(float))
+            output[index] = value;
         sum += value;
     }
 
@@ -192,12 +215,13 @@ __global__ void softmax_thread_kernel(const float* input, float* output, Softmax
     for (int i = 0; i < p.axis_size; i++)
     {
         const size_t index = base + (size_t)i * p.stride;
-        output[index] *= inv_sum;
+        const float value = sizeof(T) == sizeof(float) ? (float)output[index] : __expf(input[index] - max_value);
+        output[index] = value * inv_sum;
     }
 }
 
-template<int WARPS_PER_BLOCK>
-__global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(const float* input, float* output, SoftmaxParams p)
+template<int WARPS_PER_BLOCK, typename T>
+__global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(const T* input, T* output, SoftmaxParams p)
 {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -221,7 +245,8 @@ __global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(cons
     {
         const size_t index = base + (size_t)i * p.stride;
         const float value = __expf(input[index] - max_value);
-        output[index] = value;
+        if (sizeof(T) == sizeof(float))
+            output[index] = value;
         sum += value;
     }
     const float inv_sum = 1.f / warp_reduce_sum(sum);
@@ -229,12 +254,13 @@ __global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(cons
     for (int i = lane; i < p.axis_size; i += 32)
     {
         const size_t index = base + (size_t)i * p.stride;
-        output[index] *= inv_sum;
+        const float value = sizeof(T) == sizeof(float) ? (float)output[index] : __expf(input[index] - max_value);
+        output[index] = value * inv_sum;
     }
 }
 
-template<int BLOCK_SIZE>
-__global__ __launch_bounds__(BLOCK_SIZE) void softmax_block_kernel(const float* input, float* output, SoftmaxParams p)
+template<int BLOCK_SIZE, typename T>
+__global__ __launch_bounds__(BLOCK_SIZE) void softmax_block_kernel(const T* input, T* output, SoftmaxParams p)
 {
     __shared__ float shared[BLOCK_SIZE / 32];
 
@@ -255,7 +281,8 @@ __global__ __launch_bounds__(BLOCK_SIZE) void softmax_block_kernel(const float* 
     {
         const size_t index = base + (size_t)i * p.stride;
         const float value = __expf(input[index] - max_value);
-        output[index] = value;
+        if (sizeof(T) == sizeof(float))
+            output[index] = value;
         sum += value;
     }
     const float inv_sum = 1.f / block_reduce_sum<BLOCK_SIZE>(sum, shared);
@@ -263,7 +290,8 @@ __global__ __launch_bounds__(BLOCK_SIZE) void softmax_block_kernel(const float* 
     for (int i = threadIdx.x; i < p.axis_size; i += BLOCK_SIZE)
     {
         const size_t index = base + (size_t)i * p.stride;
-        output[index] *= inv_sum;
+        const float value = sizeof(T) == sizeof(float) ? (float)output[index] : __expf(input[index] - max_value);
+        output[index] = value * inv_sum;
     }
 }
 
@@ -273,7 +301,7 @@ static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
     if (dims < 1 || dims > 4)
         return -1;
 
-    if (blob.elemsize != sizeof(float) || blob.gpu_data == 0)
+    if (blob.gpu_data == 0)
         return -1;
 
     if (axis < 0)
@@ -362,7 +390,8 @@ static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
     return p.axis_size > 0 && p.num_groups > 0 && p.stride > 0 ? 0 : -1;
 }
 
-static int launch_softmax(const float* input, float* output, const SoftmaxParams& p)
+template<typename T>
+static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
 {
     if (p.stride != 1 && p.num_groups >= 128)
     {
@@ -390,28 +419,27 @@ static int launch_softmax(const float* input, float* output, const SoftmaxParams
 
 } // namespace
 
-int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis)
+int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis, const Option& opt)
 {
     SoftmaxParams p;
-    if (softmax_shape(input_blob, axis, p) != 0)
-        return -1;
-    if (output_blob.empty() || output_blob.gpu_data == 0 || output_blob.elemsize != sizeof(float))
+    if (softmax_shape(input_blob, axis, p) != 0 || output_blob.empty() || !output_blob.gpu_data
+        || output_blob.elemsize != input_blob.elemsize || (input_blob.c > 1 && output_blob.cstep != input_blob.cstep))
         return -1;
 
-    return launch_softmax(
-               static_cast<const float*>(input_blob.gpu_data),
-               static_cast<float*>(output_blob.gpu_data),
-               p);
+    using FP16 = SoftmaxStorage16<false>;
+    using BF16 = SoftmaxStorage16<true>;
+    if (input_blob.elemsize == 4u)
+        return launch_softmax(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), p);
+    if (input_blob.elemsize == 2u && opt.use_bf16_storage)
+        return launch_softmax(static_cast<const BF16*>(input_blob.gpu_data), static_cast<BF16*>(output_blob.gpu_data), p);
+    if (input_blob.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
+        return launch_softmax(static_cast<const FP16*>(input_blob.gpu_data), static_cast<FP16*>(output_blob.gpu_data), p);
+    return -1;
 }
 
-int softmax_cuda_inplace(CudaMat& input_blob, int axis)
+int softmax_cuda_inplace(CudaMat& input_blob, int axis, const Option& opt)
 {
-    SoftmaxParams p;
-    if (softmax_shape(input_blob, axis, p) != 0)
-        return -1;
-
-    float* data = static_cast<float*>(input_blob.gpu_data);
-    return launch_softmax(data, data, p);
+    return softmax_cuda(input_blob, input_blob, axis, opt);
 }
 
 } // namespace ncnn

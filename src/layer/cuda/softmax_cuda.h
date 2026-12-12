@@ -10,8 +10,8 @@ namespace ncnn {
 
 #if NCNN_CUDA
 
-    int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis);
-    int softmax_cuda_inplace(CudaMat& input_blob, int axis);
+    int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis, const Option& opt);
+    int softmax_cuda_inplace(CudaMat& input_blob, int axis, const Option& opt);
 
     class Softmax_cuda : public Layer
     {
