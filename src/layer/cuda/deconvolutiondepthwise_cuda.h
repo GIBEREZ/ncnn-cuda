@@ -7,7 +7,6 @@
 #include "deconvolutiondepthwise.h"
 
 #if NCNN_CUDA
-#include <mutex>
 
 namespace ncnn {
 
@@ -17,6 +16,9 @@ namespace ncnn {
         return code;
     }
 
+    int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaMat& input_blob, const CudaMat& weight_blob,
+                                    const CudaMat& bias_blob, CudaMat& output_blob, int crop_left, int crop_top, const Option& opt);
+
     class DeconvolutionDepthWise_cuda : public DeconvolutionDepthWise
     {
     public:
@@ -24,6 +26,8 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
+        int create_pipeline(const Option& opt) override;
+        using Layer::upload_model;
         int upload_model(const Option& opt) override;
 
         using DeconvolutionDepthWise::forward;
@@ -31,16 +35,15 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        int prepare_model16(bool bf16) const;
-        int deconvolutiondepthwise_cuda(const CudaMat& input_blob, const CudaMat& weight_blob, const CudaMat& bias_blob, CudaMat& output_blob, const Option& opt) const;
-        int deconvolutiondepthwise_cuda_dynamic(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const;
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
+        static Storage pipeline_storage(const Option& opt);
+        int prepare_model(Storage storage) const;
+        int run(const CudaMat& input_blob, const CudaMat& weights, const CudaMat& bias, CudaMat& output_blob, const Option& opt) const;
 
-    private:
-        mutable std::mutex weight_mutex;
-        mutable CudaMat weight16[2];
-        mutable CudaMat bias16[2];
-        CudaMat weight_blob;
-        CudaMat bias_blob;
+        mutable Mutex weight_mutex;
+        mutable Storage weight_storage;
+        mutable CudaMat weight_blob;
+        mutable CudaMat bias_blob;
     };
 
 } // namespace ncnn
