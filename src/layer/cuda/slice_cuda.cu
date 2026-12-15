@@ -10,139 +10,124 @@
 
 namespace ncnn {
 
-static __global__ void slice_channel_pair_kernel(const uint4* src, uint4* first, uint4* second, unsigned split, unsigned total)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < split)
-        first[i] = src[i];
-    else if (i < total)
-        second[i - split] = src[i];
-}
+    namespace {
 
-int slice_cuda_channel_pair(const CudaMat& input, CudaMat& first, CudaMat& second)
-{
-    const size_t pitch = input.cstep * input.elemsize;
-    const uintptr_t alignment = reinterpret_cast<uintptr_t>(input.gpu_data) | reinterpret_cast<uintptr_t>(first.gpu_data)
-                                | reinterpret_cast<uintptr_t>(second.gpu_data) | pitch;
-    if ((alignment & 15) == 0 && input.cstep == first.cstep && input.cstep == second.cstep)
+        // Pass a small group of outputs by value, without uploading a device
+        // pointer table or retaining any device memory in the layer.
+        const int max_outputs = 4;
+
+        struct SliceRegion
+        {
+            const void* src;
+            void* dst;
+            unsigned count;
+            unsigned plane;
+            unsigned run;
+            unsigned src_run;
+            unsigned src_cstep;
+            unsigned dst_cstep;
+        };
+
+        struct SliceRegions
+        {
+            SliceRegion outputs[max_outputs];
+        };
+
+        template<typename T, int lanes>
+        __global__ void slice_kernel(SliceRegions regions)
+        {
+            const SliceRegion& r = regions.outputs[blockIdx.y];
+            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= r.count / lanes)
+                return;
+
+            const T* src = static_cast<const T*>(r.src);
+            T* dst = static_cast<T*>(r.dst);
+            unsigned src_index = i;
+            unsigned dst_index = i;
+            unsigned spatial = i;
+            if (r.plane != r.count)
+            {
+                const unsigned q = i / (r.plane / lanes);
+                spatial = i - q * (r.plane / lanes);
+                src_index = q * (r.src_cstep / lanes) + spatial;
+                dst_index = q * (r.dst_cstep / lanes) + spatial;
+            }
+            if (r.src_run != r.run)
+            {
+                const unsigned row = spatial / (r.run / lanes);
+                src_index += row * ((r.src_run - r.run) / lanes);
+            }
+            dst[dst_index] = src[src_index];
+        }
+
+        template<typename Word>
+        int copy_slices(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot)
+        {
+            const unsigned in_plane = input_blob.w * input_blob.h * input_blob.d;
+            const unsigned in_step = input_blob.c == 1 ? in_plane : (unsigned)input_blob.cstep;
+            const unsigned in_run = slot == 0 ? input_blob.w : slot == 1 ? input_blob.w * input_blob.h : in_plane;
+            const Word* src = static_cast<const Word*>(input_blob.gpu_data);
+            unsigned offset = 0;
+            for (size_t begin = 0; begin < output_blobs.size(); begin += max_outputs)
+            {
+                SliceRegions regions = {};
+                int count = 0;
+                unsigned largest = 0;
+                uintptr_t alignment = 0;
+                for (; count < max_outputs && begin + count < output_blobs.size(); count++)
+                {
+                    const CudaMat& out = output_blobs[begin + count];
+                    SliceRegion& r = regions.outputs[count];
+                    r.src = src + offset;
+                    r.dst = out.gpu_data;
+                    r.plane = out.w * out.h * out.d;
+                    r.count = r.plane * out.c;
+                    r.run = slot == 0 ? out.w : slot == 1 ? out.w * out.h : r.plane;
+                    r.src_run = in_run;
+                    r.src_cstep = in_step;
+                    r.dst_cstep = out.c == 1 ? r.plane : (unsigned)out.cstep;
+
+                    // When neither side has padding, the row pattern continues
+                    // across channels and no channel division is needed.
+                    if (r.src_cstep == in_plane && r.dst_cstep == r.plane)
+                        r.plane = r.count;
+
+                    alignment |= reinterpret_cast<uintptr_t>(r.src) | reinterpret_cast<uintptr_t>(r.dst)
+                                 | (r.run | r.src_run | r.src_cstep | r.dst_cstep) * sizeof(Word);
+                    if (largest < r.count)
+                        largest = r.count;
+                    offset += slot == 3 ? out.c * in_step : r.run;
+                }
+
+                const unsigned threads_per_block = 128;
+                const unsigned lanes = (alignment & 15) == 0 ? 16 / sizeof(Word) : (alignment & 7) == 0 ? 8 / sizeof(Word) : 1;
+                const dim3 blocks_per_grid((largest / lanes - 1) / threads_per_block + 1, count);
+                if (lanes == 16 / sizeof(Word))
+                    slice_kernel<uint4, 16 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+                else if (lanes == 8 / sizeof(Word))
+                    slice_kernel<uint2, 8 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+                else
+                    slice_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+
+                const cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Slice forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+                    return -1;
+                }
+            }
+
+            return 0;
+        }
+
+    } // namespace
+
+    int slice_cuda(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot)
     {
-        const unsigned split = (unsigned)(pitch / 16 * first.c);
-        const unsigned total = (unsigned)(pitch / 16 * (first.c + second.c));
-        slice_channel_pair_kernel<<<1 + (total - 1) / 256, 256>>>(static_cast<const uint4*>(input.gpu_data),
-            static_cast<uint4*>(first.gpu_data), static_cast<uint4*>(second.gpu_data), split, total);
-        return cudaGetLastError();
+        return input_blob.elemsize == 2u ? copy_slices<unsigned short>(input_blob, output_blobs, slot)
+                                        : copy_slices<unsigned>(input_blob, output_blobs, slot);
     }
-
-    const size_t width = (size_t)input.w * input.h * input.d * input.elemsize;
-    const cudaError_t err = cudaMemcpy2DAsync(first.gpu_data, first.cstep * first.elemsize, input.gpu_data, pitch,
-                                               width, first.c, cudaMemcpyDeviceToDevice);
-    if (err != cudaSuccess)
-        return err;
-
-    const unsigned char* src = static_cast<const unsigned char*>(input.gpu_data) + first.c * pitch;
-    return cudaMemcpy2DAsync(second.gpu_data, second.cstep * second.elemsize, src, pitch, width, second.c, cudaMemcpyDeviceToDevice);
-}
-
-template<typename Word>
-__global__ void slice_copy_generic_kernel(const Word* __restrict__ input_blob,
-                                               Word* __restrict__ output_blob,
-                                               int dims,
-                                               int axis,
-                                               int in_w,
-                                               int in_h,
-                                               size_t in_cstep,
-                                               int out_w,
-                                               int out_h,
-                                               int out_d,
-                                               int out_c,
-                                               size_t out_cstep,
-                                               int offset,
-                                               size_t total)
-{
-    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= total)
-        return;
-
-    size_t remainder = index;
-    const int ow = (int)(remainder % out_w);
-    remainder /= out_w;
-    const int oh = (int)(remainder % out_h);
-    remainder /= out_h;
-    const int od = (int)(remainder % out_d);
-    const int oc = (int)(remainder / out_d);
-
-    int iw = ow;
-    int ih = oh;
-    int id = od;
-    int ic = oc;
-
-    if (dims == 2)
-    {
-        if (axis == 0)
-            ih += offset;
-        else
-            iw += offset;
-    }
-    else if (dims == 3)
-    {
-        if (axis == 0)
-            ic += offset;
-        else if (axis == 1)
-            ih += offset;
-        else
-            iw += offset;
-    }
-    else
-    {
-        if (axis == 0)
-            ic += offset;
-        else if (axis == 1)
-            id += offset;
-        else if (axis == 2)
-            ih += offset;
-        else
-            iw += offset;
-    }
-
-    const size_t input_index = (size_t)ic * in_cstep + (size_t)id * in_h * in_w + (size_t)ih * in_w + iw;
-    const size_t output_index = (size_t)oc * out_cstep + (size_t)od * out_h * out_w + (size_t)oh * out_w + ow;
-    output_blob[output_index] = input_blob[input_index];
-}
-
-template<typename Word>
-static int copy_slice(const CudaMat& input_blob, CudaMat& output_blob, int dims, int axis, int offset)
-{
-    const size_t total = (size_t)output_blob.w * output_blob.h * output_blob.d * output_blob.c;
-    if (total == 0)
-        return 0;
-
-    const int threads = 256;
-    const int blocks = (int)((total + threads - 1) / threads);
-
-    slice_copy_generic_kernel<<<blocks, threads>>>(
-        static_cast<const Word*>(input_blob.gpu_data),
-        static_cast<Word*>(output_blob.gpu_data),
-        dims,
-        axis,
-        input_blob.w,
-        input_blob.h,
-        input_blob.cstep,
-        output_blob.w,
-        output_blob.h,
-        output_blob.d,
-        output_blob.c,
-        output_blob.cstep,
-        offset,
-        total);
-
-    return cudaGetLastError();
-}
-
-int slice_cuda_copy_generic(const CudaMat& input_blob, CudaMat& output_blob, int dims, int axis, int offset)
-{
-    return input_blob.elemsize == 2u ? copy_slice<unsigned short>(input_blob, output_blob, dims, axis, offset)
-                                      : copy_slice<float>(input_blob, output_blob, dims, axis, offset);
-}
 
 } // namespace ncnn
 
