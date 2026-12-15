@@ -5,7 +5,10 @@
 
 #if NCNN_CUDA
 
+#include <cuda_runtime_api.h>
 #include <limits.h>
+#include <math.h>
+#include <string.h>
 
 namespace ncnn {
 
@@ -18,6 +21,7 @@ namespace ncnn {
         pad_value = 0.f;
         int8_scale_term = 0;
         cublas_handle = 0;
+        weight_storage = Unprepared;
     }
 
     Convolution_cuda::~Convolution_cuda()
@@ -64,14 +68,20 @@ namespace ncnn {
 
     int Convolution_cuda::load_model(const ModelBin& mb)
     {
+        weight_storage = Unprepared;
+        host_weight_data.release();
+        weight_blob.release();
+        bias_blob.release();
+        winograd_weight_blob.release();
+        winograd43_weight_blob.release();
         if (dynamic_weight)
-        {
             return 0;
-        }
 
         Mat host_weights = mb.load(weight_data_size, 0);
         CudaMat bias;
-        if (host_weights.empty())
+        if (host_weights.empty() || host_weights.dims != 1 || host_weights.w != weight_data_size ||
+            host_weights.n != 1 || host_weights.elempack != 1 ||
+            (!int8_scale_term && host_weights.elemsize != 2u && host_weights.elemsize != 4u))
         {
             NCNN_LOGE("  *  CUDA Convolution load_model failed to read weights");
             return -100;
@@ -79,9 +89,14 @@ namespace ncnn {
         if (bias_term)
         {
             Mat host_bias = mb.load(num_output, 1);
+            if (host_bias.empty() || host_bias.dims != 1 || host_bias.w != num_output ||
+                host_bias.n != 1 || host_bias.elempack != 1 || host_bias.elemsize != 4u)
+            {
+                NCNN_LOGE("  *  CUDA Convolution load_model failed  invalid FP32 bias");
+                return -100;
+            }
             // An externally backed model vector only guarantees its logical bytes.
-            if (host_bias.dims == 1)
-                host_bias.cstep = host_bias.w;
+            host_bias.cstep = host_bias.w;
             bias = CudaMat(host_bias);
             if (bias.empty())
             {
@@ -162,13 +177,35 @@ namespace ncnn {
                 return -100;
         }
 #endif
-        if (host_weights.dims == 1)
-            host_weights.cstep = host_weights.w;
-        CudaMat weights(host_weights);
-        if (weights.empty())
+        if (int8_scale_term)
         {
-            NCNN_LOGE("  *  CUDA Convolution load_model failed to upload weights");
-            return -100;
+            host_weights.cstep = host_weights.w;
+            weight_blob = CudaMat(host_weights);
+            if (weight_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution load_model failed  INT8 weight upload failed");
+                return -100;
+            }
+        }
+        else
+        {
+            // load_model has no storage options. Own borrowed ModelBin data
+            // until create_pipeline (or the first direct forward) can choose.
+            if (!host_weights.refcount)
+            {
+                host_weight_data.create(weight_data_size, host_weights.elemsize);
+                if (host_weight_data.empty())
+                {
+                    NCNN_LOGE("  *  CUDA Convolution load_model failed  host weight allocation failed");
+                    return -100;
+                }
+                memcpy(host_weight_data.data, host_weights.data, (size_t)weight_data_size * host_weights.elemsize);
+            }
+            else
+            {
+                host_weight_data = host_weights;
+            }
+            host_weight_data.cstep = weight_data_size;
         }
         if (!cublas_handle)
             cublas_handle = convolution_cuda_create_cublas_handle();
@@ -179,18 +216,126 @@ namespace ncnn {
         input_scale = bottom_scale;
         output_scale = top_scale;
 #endif
-        weight_fp16.release();
-        weight_bf16.release();
-        weight_blob = weights;
         bias_blob = bias;
-        winograd_weight_blob.release();
-        winograd43_weight_blob.release();
+        return 0;
+    }
+
+    Convolution_cuda::Storage Convolution_cuda::pipeline_storage(const Option& opt)
+    {
+        if (opt.use_bf16_storage)
+            return WeightBF16;
+        // Default Option enables FP16 even for an FP32 network. Match Gemm's
+        // explicit pack1 selection before narrowing model weights.
+        if (opt.use_fp16_storage && !opt.use_packing_layout && !opt.use_fp16_packed)
+            return WeightFP16;
+        return WeightFP32;
+    }
+
+    static unsigned short convolution_fp16_weight(float value)
+    {
+        // Preserve decoded FP16 subnormals that NCNN's scalar encoder flushes.
+        const float magnitude = fabsf(value);
+        if (magnitude > 0.f && magnitude < 1.f / 16384.f)
+            return (value < 0.f ? 0x8000u : 0u) | (unsigned short)(magnitude * 16777216.f + 0.5f);
+        return float32_to_float16(value);
+    }
+
+    int Convolution_cuda::prepare_weights(Storage storage) const
+    {
+        if (storage == weight_storage)
+            return 0;
+        if (host_weight_data.empty() || (host_weight_data.elemsize == 2u &&
+            (storage == WeightFP32 || weight_storage != Unprepared)))
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  incompatible weight storage, reload the model");
+            return -1;
+        }
+
+        // Upload only the final representation. Limit temporary host memory
+        // to 2 MiB even for the 7x1 audio filters with thousands of channels.
+        CudaMat prepared;
+        if (storage == WeightFP32 || host_weight_data.elemsize == 2u)
+        {
+            prepared = CudaMat(host_weight_data);
+            if (prepared.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed  weight upload failed");
+                return -100;
+            }
+        }
+        else
+        {
+            const int chunk = weight_data_size < 1048576 ? weight_data_size : 1048576;
+            Mat staging(chunk, (size_t)2u);
+            prepared.create(weight_data_size, (size_t)2u);
+            if (prepared.empty() || staging.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed  weight conversion allocation failed");
+                return -100;
+            }
+            const float* src = host_weight_data;
+            unsigned short* dst = staging;
+            for (int offset = 0; offset < weight_data_size;)
+            {
+                const int count = weight_data_size - offset < chunk ? weight_data_size - offset : chunk;
+                for (int i = 0; i < count; i++)
+                    dst[i] = storage == WeightBF16 ? float32_to_bfloat16(src[offset + i]) : convolution_fp16_weight(src[offset + i]);
+                const cudaError_t err = cudaMemcpy((unsigned short*)prepared.gpu_data + offset, dst, (size_t)count * 2u, cudaMemcpyHostToDevice);
+                if (err != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Convolution forward failed  weight upload failed  %s", cudaGetErrorString(err));
+                    return -1;
+                }
+                offset += count;
+            }
+        }
+        weight_blob = prepared;
+        weight_storage = storage;
+        return 0;
+    }
+
+    int Convolution_cuda::create_pipeline(const Option& opt)
+    {
+        if (dynamic_weight || int8_scale_term)
+            return 0;
+        const int ret = prepare_weights(pipeline_storage(opt));
+        if (ret != 0)
+            return ret;
+        host_weight_data.release();
         return 0;
     }
 
     int Convolution_cuda::upload_model(const Option& opt)
     {
-        return 0;
+        return host_weight_data.empty() ? 0 : create_pipeline(opt);
+    }
+
+    int Convolution_cuda::forward_prepared(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    {
+        if (weight_storage == Unprepared || input_blob.empty() || &input_blob == &output_blob)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  missing weights, empty or aliased input");
+            return -1;
+        }
+        if (weight_storage == WeightFP32 && input_blob.elemsize == 4u)
+            return convolution_cuda(input_blob, output_blob, opt);
+
+        // A masked pipeline can have different options from Net::forward.
+        // The prepared weight format must never be reinterpreted.
+        const bool narrow = weight_storage != WeightFP32;
+        if (input_blob.elemsize == 2u && ((!opt.use_bf16_storage && !opt.use_fp16_storage) ||
+            (narrow && opt.use_bf16_storage != (weight_storage == WeightBF16))))
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  incompatible 16-bit input storage");
+            return -1;
+        }
+        Option execution = opt;
+        if (narrow)
+        {
+            execution.use_bf16_storage = weight_storage == WeightBF16;
+            execution.use_fp16_storage = weight_storage == WeightFP16;
+        }
+        return convolution_cuda_16bit(input_blob, weight_blob, bias_blob, output_blob, execution);
     }
 
     int Convolution_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
@@ -203,10 +348,19 @@ namespace ncnn {
             ret = convolution_cuda_int8(input_blob, output_blob, opt);
         else
 #endif
-            if (input_blob.elemsize == 2u)
-            ret = convolution_cuda_16bit(input_blob, weight_blob, bias_blob, output_blob, opt);
+        if (!host_weight_data.empty())
+        {
+            // Direct callers may skip create_pipeline and reuse a layer with
+            // different options. Serialize preparation and launch together.
+            MutexLockGuard guard(weight_mutex);
+            ret = prepare_weights(pipeline_storage(opt));
+            if (ret == 0)
+                ret = forward_prepared(input_blob, output_blob, opt);
+        }
         else
-            ret = convolution_cuda(input_blob, output_blob, opt);
+        {
+            ret = forward_prepared(input_blob, output_blob, opt);
+        }
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  ret=%d", ret);

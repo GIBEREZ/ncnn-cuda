@@ -1141,29 +1141,6 @@ static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
     return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
 }
 
-static __global__ void convolution_pack_weights16_kernel(const float* weights, unsigned short* packed, int count, bool bf16)
-{
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < (size_t)count)
-        packed[i] = pack16(weights[i], bf16);
-}
-
-static int prepare_weights16(const CudaMat& weights, CudaMat& packed, bool bf16)
-{
-    if (!packed.empty())
-        return 0;
-    CudaMat result;
-    result.create(weights.w, (size_t)2u);
-    if (result.empty())
-        return -100;
-    convolution_pack_weights16_kernel<<<(weights.w - 1) / 256 + 1, 256, 0, cudaStreamLegacy>>>(
-        (const float*)weights.gpu_data, (unsigned short*)result.gpu_data, weights.w, bf16);
-    if (convolution_check_launch() != 0)
-        return -1;
-    packed = result;
-    return 0;
-}
-
 struct ConvolutionGeometry16
 {
     int w, h, d, outw, outh, n, k, outch;
@@ -1173,8 +1150,9 @@ struct ConvolutionGeometry16
     float pad, param0, param1;
 };
 
-static __device__ __forceinline__ unsigned short sample16(const unsigned short* input, int pos, int k,
-                                                          const ConvolutionGeometry16& g, unsigned short pad)
+template<typename T>
+static __device__ __forceinline__ T convolution_sample(const T* input, int pos, int k,
+                                                       const ConvolutionGeometry16& g, T pad)
 {
     const int x = pos % g.outw * g.sw - g.left + k % g.kw * g.dw;
     const int y = pos / g.outw % g.outh * g.sh - g.top + k / g.kw % g.kh * g.dh;
@@ -1192,7 +1170,33 @@ static __global__ void convolution_im2col16_kernel(const unsigned short* in, uns
         return;
     const unsigned short pad = pack16(g.pad, bf16);
     for (int k = blockIdx.y; k < g.k; k += gridDim.y)
-        cols[(size_t)k * count + pos] = sample16(in, start + pos, k, g, pad);
+        cols[(size_t)k * count + pos] = convolution_sample(in, start + pos, k, g, pad);
+}
+
+// Each lane gathers a whole filter row. Reuse the output coordinates
+// across its taps and keep adjacent positions contiguous for GEMM.
+template<int KW>
+static __global__ void convolution_gather_rows16_kernel(const unsigned short* in, unsigned short* cols,
+                                                         ConvolutionGeometry16 g, bool bf16, int start, int count)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= count)
+        return;
+    const int row = blockIdx.y;
+    const int ic = row / g.kh;
+    const int ky = row - ic * g.kh;
+    const int oy = (start + pos) / g.outw;
+    const int y = oy * g.sh - g.top + ky * g.dh;
+    const int x0 = (start + pos - oy * g.outw) * g.sw - g.left;
+    const unsigned short pad = pack16(g.pad, bf16);
+    const unsigned short* channel = in + (size_t)ic * g.input_step;
+#pragma unroll
+    for (int kx = 0; kx < KW; kx++)
+    {
+        const int x = x0 + kx * g.dw;
+        const bool valid = (unsigned)y < (unsigned)g.h && (unsigned)x < (unsigned)g.w;
+        cols[(size_t)(row * KW + kx) * count + pos] = valid ? channel[(size_t)y * g.w + x] : pad;
+    }
 }
 
 static __global__ void convolution_finish16_kernel(const float* sums, const float* bias, unsigned short* out, ConvolutionGeometry16 g, bool bf16, int start, int count)
@@ -1207,8 +1211,8 @@ static __global__ void convolution_finish16_kernel(const float* sums, const floa
     }
 }
 
-template<bool BF16, bool HalfProduct>
-static __global__ void convolution_direct16_kernel(const unsigned short* in, const void* weights, const void* bias, unsigned short* out,
+template<bool BF16, bool HalfProduct, bool FloatIO = false>
+static __global__ void convolution_direct16_kernel(const void* in, const void* weights, const void* bias, void* out,
                                 ConvolutionGeometry16 g, bool weight_fp32, bool bias_fp32)
 {
     const int pos = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1225,7 +1229,8 @@ static __global__ void convolution_direct16_kernel(const unsigned short* in, con
         }
         for (int k = 0; k < g.k; k++)
         {
-            const float a = unpack16(sample16(in, pos, k, g, pad), BF16);
+            const float a = FloatIO ? convolution_sample((const float*)in, pos, k, g, g.pad)
+                                    : unpack16(convolution_sample((const unsigned short*)in, pos, k, g, pad), BF16);
             const size_t i = (size_t)oc * g.weight_step + k;
             const float b = weight_fp32 ? ((const float*)weights)[i] : unpack16(((const unsigned short*)weights)[i], BF16);
             if (HalfProduct)
@@ -1233,12 +1238,17 @@ static __global__ void convolution_direct16_kernel(const unsigned short* in, con
             else
                 sum = fmaf(a, b, sum);
         }
-        out[(size_t)oc * g.output_step + pos] = pack16(convolution_cuda_activation(sum, g.activation, g.param0, g.param1), BF16);
+        const float value = convolution_cuda_activation(sum, g.activation, g.param0, g.param1);
+        const size_t index = (size_t)oc * g.output_step + pos;
+        if (FloatIO)
+            ((float*)out)[index] = value;
+        else
+            ((unsigned short*)out)[index] = pack16(value, BF16);
     }
 }
 
 static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
-                     const ConvolutionGeometry16& g, cublasHandle_t handle, CudaMat& columns, CudaMat& sums, const Option& opt)
+                     const ConvolutionGeometry16& g, cublasHandle_t handle, CudaMat& workspace, const Option& opt)
 {
     const bool bf16 = opt.use_bf16_storage;
     const bool half_arithmetic = !bf16 && opt.use_fp16_arithmetic;
@@ -1246,22 +1256,38 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
     unsigned short* out = (unsigned short*)output.gpu_data;
     const dim3 grid((g.n - 1) / 128 + 1, g.outch < 65535 ? g.outch : 65535);
     // Small convolutions and dynamic filters can fuse bias and activation in one launch.
-    if (handle && (size_t)g.n * g.k * g.outch >= 128 * 1024)
+    if (handle && input.elemsize == 2u && weights.elemsize == 2u && (size_t)g.n * g.k * g.outch >= 128 * 1024)
     {
         const bool pointwise = g.kw * g.kh * g.kd == 1 && g.sw == 1 && g.sh == 1 && g.sd == 1 &&
                                !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
         // Bound im2col and accumulation scratch for long audio clips and video volumes.
         const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
-        const size_t capacity = (2u * 1024 * 1024) / bytes_per_position;
+        // Use a single temporary allocation on the legacy stream. A pooled
+        // workspace can fit a larger tile without retaining memory per layer.
+        const size_t budget = (opt.workspace_cudaallocator ? 8u : 2u) * 1024 * 1024;
+        const size_t capacity = budget / bytes_per_position;
         int tile = g.n;
         if (capacity < (size_t)tile)
             tile = capacity >= 128 ? (int)(capacity / 128 * 128) : capacity ? (int)capacity : 1;
-        if (!pointwise && (columns.empty() || columns.w < g.k * tile))
-            columns.create(g.k * tile, (size_t)2u);
-        if (sums.empty() || sums.w < tile * g.outch)
-            sums.create(tile * g.outch, sizeof(float));
-        if ((!pointwise && columns.empty()) || sums.empty())
+        const size_t column_bytes = pointwise ? 0u : alignSize((size_t)g.k * tile * 2u, 256);
+        const size_t bytes = column_bytes + (size_t)tile * g.outch * sizeof(float);
+        if (bytes / sizeof(float) > INT_MAX)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  workspace size overflow");
             return -100;
+        }
+        CudaMat local_workspace;
+        CudaMat& scratch = opt.workspace_cudaallocator ? local_workspace : workspace;
+        if (scratch.empty() || scratch.alloc_bytes < bytes)
+            scratch.create((int)(bytes / sizeof(float)), sizeof(float), opt.workspace_cudaallocator);
+        if (scratch.empty())
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  workspace allocation failed");
+            return -100;
+        }
+        unsigned short* columns = (unsigned short*)scratch.gpu_data;
+        float* sums = (float*)((unsigned char*)scratch.gpu_data + column_bytes);
+        const bool gather_rows = g.d == 1 && (g.kw == 3 || g.kw == 7) && g.k / g.kw <= 65535;
         const float alpha = 1.f, beta = 0.f;
         const cudaDataType_t dtype = bf16 ? CUDA_R_16BF : CUDA_R_16F;
         const cublasComputeType_t compute = half_arithmetic || bf16 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
@@ -1271,14 +1297,39 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
             const dim3 blocks((count - 1) / 128 + 1, grid.y);
             if (!pointwise)
             {
-                const dim3 gather(blocks.x, g.k < 65535 ? g.k : 65535);
-                convolution_im2col16_kernel<<<gather, 128, 0, cudaStreamLegacy>>>(in, (unsigned short*)columns.gpu_data, g, bf16, start, count);
+                const dim3 gather(blocks.x, gather_rows ? g.k / g.kw : g.k < 65535 ? g.k : 65535);
+                if (gather_rows && g.kw == 3)
+                    convolution_gather_rows16_kernel<3><<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
+                else if (gather_rows)
+                    convolution_gather_rows16_kernel<7><<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
+                else
+                    convolution_im2col16_kernel<<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
                 if (convolution_check_launch() != 0)
                     return -1;
             }
-            const cublasStatus_t status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, g.outch, g.k,
-                    &alpha, pointwise ? in + start : columns.gpu_data, dtype, pointwise ? g.input_step : count,
-                    weights.gpu_data, dtype, g.weight_step, &beta, sums.gpu_data, CUDA_R_32F, count, compute, CUBLAS_GEMM_DEFAULT);
+            const unsigned short* patches = pointwise ? in + start : columns;
+            const int patch_stride = pointwise ? g.input_step : count;
+            // Long dot products with a partial spatial tile can leave the
+            // pedantic FP32 GEMM underoccupied. Independent channel groups
+            // share the patch matrix and write disjoint FP32 output rows.
+            const int group = 64;
+            const bool group_channels = compute == CUBLAS_COMPUTE_32F_PEDANTIC && g.k >= 1024 &&
+                                        count >= 512 && count % 128 != 0 && g.outch > group && g.outch % group == 0;
+            cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
+            if (group_channels)
+            {
+                status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, group, g.k,
+                        &alpha, patches, dtype, patch_stride, 0,
+                        weights.gpu_data, dtype, g.weight_step, (long long)group * g.weight_step,
+                        &beta, sums, CUDA_R_32F, count, (long long)group * count,
+                        g.outch / group, compute, CUBLAS_GEMM_DEFAULT);
+            }
+            if (status == CUBLAS_STATUS_ARCH_MISMATCH || status == CUBLAS_STATUS_NOT_SUPPORTED)
+            {
+                status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, g.outch, g.k,
+                        &alpha, patches, dtype, patch_stride, weights.gpu_data, dtype, g.weight_step,
+                        &beta, sums, CUDA_R_32F, count, compute, CUBLAS_GEMM_DEFAULT);
+            }
             if (status == CUBLAS_STATUS_ARCH_MISMATCH || status == CUBLAS_STATUS_NOT_SUPPORTED)
                 break;
             if (status != CUBLAS_STATUS_SUCCESS)
@@ -1286,7 +1337,7 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
                 NCNN_LOGE("  *  CUDA Convolution forward failed  cublasGemmEx status=%d", (int)status);
                 return -1;
             }
-            convolution_finish16_kernel<<<blocks, 128, 0, cudaStreamLegacy>>>((const float*)sums.gpu_data, (const float*)bias.gpu_data,
+            convolution_finish16_kernel<<<blocks, 128, 0, cudaStreamLegacy>>>(sums, (const float*)bias.gpu_data,
                                                          out, g, bf16, start, count);
             if (convolution_check_launch() != 0)
                 return -1;
@@ -1295,7 +1346,16 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
                 return 0;
         }
     }
-    if (bf16)
+    if (input.elemsize == 4u)
+    {
+        // Keep FP32 input and output precision when the filter or dynamic
+        // bias alone is stored in FP16/BF16.
+        if (bf16)
+            convolution_direct16_kernel<true, false, true><<<grid, 128, 0, cudaStreamLegacy>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
+        else
+            convolution_direct16_kernel<false, false, true><<<grid, 128, 0, cudaStreamLegacy>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
+    }
+    else if (bf16)
         convolution_direct16_kernel<true, false><<<grid, 128, 0, cudaStreamLegacy>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
     else if (half_arithmetic)
         convolution_direct16_kernel<false, true><<<grid, 128, 0, cudaStreamLegacy>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
@@ -1307,7 +1367,7 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
 int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& model, const CudaMat& bias, CudaMat& out, const Option& opt) const
 {
     if (in.empty() || model.empty() || (!opt.use_bf16_storage && !opt.use_fp16_storage) || in.dims < 1 || in.dims > 4 ||
-        (model.elemsize != 4u && !(dynamic_weight && model.elemsize == 2u)) ||
+        (in.elemsize != 2u && in.elemsize != 4u) || (model.elemsize != 4u && model.elemsize != 2u) ||
         (bias_term && (bias.empty() || (bias.elemsize != 4u && bias.elemsize != 2u))))
         return -1;
     const int kw = dynamic_weight ? model.w : kernel_w;
@@ -1331,14 +1391,15 @@ int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& m
         return -1;
     const int dims = vector ? 1 : in.dims == 4 ? 4 : 3;
     if (out.empty() || out.dims != dims || out.w != (vector ? oc : ow) || out.h != oh || out.c != (vector ? 1 : oc) ||
-        out.d != in.d || out.elemsize != 2u || out.allocator != opt.blob_cudaallocator || NCNN_XADD(out.refcount, 0) != 1)
+        out.d != in.d || out.elemsize != in.elemsize || out.allocator != opt.blob_cudaallocator ||
+        !out.refcount || NCNN_XADD(out.refcount, 0) != 1)
     {
         if (vector)
-            out.create(oc, (size_t)2u, opt.blob_cudaallocator);
+            out.create(oc, in.elemsize, opt.blob_cudaallocator);
         else if (dims == 4)
-            out.create(ow, oh, in.d, oc, (size_t)2u, opt.blob_cudaallocator);
+            out.create(ow, oh, in.d, oc, in.elemsize, opt.blob_cudaallocator);
         else
-            out.create(ow, oh, oc, (size_t)2u, opt.blob_cudaallocator);
+            out.create(ow, oh, oc, in.elemsize, opt.blob_cudaallocator);
     }
     if (out.empty())
         return -100;
@@ -1349,10 +1410,8 @@ int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& m
         activation_params.w > 0 ? activation_params[0] : 0.f, activation_params.w > 1 ? activation_params[1] : 0.f};
     MutexLockGuard guard(forward_mutex);
     if (dynamic_weight)
-        return execute16(in, model, bias, out, g, 0, columns16, sums16, opt);
-    CudaMat& packed = opt.use_bf16_storage ? weight_bf16 : weight_fp16;
-    const int ret = prepare_weights16(model, packed, opt.use_bf16_storage);
-    return ret ? ret : execute16(in, packed, bias, out, g, (cublasHandle_t)cublas_handle, columns16, sums16, opt);
+        return execute16(in, model, bias, out, g, 0, workspace16, opt);
+    return execute16(in, model, bias, out, g, (cublasHandle_t)cublas_handle, workspace16, opt);
 }
 
 int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, const Option& opt) const
@@ -1364,7 +1423,7 @@ int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& input
     }
     const CudaMat& in = inputs[0];
     const CudaMat& weights = inputs[1];
-    if (in.elemsize == 2u && !int8_scale_term)
+    if (!int8_scale_term && (in.elemsize == 2u || weights.elemsize == 2u || (bias_term && inputs[2].elemsize == 2u)))
         return convolution_cuda_16bit(in, weights, bias_term ? inputs[2] : CudaMat(), output, opt);
     if (in.empty() || weights.empty() || in.dims > 3 || in.elemsize != sizeof(float) || weights.elemsize != sizeof(float)
             || weights.d != in.c || dilation_w <= 0 || dilation_h <= 0 || stride_w <= 0 || stride_h <= 0)
