@@ -15,6 +15,8 @@ namespace ncnn {
     void* convolution3d_cuda_create_cublas_handle();
     void convolution3d_cuda_destroy_cublas_handle(void* handle);
 
+    int convolution3d_cuda_upload_weights16(const Mat& weights, CudaMat& packed, bool bf16);
+
     int convolution3d_cuda(
         const CudaMat& input_blob,
         const CudaMat& weight_blob,
@@ -53,16 +55,29 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
+        int create_pipeline(const Option& opt) override;
         int upload_model(const Option& opt) override;
 
         using Convolution3D::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
 
     private:
+        enum Storage
+        {
+            Unprepared,
+            WeightFP32,
+            WeightFP16,
+            WeightBF16
+        };
+
+        static Storage pipeline_storage(const Option& opt);
+        int prepare_weights(Storage storage) const;
         int convolution3d_cuda_16bit(const CudaMat& in, CudaMat& out, const Option& opt) const;
-        CudaMat weight_blob;
+
+        mutable Storage weight_storage;
+        mutable CudaMat weight_blob;
         CudaMat bias_blob;
-        mutable CudaMat weight_fp16, weight_bf16, columns16, sums16;
+        mutable CudaMat columns16;
         mutable CudaMat workspace_blob;
         mutable CudaMat weight_winograd_blob;
         mutable std::mutex submission_mutex;
