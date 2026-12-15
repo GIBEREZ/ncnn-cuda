@@ -28,6 +28,7 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
+        int create_pipeline(const Option& opt) override;
         int upload_model(const Option& opt) override;
 
         using Deconvolution::forward;
@@ -35,7 +36,9 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        int prepare_model16(bool bf16) const;
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
+        static Storage pipeline_storage(const Option& opt);
+        int prepare_model(Storage storage) const;
         int deconvolution_cuda(
             const CudaMat& input_blob,
             const CudaMat& weight_blob,
@@ -47,10 +50,9 @@ namespace ncnn {
 
     private:
         mutable std::mutex weight_mutex;
-        mutable CudaMat weight16[2];
-        mutable CudaMat bias16[2];
-        CudaMat weight_blob;
-        CudaMat bias_blob;
+        mutable Storage weight_storage;
+        mutable CudaMat weight_blob;
+        mutable CudaMat bias_blob;
         mutable CudaMat col_blob;
         void* cublas_handle;
     };
