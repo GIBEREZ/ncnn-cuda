@@ -5,10 +5,13 @@
 
 #if NCNN_CUDA
 
+#include <string.h>
+
 namespace ncnn {
 
     ConvolutionDepthWise_cuda::ConvolutionDepthWise_cuda()
     {
+        weight_storage = Unprepared;
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
@@ -28,6 +31,11 @@ namespace ncnn {
 
     int ConvolutionDepthWise_cuda::load_model(const ModelBin& mb)
     {
+        weight_blob.release();
+        bias_blob.release();
+        descale_blob.release();
+        weight_storage = Unprepared;
+
         int ret = ConvolutionDepthWise::load_model(mb);
         if (ret != 0 || dynamic_weight)
             return ret;
@@ -52,23 +60,39 @@ namespace ncnn {
         }
         else
 #endif // NCNN_INT8
-            if (weight_data.elemsize != sizeof(float))
+            if (weight_data.elemsize != sizeof(float) && weight_data.elemsize != 2u)
                 return -1;
 
         // A ModelBin view can end at the serialized array boundary.
         Mat weights = weight_data.dims == 1 ? weight_data : weight_data.reshape(weight_data_size);
-        if (weights.empty() || weights.w != weight_data_size)
+        if (weights.empty() || weights.w != weight_data_size || weights.elempack != 1 || weights.n != 1)
             return -100;
         weights.cstep = weights.w;
-        weight_fp16.release();
-        weight_bf16.release();
-        weight_blob = CudaMat(weights);
-        if (weight_blob.empty())
-            return -100;
+        if (int8_scale_term)
+        {
+            weight_blob = CudaMat(weights);
+            if (weight_blob.empty())
+                return -100;
+            weight_data.release();
+        }
+        else
+        {
+            // load_model has no precision options. Keep an owned vector until
+            // create_pipeline, including for short-lived external model views.
+            if (!weights.refcount)
+            {
+                Mat copy(weights.w, weights.elemsize);
+                if (copy.empty())
+                    return -100;
+                memcpy(copy.data, weights.data, (size_t)weights.w * weights.elemsize);
+                weights = copy;
+            }
+            weight_data = weights;
+        }
 
         if (bias_term)
         {
-            if (bias_data.elemsize != sizeof(float))
+            if (bias_data.elemsize != sizeof(float) || bias_data.elempack != 1 || bias_data.n != 1)
                 return -1;
 
             Mat bias = bias_data.dims == 1 ? bias_data : bias_data.reshape(num_output);
@@ -78,15 +102,62 @@ namespace ncnn {
             bias_blob = CudaMat(bias);
             if (bias_blob.empty())
                 return -100;
+            bias_data.release();
         }
-        else
-            bias_blob.release();
 
         return 0;
     }
 
-    int ConvolutionDepthWise_cuda::upload_model(const Option& /*opt*/)
+    ConvolutionDepthWise_cuda::Storage ConvolutionDepthWise_cuda::pipeline_storage(const Option& opt)
     {
+        if (opt.use_bf16_storage)
+            return WeightBF16;
+
+        // FP16 options default to true. Only explicit pack1 selects FP16
+        // filters at pipeline creation, as for Gemm_cuda.
+        if (opt.use_fp16_storage && !opt.use_fp16_packed && !opt.use_packing_layout)
+            return WeightFP16;
+        return WeightFP32;
+    }
+
+    int ConvolutionDepthWise_cuda::prepare_weights(Storage storage) const
+    {
+        if (storage == weight_storage)
+            return 0;
+        if (weight_data.empty() || (weight_data.elemsize == 2u && (storage == WeightFP32 || weight_storage != Unprepared)))
+        {
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  incompatible weight storage, reload the model");
+            return -1;
+        }
+
+        CudaMat weights;
+        if (storage != WeightFP32 && weight_data.elemsize == sizeof(float))
+        {
+            const int ret = convolutiondepthwise_prepare_weights16(weight_data, weights, storage == WeightBF16);
+            if (ret != 0)
+                return ret;
+        }
+        else
+        {
+            weights = CudaMat(weight_data);
+            if (weights.empty())
+                return -100;
+        }
+
+        weight_blob = weights;
+        weight_storage = storage;
+        return 0;
+    }
+
+    int ConvolutionDepthWise_cuda::create_pipeline(const Option& opt)
+    {
+        if (dynamic_weight || int8_scale_term)
+            return 0;
+
+        const int ret = prepare_weights(pipeline_storage(opt));
+        if (ret != 0)
+            return ret;
+        weight_data.release();
         return 0;
     }
 
@@ -117,25 +188,48 @@ namespace ncnn {
             return -1;
         }
 
-        if (input_blob.elemsize != 2u || int8_scale_term || (!opt.use_fp16_storage && !opt.use_bf16_storage))
+        if (input_blob.elemsize == 2u && !opt.use_fp16_storage && !opt.use_bf16_storage)
         {
-            const int ret = convolutiondepthwise_cuda(*this, input_blob, weight_blob, bias_blob, descale_blob, output_blob, opt);
-            return finish_convolutiondepthwise(ret, output_blob);
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  missing 16-bit input storage option");
+            return -1;
         }
 
-        CudaMat weights;
+        // Direct calls may omit create_pipeline. Hold a snapshot so another
+        // caller can change the cached format without replacing our weights.
+        CudaMat direct_weights;
+        const bool direct = !weight_data.empty() && !int8_scale_term;
+        Storage storage;
+        if (direct)
         {
             MutexLockGuard guard(weight_mutex);
-            CudaMat& packed = opt.use_bf16_storage ? weight_bf16 : weight_fp16;
-            const int ret = convolutiondepthwise_prepare_weights16(weight_blob, packed, opt.use_bf16_storage);
-            if (ret)
+            storage = pipeline_storage(opt);
+            const int ret = prepare_weights(storage);
+            if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  preparing 16-bit weights ret=%d", ret);
+                NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  prepare_weights returned %d", ret);
                 return ret;
             }
-            weights = packed;
+            direct_weights = weight_blob;
         }
-        const int ret = convolutiondepthwise_cuda(*this, input_blob, weights, bias_blob, descale_blob, output_blob, opt);
+        else
+        {
+            storage = weight_storage;
+        }
+
+        const CudaMat& weights = direct ? direct_weights : weight_blob;
+        Option execution = opt;
+        if (storage == WeightFP16 || storage == WeightBF16)
+        {
+            if (input_blob.elemsize == 2u && opt.use_bf16_storage != (storage == WeightBF16))
+            {
+                NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  mismatched 16-bit input and filter types");
+                return -1;
+            }
+            // Net may pass the global options after creating a masked pipeline.
+            execution.use_bf16_storage = storage == WeightBF16;
+            execution.use_fp16_storage = storage == WeightFP16;
+        }
+        const int ret = convolutiondepthwise_cuda(*this, input_blob, weights, bias_blob, descale_blob, output_blob, execution);
         return finish_convolutiondepthwise(ret, output_blob);
     }
 

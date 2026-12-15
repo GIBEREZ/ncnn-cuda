@@ -58,30 +58,27 @@ static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
     return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
 }
 
-static __global__ void convolutiondepthwise_pack_weights16_kernel(const float* weights, unsigned short* packed, int count, bool bf16)
+int convolutiondepthwise_prepare_weights16(const Mat& weights, CudaMat& packed, bool bf16)
 {
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < (size_t)count)
-        packed[i] = pack16(weights[i], bf16);
-}
-
-int convolutiondepthwise_prepare_weights16(const CudaMat& weights, CudaMat& packed, bool bf16)
-{
-    if (!packed.empty())
-        return 0;
-    CudaMat result;
-    result.create(weights.w, (size_t)2u);
-    if (result.empty())
-        return -100;
-    convolutiondepthwise_pack_weights16_kernel<<<(weights.w - 1) / 256 + 1, 256, 0, cudaStreamLegacy>>>(
-        (const float*)weights.gpu_data, (unsigned short*)result.gpu_data, weights.w, bf16);
-    const cudaError_t launch_error = cudaGetLastError();
-    if (launch_error != cudaSuccess)
+    // Convert only the logical vector. The host FP16 intrinsic matches the
+    // previous device rounding and preserves ModelBin's expanded subnormals.
+    Mat staging(weights.w, (size_t)2u);
+    if (staging.empty())
     {
-        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  weight packing launch failed  %s", cudaGetErrorString(launch_error));
-        return -1;
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  weight conversion allocation failed");
+        return -100;
     }
-    packed = result;
+    const float* source = weights;
+    unsigned short* dest = staging;
+    for (int i = 0; i < weights.w; i++)
+        dest[i] = bf16 ? float32_to_bfloat16(source[i]) : __half_as_ushort(__float2half_rn(source[i]));
+
+    packed = CudaMat(staging);
+    if (packed.empty())
+    {
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  16-bit weight upload failed");
+        return -100;
+    }
     return 0;
 }
 
@@ -95,9 +92,9 @@ struct Depthwise16Params
     bool weight_float, bias_float;
 };
 
-template<bool BF16, bool HalfProduct>
-static __global__ void convolutiondepthwise_depthwise16_kernel(const unsigned short* input, const void* weights, const void* bias,
-                                  unsigned short* output, int outch, Depthwise16Params p)
+template<bool BF16, bool HalfProduct, typename T>
+static __global__ void convolutiondepthwise_depthwise16_kernel(const T* input, const void* weights, const void* bias,
+                                                              T* output, int outch, Depthwise16Params p)
 {
     const int pos = blockIdx.x * blockDim.x + threadIdx.x;
     if (pos >= p.outw * p.outh)
@@ -115,7 +112,7 @@ static __global__ void convolutiondepthwise_depthwise16_kernel(const unsigned sh
         const int group = oc / p.outch_per_group;
         for (int ic = 0; ic < p.inch_per_group; ic++)
         {
-            const unsigned short* plane = input + (group * p.inch_per_group + ic) * p.in_step;
+            const T* plane = input + (group * p.inch_per_group + ic) * p.in_step;
             size_t k = oc * p.weight_step + (size_t)ic * p.kw * p.kh;
             for (int ky = 0; ky < p.kh; ky++)
             {
@@ -123,8 +120,15 @@ static __global__ void convolutiondepthwise_depthwise16_kernel(const unsigned sh
                 for (int kx = 0; kx < p.kw; kx++, k++)
                 {
                     const int ix = x0 + kx * p.dw;
-                    const float a = (unsigned)iy < (unsigned)p.inh && (unsigned)ix < (unsigned)p.inw
-                                    ? unpack16(plane[(size_t)iy * p.inw + ix], BF16) : p.pad;
+                    float a = p.pad;
+                    if ((unsigned)iy < (unsigned)p.inh && (unsigned)ix < (unsigned)p.inw)
+                    {
+                        const T value = plane[(size_t)iy * p.inw + ix];
+                        if constexpr (sizeof(T) == sizeof(float))
+                            a = value;
+                        else
+                            a = unpack16(value, BF16);
+                    }
                     const float b = p.weight_float ? ((const float*)weights)[k] : unpack16(((const unsigned short*)weights)[k], BF16);
                     if (HalfProduct)
                         sum += __half2float(__hmul(__float2half_rn(a), __float2half_rn(b)));
@@ -133,7 +137,11 @@ static __global__ void convolutiondepthwise_depthwise16_kernel(const unsigned sh
                 }
             }
         }
-        output[oc * p.out_step + pos] = pack16(convolutiondepthwise_activation(sum, p.activation, p.param0, p.param1), BF16);
+        const float value = convolutiondepthwise_activation(sum, p.activation, p.param0, p.param1);
+        if constexpr (sizeof(T) == sizeof(float))
+            output[oc * p.out_step + pos] = value;
+        else
+            output[oc * p.out_step + pos] = pack16(value, BF16);
     }
 }
 
@@ -722,9 +730,9 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         return -1;
     }
     const bool low = !quantized && input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage);
-    const size_t expected_weights = quantized ? 1u : low ? 2u : sizeof(float);
-    if ((low && input_blob.dims > 3) || (!low && input_blob.elemsize != sizeof(float) && !(quantized && input_blob.elemsize == 1u))
-        || (weight_blob.elemsize != expected_weights && !(low && layer.dynamic_weight && weight_blob.elemsize == 4u))
+    const bool narrow_weights = !quantized && weight_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage);
+    if (((low || narrow_weights) && input_blob.dims > 3) || (!low && input_blob.elemsize != sizeof(float) && !(quantized && input_blob.elemsize == 1u))
+        || (!narrow_weights && weight_blob.elemsize != (quantized ? 1u : sizeof(float)))
         || (bias_term && bias_blob.elemsize != sizeof(float) && !(low && bias_blob.elemsize == 2u)))
     {
         NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  invalid input, weight or bias precision");
@@ -847,7 +855,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     }
     else
 #endif // NCNN_INT8
-    if (low)
+    if (low || narrow_weights)
     {
         const int block = 128;
         const dim3 grid((outw * outh - 1) / block + 1, output_channels < 65535 ? output_channels : 65535);
@@ -860,7 +868,16 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         };
         const unsigned short* in = (const unsigned short*)input_blob.gpu_data;
         unsigned short* out = (unsigned short*)output_blob.gpu_data;
-        if (opt.use_bf16_storage)
+        if (!low)
+        {
+            // FP32 activations keep their storage and FP32 arithmetic even
+            // when the pipeline owns a 16-bit filter.
+            if (opt.use_bf16_storage)
+                convolutiondepthwise_depthwise16_kernel<true, false><<<grid, block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+            else
+                convolutiondepthwise_depthwise16_kernel<false, false><<<grid, block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+        }
+        else if (opt.use_bf16_storage)
             convolutiondepthwise_depthwise16_kernel<true, false><<<grid, block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
         else if (opt.use_fp16_arithmetic)
             convolutiondepthwise_depthwise16_kernel<false, true><<<grid, block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
