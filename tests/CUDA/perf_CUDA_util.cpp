@@ -90,6 +90,11 @@ bool native_quantization(std::string_view layer)
     return named(layer, {"Quantize", "Dequantize", "Requantize"});
 }
 
+bool gemm_w8a8(std::string_view layer, const ParamDict& pd)
+{
+    return layer == "Gemm" && pd.get(18, 0) == 2;
+}
+
 bool matches(const Mat& m, const Mat& ref, const PerfCase& c)
 {
     if (!same_shape(m, ref))
@@ -262,6 +267,8 @@ PrecisionInfo cuda_precision(const PerfCase& c, const Option& opt, bool inplace)
     else if (output.elembits() != bits)
         storage += std::string(">") + activation_storage(output.elembits(), opt);
 
+    if (gemm_w8a8(layer, pd) && opt.use_int8_inference)
+        return {storage, "INT8", "INT32", "weights=INT8 scale_type=FP32 CPU_io=FP32"};
     if (int8_dot)
         return {storage, "INT8", "INT32", "weights=INT8 scale_type=FP32"};
 
@@ -365,10 +372,18 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
         p.opt.use_fp16_arithmetic = p.opt.use_fp16_storage;
         p.opt.use_cooperative_matrix = true;
     }
-    p.opt.use_int8_storage = c.precision == Precision::int8;
+    const bool w8a8 = gemm_w8a8(c.layer, c.params);
+    p.opt.use_int8_storage = c.precision == Precision::int8 || w8a8;
     p.opt.use_int8_inference = p.opt.use_int8_storage;
+    if (w8a8)
+    {
+        p.opt.use_int8_arithmetic = true;
+        p.opt.use_cooperative_matrix = true;
+    }
     if (p.op->load_param(c.params) != 0) return fail("CUDA load_param");
     if (!p.op->support_cuda) return skip("unsupported CUDA parameters");
+    if (w8a8 && (!p.op->support_int8_storage || (p.opt.use_fp16_storage && !p.op->support_fp16_storage) ||
+                 (p.opt.use_bf16_storage && !p.op->support_bf16_storage))) return skip("unsupported CUDA W8A8 storage");
     if (!p.prepare(c.weights) || p.op->upload_model(p.opt) != 0) return fail("CUDA model or pipeline");
 
     std::vector<CudaMat> uploaded;
@@ -376,6 +391,8 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
     {
         uploaded.emplace_back(input);
         if (uploaded.back().empty()) return fail("CUDA input upload");
+        if (w8a8 && uploaded.size() == 1 && (input.elempack != 1 || uploaded.back().elemsize != (c.precision == Precision::fp32 ? 4u : 2u)))
+            return fail("CUDA W8A8 activation storage");
     }
     const bool inplace = p.op->support_inplace && inputs.size() == reference.size() && !inputs.empty();
     Events events;
@@ -516,7 +533,7 @@ Timing measure_cpu(const PerfCase& c)
     p.opt.use_fp16_storage = c.precision == Precision::fp16;
     p.opt.use_bf16_storage = c.precision == Precision::bf16;
     p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer);
-    p.opt.use_int8_inference = p.opt.use_int8_storage;
+    p.opt.use_int8_inference = p.opt.use_int8_storage || gemm_w8a8(c.layer, c.params);
     if (!p.prepare(c.weights)) return fail("CPU model or pipeline");
     if (!supports_cpu_case(c, *p.op)) return skip("unsupported CPU pipeline storage");
     std::vector<Mat> output(c.reference.size());
@@ -558,6 +575,7 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
     const bool memory = std::string_view(layer) == "MemoryData";
     const bool narrow = precision == Precision::fp16 || precision == Precision::bf16;
     const std::string_view name(layer);
+    const bool w8a8 = gemm_w8a8(name, pd);
     PrecisionInfo info{requested_storage(name, precision, pd)};
 
     std::vector<Mat> inputs = prototypes, oracle_inputs = prototypes, weights = model;
@@ -572,18 +590,33 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
             oracle_inputs[i] = cast ? inputs[i] : decode(inputs[i], precision);
         }
     }
-    if (narrow && !quant && !memory)
+    // W8A8 takes an INT8 matrix followed by an optional FP32 bias and an FP32 scale.
+    if (narrow && !quant && !memory && !w8a8)
         for (auto& weight : weights)
             if (weight.elembits() == 32) weight = decode(encode(weight, precision), precision);
 
     std::vector<Mat> expected(count);
     Pipeline oracle{std::unique_ptr<Layer>(create_layer_cpu(layer)), fp32_options()};
+    if (w8a8) oracle.opt.use_int8_inference = true;
     const auto empty_mat = [](const Mat& m) { return m.empty(); };
-    const bool prepared = count > 0 && oracle.op && oracle.op->load_param(pd) == 0 &&
+    const bool has_gemm_bias = w8a8 && pd.get(6, 0) == 1 && pd.get(10, 0) != -1;
+    const bool valid_model = !w8a8 || (pd.get(4, 0) == 0 && pd.get(5, 0) == 1 &&
+        weights.size() == (has_gemm_bias ? 3u : 2u) && weights.front().elembits() == 8 &&
+        weights.back().elembits() == 32 && weights.back().w == 1 && (!has_gemm_bias || weights[1].elembits() == 32));
+    const bool prepared = valid_model && count > 0 && oracle.op && oracle.op->load_param(pd) == 0 &&
         std::none_of(inputs.begin(), inputs.end(), empty_mat) && std::none_of(oracle_inputs.begin(), oracle_inputs.end(), empty_mat) &&
         std::none_of(weights.begin(), weights.end(), empty_mat) && oracle.prepare(weights);
     Timing reference = prepared ? cpu_reference(oracle, oracle_inputs, expected, 0) : fail("CPU reference setup");
+    // The CPU INT8 Gemm consumes FP32 activations. Time the same rounded values used by the oracle.
+    Timing cpu_time = unmeasured();
+    if (w8a8 && reference.status == Status::passed)
+    {
+        std::fprintf(stderr, "CPU measurement (W8A8 with decoded FP32 activations)\n");
+        const PerfCase check{layer, Precision::fp32, pd, weights, oracle_inputs, expected};
+        cpu_time = measure_cpu(check);
+    }
     const bool convert_output = !cast && precision != Precision::fp32 && !(memory && precision == Precision::int8) &&
+                                !(w8a8 && pd.get(13, 0) == 1) &&
                                 (!quant || (name == "Dequantize" && narrow));
     if (reference.status == Status::passed && convert_output)
     {
@@ -598,8 +631,11 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
     }
 
     const PerfCase c{layer, precision, pd, weights, inputs, expected};
-    std::fprintf(stderr, "CPU measurement\n");
-    const Timing cpu_time = measure_cpu(c);
+    if (!w8a8)
+    {
+        std::fprintf(stderr, "CPU measurement\n");
+        cpu_time = measure_cpu(c);
+    }
     bool same_device = false;
 #if NCNN_VULKAN
     int device;
@@ -677,7 +713,14 @@ Timing measure_vk(const PerfCase& c, const char* cuda_uuid, bool& same_device)
         p.opt.use_fp16_arithmetic = p.opt.use_fp16_storage && device->info.support_fp16_arithmetic();
         p.opt.use_cooperative_matrix = device->info.support_cooperative_matrix();
     }
-    p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer);
+    const bool w8a8 = gemm_w8a8(c.layer, pd);
+    p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer) || w8a8;
+    if (w8a8)
+    {
+        p.opt.use_int8_inference = true;
+        p.opt.use_int8_arithmetic = device->info.support_int8_arithmetic();
+        p.opt.use_cooperative_matrix = device->info.support_int8_cooperative_matrix();
+    }
     if ((p.opt.use_fp16_storage && !device->info.support_fp16_storage()) ||
         (p.opt.use_bf16_storage && !device->info.support_bf16_storage()) ||
         (p.opt.use_int8_storage && !device->info.support_int8_storage())) return skip("unsupported Vulkan device storage");
