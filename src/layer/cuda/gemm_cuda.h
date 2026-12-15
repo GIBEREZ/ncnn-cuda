@@ -20,16 +20,22 @@ namespace ncnn {
         Gemm_cuda();
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
+        int create_pipeline(const Option& opt) override;
 
         using Layer::forward;
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
+        static Storage pipeline_storage(const Option& opt);
+        int prepare_weights(Storage storage) const;
         int run(const CudaMat* inputs, size_t input_count, CudaMat& output, const Option& opt) const;
 
-        CudaMat model_A;
-        CudaMat model_B;
+        mutable Mutex weight_mutex;
+        mutable Storage weight_storage;
+        mutable CudaMat model_A;
+        mutable CudaMat model_B;
         CudaMat model_C;
     };
 

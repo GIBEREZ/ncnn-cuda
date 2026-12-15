@@ -7,11 +7,14 @@
 
 #include <cuda_runtime_api.h>
 #include <limits.h>
+#include <math.h>
+#include <string.h>
 
 namespace ncnn {
 
     Gemm_cuda::Gemm_cuda()
     {
+        weight_storage = Unprepared;
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
@@ -43,58 +46,171 @@ namespace ncnn {
         return 0;
     }
 
-    static int gemm_cuda_upload(const Mat& host, CudaMat& device, const char* operand)
+    static int gemm_cuda_keep_matrix(Mat& host, const char* operand)
     {
-        if (host.empty() || host.elemsize != sizeof(float) || host.elempack != 1)
+        if (host.empty() || host.dims != 2 || host.n != 1 || host.elempack != 1 || (host.elemsize != 4u && host.elemsize != 2u))
         {
-            NCNN_LOGE("  *  CUDA Gemm load_model failed: expected FP32 weights for %s", operand);
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid pack1 matrix %s", operand);
             return -1;
         }
 
-        device.create_like(host);
+        // A ModelBin view can expire before create_pipeline or a direct
+        // forward. Copy only the valid elements, without trailing padding.
+        if (!host.refcount)
+        {
+            Mat copy(host.w, host.h, host.elemsize);
+            if (copy.empty())
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  %s host allocation failed", operand);
+                return -100;
+            }
+            memcpy(copy.data, host.data, (size_t)host.w * host.h * host.elemsize);
+            host = copy;
+        }
+        return 0;
+    }
+
+    static unsigned short gemm_cuda_fp16_weight(float value)
+    {
+        // ModelBin expands FP16 weights to FP32. The scalar NCNN encoder
+        // flushes subnormals, so restore this range in units of 2^-24.
+        const float magnitude = fabsf(value);
+        if (magnitude > 0.f && magnitude < 1.f / 16384.f)
+            return (value < 0.f ? 0x8000u : 0u) | (unsigned short)(magnitude * 16777216.f + 0.5f);
+
+        return float32_to_float16(value);
+    }
+
+    static int gemm_cuda_upload(const Mat& host, CudaMat& device, const char* operand, bool narrow, bool bf16)
+    {
+        if (host.empty() || host.elempack != 1 || (!narrow && host.elemsize != 4u))
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  missing or incompatible %s storage", operand);
+            return -1;
+        }
+
+        const size_t count = (size_t)host.w * host.h;
+        const bool convert = narrow && host.elemsize == 4u;
+        if (convert)
+            device.create(host.w, host.h, (size_t)2u);
+        else
+            device.create_like(host);
         if (device.empty())
         {
-            NCNN_LOGE("  *  CUDA Gemm load_model failed: %s allocation failed", operand);
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  %s allocation failed", operand);
             return -100;
         }
 
-        // ModelBin can return a view into the model file with no trailing
-        // padding. Copy the matrix data up to its actual end.
-        const size_t bytes = (size_t)host.w * host.h * sizeof(float);
-        const cudaError_t status = cudaMemcpy(device.gpu_data, host.data, bytes, cudaMemcpyHostToDevice);
-        if (status != cudaSuccess)
+        // Bound host staging to 2 MiB. Only the final representation goes
+        // to the device, including for models decoded to FP32 by ModelBin.
+        const size_t chunk = convert && count > 1048576 ? 1048576 : count;
+        Mat staging;
+        if (convert)
         {
-            NCNN_LOGE("  *  CUDA Gemm load_model failed: copy %s: %s", operand, cudaGetErrorString(status));
-            return -1;
+            staging.create((int)chunk, (size_t)2u);
+            if (staging.empty())
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  %s staging allocation failed", operand);
+                return -100;
+            }
+        }
+        for (size_t offset = 0; offset < count; offset += chunk)
+        {
+            const size_t length = count - offset < chunk ? count - offset : chunk;
+            const void* source = host.data;
+            if (convert)
+            {
+                const float* src = (const float*)host.data + offset;
+                unsigned short* dst = staging;
+                for (size_t i = 0; i < length; i++)
+                    dst[i] = bf16 ? float32_to_bfloat16(src[i]) : gemm_cuda_fp16_weight(src[i]);
+                source = dst;
+            }
+
+            unsigned char* dest = (unsigned char*)device.gpu_data + offset * device.elemsize;
+            const cudaError_t status = cudaMemcpy(dest, source, length * device.elemsize, cudaMemcpyHostToDevice);
+            if (status != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  copy %s  %s", operand, cudaGetErrorString(status));
+                return -1;
+            }
         }
         return 0;
     }
 
     int Gemm_cuda::load_model(const ModelBin& mb)
     {
+        model_A.release();
+        model_B.release();
+        model_C.release();
+        weight_storage = Unprepared;
+
         int ret = Gemm::load_model(mb);
         if (ret != 0)
             return ret;
 
+        // load_model has no Option. Delay matrix upload until the layer's
+        // masked storage options are available. Bias always stays FP32.
+        if (constantA)
+            ret = gemm_cuda_keep_matrix(A_data, "A");
+        if (ret == 0 && constantB)
+            ret = gemm_cuda_keep_matrix(B_data, "B");
+        if (ret == 0 && constantC && constant_broadcast_type_C != -1)
+            ret = gemm_cuda_upload(C_data, model_C, "C", false, false);
+        C_data.release();
+        return ret;
+    }
+
+    Gemm_cuda::Storage Gemm_cuda::pipeline_storage(const Option& opt)
+    {
+        if (opt.use_bf16_storage)
+            return WeightBF16;
+
+        // Option enables FP16 storage by default and Net clears fp16_packed.
+        // Only opt into FP16 matrix storage for an explicit pack1 pipeline.
+        if (opt.use_fp16_storage && !opt.use_packing_layout && !opt.use_fp16_packed)
+            return WeightFP16;
+        return WeightFP32;
+    }
+
+    int Gemm_cuda::prepare_weights(Storage storage) const
+    {
+        if (storage == weight_storage)
+            return 0;
+        if (weight_storage != Unprepared && ((A_data.empty() && B_data.empty()) || A_data.elemsize == 2u || B_data.elemsize == 2u))
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  weight storage changed, reload the model");
+            return -1;
+        }
+
+        const bool narrow = storage != WeightFP32;
+        const bool bf16 = storage == WeightBF16;
         CudaMat A;
         CudaMat B;
-        CudaMat C;
+        int ret = 0;
         if (constantA)
-            ret = gemm_cuda_upload(A_data, A, "A");
+            ret = gemm_cuda_upload(A_data, A, "A", narrow, bf16);
         if (ret == 0 && constantB)
-            ret = gemm_cuda_upload(B_data, B, "B");
-        if (ret == 0 && constantC && constant_broadcast_type_C != -1)
-            ret = gemm_cuda_upload(C_data, C, "C");
-
-        A_data.release();
-        B_data.release();
-        C_data.release();
+            ret = gemm_cuda_upload(B_data, B, "B", narrow, bf16);
         if (ret != 0)
             return ret;
 
         model_A = A;
         model_B = B;
-        model_C = C;
+        weight_storage = storage;
+        return 0;
+    }
+
+    int Gemm_cuda::create_pipeline(const Option& opt)
+    {
+        if (!constantA && !constantB)
+            return 0;
+
+        const int ret = prepare_weights(pipeline_storage(opt));
+        if (ret != 0)
+            return ret;
+        A_data.release();
+        B_data.release();
         return 0;
     }
 
@@ -153,14 +269,46 @@ namespace ncnn {
             return -1;
         }
 
-        const CudaMat& A = constantA ? model_A : inputs[0];
-        const CudaMat& B = constantB ? model_B : inputs[!constantA];
-        // Stored model matrices stay FP32. Dynamic operands share the input precision.
         const bool has_dynamic = required_inputs || (!constantC && input_count == 1 && !inputs[0].empty());
-        const size_t elemsize = has_dynamic ? inputs[0].elemsize : sizeof(float);
-        if ((elemsize != 4u && (elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
-            || !gemm_cuda_valid_matrix(A, constantA ? 4u : elemsize)
-            || !gemm_cuda_valid_matrix(B, constantB ? 4u : elemsize))
+        const size_t input_size = has_dynamic ? inputs[0].elemsize : 0u;
+        if (has_dynamic && input_size != 4u && (input_size != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  invalid dynamic input storage");
+            return -1;
+        }
+
+        // Direct layer calls can omit create_pipeline. Cache the upload
+        // under a lock and retain a snapshot for concurrent forward calls.
+        CudaMat direct_A;
+        CudaMat direct_B;
+        const bool direct = !A_data.empty() || !B_data.empty();
+        Storage storage;
+        if (direct)
+        {
+            MutexLockGuard guard(weight_mutex);
+            storage = pipeline_storage(opt);
+            const int ret = prepare_weights(storage);
+            if (ret != 0)
+            {
+                NCNN_LOGE("  *  CUDA Gemm forward failed  prepare_weights returned %d", ret);
+                return ret;
+            }
+            direct_A = model_A;
+            direct_B = model_B;
+        }
+        else
+        {
+            storage = weight_storage;
+        }
+
+        const CudaMat& A = constantA ? (direct ? direct_A : model_A) : inputs[0];
+        const CudaMat& B = constantB ? (direct ? direct_B : model_B) : inputs[!constantA];
+        const bool narrow_weights = storage == WeightBF16 || storage == WeightFP16;
+        const size_t weight_size = narrow_weights ? 2u : 4u;
+        const size_t elemsize = has_dynamic ? input_size : weight_size;
+        if ((narrow_weights && input_size == 2u && opt.use_bf16_storage != (storage == WeightBF16))
+            || !gemm_cuda_valid_matrix(A, constantA ? weight_size : elemsize)
+            || !gemm_cuda_valid_matrix(B, constantB ? weight_size : elemsize))
         {
             NCNN_LOGE("  *  CUDA Gemm forward failed  empty matrices or incompatible input storage");
             return -1;
@@ -183,7 +331,9 @@ namespace ncnn {
                                                                                     : empty;
         const int broadcast = constantC ? constant_broadcast_type_C : C.empty() ? -1
                                                                                 : gemm_cuda_dynamic_broadcast(C, M, N);
-        if (broadcast >= 0 && (!gemm_cuda_valid_matrix(C, constantC ? 4u : elemsize) || (broadcast == 1 && C.w < M) || (broadcast == 2 && C.h < M) || (broadcast == 3 && (C.w != N || C.h < M)) || (broadcast == 4 && C.w < N)))
+        // A dynamic bias may stay FP32 even when the product uses 16-bit inputs.
+        const bool valid_bias = gemm_cuda_valid_matrix(C, 4u) || (!constantC && gemm_cuda_valid_matrix(C, elemsize));
+        if (broadcast >= 0 && (!valid_bias || (broadcast == 1 && C.w < M) || (broadcast == 2 && C.h < M) || (broadcast == 3 && (C.w != N || C.h < M)) || (broadcast == 4 && C.w < N)))
         {
             NCNN_LOGE("  *  CUDA Gemm forward failed  invalid C for broadcast=%d M=%d N=%d", broadcast, M, N);
             return -1;
@@ -216,10 +366,21 @@ namespace ncnn {
             return -100;
         }
 
+        // Net passes the global options to forward, even for masked layers.
+        // Never reinterpret a prepared matrix using a different 16-bit type.
+        Option execution = opt;
+        if (narrow_weights)
+        {
+            execution.use_bf16_storage = storage == WeightBF16;
+            execution.use_fp16_storage = storage == WeightFP16;
+        }
         const int ret = gemm_cuda(A, B, C, result, M, N, K, transA, transB, output_transpose,
-                                  broadcast, alpha, beta, opt);
+                                  broadcast, alpha, beta, execution);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  gemm_cuda returned %d", ret);
             return ret;
+        }
 
         output = result;
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",

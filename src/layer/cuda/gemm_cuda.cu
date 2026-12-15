@@ -286,9 +286,9 @@ namespace ncnn {
         const int total = M * N;
         if (total <= 4096 && K <= 64)
         {
-            const unsigned int threads = 128;
-            const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
-            gemm_small_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            const unsigned int threads_per_block = 128;
+            const unsigned int blocks_per_grid = ((unsigned int)total + threads_per_block - 1) / threads_per_block;
+            gemm_small_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
                 static_cast<const float*>(A.gpu_data), static_cast<const float*>(B.gpu_data),
                 static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data),
                 total, output.w, N, K, transA ? 1 : stride_A, transA ? stride_A : 1,
@@ -326,9 +326,9 @@ namespace ncnn {
 
         if (apply_epilogue)
         {
-            const unsigned int threads = 256;
-            const unsigned int blocks = ((unsigned int)total + threads - 1) / threads;
-            gemm_epilogue_kernel<<<blocks, threads, 0, cudaStreamLegacy>>>(
+            const unsigned int threads_per_block = 256;
+            const unsigned int blocks_per_grid = ((unsigned int)total + threads_per_block - 1) / threads_per_block;
+            gemm_epilogue_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
                 static_cast<const float*>(C.gpu_data), static_cast<float*>(output.gpu_data), total, output.w, N,
                 stride_out, trans_output, broadcast_type_C, alpha, beta);
             return gemm_cuda_check(cudaGetLastError(), "launch GEMM epilogue");
@@ -336,36 +336,26 @@ namespace ncnn {
         return 0;
     }
 
-    template<typename Src, typename Dst>
-    static __global__ void gemm_convert_kernel(const Src* src, Dst* dst, int count)
+    template<typename T>
+    static __global__ void gemm_expand_kernel(const T* A, const T* B, float* a, float* b, int count_A, int count_B)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < count)
-            dst[i] = (float)src[i];
+        if (i < count_A)
+            a[i] = (float)A[i];
+        if (i < count_B)
+            b[i] = (float)B[i];
     }
 
     template<typename T>
-    static int gemm_expand(const CudaMat& src, CudaMat& dst, CudaAllocator* allocator)
+    static __global__ void gemm_store_kernel(const float* src, T* dst, int count)
     {
-        if (src.elemsize == 4u)
-        {
-            dst = src;
-            return 0;
-        }
-        dst.create(src.w, src.h, (size_t)4u, allocator);
-        if (!dst.gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA Gemm forward failed  FP32 input workspace allocation failed");
-            return -100;
-        }
-        const int count = src.w * src.h;
-        gemm_convert_kernel<<<(count + 255) / 256, 256, 0, cudaStreamLegacy>>>(
-            static_cast<const T*>(src.gpu_data), static_cast<float*>(dst.gpu_data), count);
-        return gemm_cuda_check(cudaGetLastError(), "expand 16-bit matrix");
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < count)
+            dst[i] = src[i];
     }
 
-    // For large dense products, widen each operand once instead of once per
-    // output tile. Keep model coefficients and cuBLAS multiplication in FP32.
+    // Expand both dense 16-bit operands in one launch. An FP32 operand
+    // aliases its input with a zero conversion count. cuBLAS stays FP32.
     template<typename T>
     static int gemm_dense_narrow(const CudaMat& A, const CudaMat& B, CudaMat& output, int M, int N, int K,
                                  bool transA, bool transB, bool trans_output, float alpha, const Option& opt)
@@ -379,23 +369,44 @@ namespace ncnn {
             allocator = CudaAllocator::get_device_pool(device);
         }
         CudaMat a, b, product;
-        int ret = gemm_expand<T>(A, a, allocator);
-        if (ret)
-            return ret;
-        ret = gemm_expand<T>(B, b, allocator);
-        if (ret)
-            return ret;
+        const int count_A = A.elemsize == 2u ? A.w * A.h : 0;
+        const int count_B = B.elemsize == 2u ? B.w * B.h : 0;
+        if (count_A)
+            a.create(A.w, A.h, (size_t)4u, allocator);
+        else
+            a = A;
+        if (count_B)
+            b.create(B.w, B.h, (size_t)4u, allocator);
+        else
+            b = B;
+        if (!a.gpu_data || !b.gpu_data)
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  FP32 input workspace allocation failed");
+            return -100;
+        }
         product.create(output.w, output.h, (size_t)4u, allocator);
         if (!product.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Gemm forward failed  FP32 product workspace allocation failed");
             return -100;
         }
+
+        const int threads_per_block = 256;
+        const int max_count = count_A > count_B ? count_A : count_B;
+        int blocks_per_grid = (max_count + threads_per_block - 1) / threads_per_block;
+        gemm_expand_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            static_cast<const T*>(A.gpu_data), static_cast<const T*>(B.gpu_data),
+            static_cast<float*>(a.gpu_data), static_cast<float*>(b.gpu_data), count_A, count_B);
+        int ret = gemm_cuda_check(cudaGetLastError(), "expand 16-bit operands");
+        if (ret)
+            return ret;
+
         ret = gemm_cuda_fp32(a, b, CudaMat(), product, M, N, K, transA, transB, trans_output, -1, alpha, 0.f);
         if (ret)
             return ret;
         const int count = M * N;
-        gemm_convert_kernel<<<(count + 255) / 256, 256, 0, cudaStreamLegacy>>>(
+        blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
+        gemm_store_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
             static_cast<const float*>(product.gpu_data), static_cast<T*>(output.gpu_data), count);
         return gemm_cuda_check(cudaGetLastError(), "store 16-bit product");
     }
