@@ -137,7 +137,8 @@ __global__ void sdpa_attention_kernel(const float* __restrict__ query,
                 score += maskptr[j];
 
             const float new_max = score > row_max ? score : row_max;
-            correction = row_max == -FLT_MAX ? 0.f : __expf(row_max - new_max);
+            // A finite mask may leave the maximum at -FLT_MAX. The initial sums are already zero.
+            correction = __expf(row_max - new_max);
             probability = __expf(score - new_max);
             row_sum = row_sum * correction + probability;
             row_max = new_max;
@@ -233,7 +234,7 @@ __global__ void sdpa_tiled_attention_kernel(const float* __restrict__ query,
         float tile_max = sdpa_cuda_warp_max(score);
         tile_max = __shfl_sync(0xffffffffu, tile_max, 0);
         const float new_max = fmaxf(row_max, tile_max);
-        const float correction = active && row_max != -FLT_MAX ? expf(row_max - new_max) : 0.f;
+        const float correction = expf(row_max - new_max);
         const float probability = active && lane < key_count ? expf(score - new_max) : 0.f;
         float tile_sum = sdpa_cuda_warp_sum(probability);
         tile_sum = __shfl_sync(0xffffffffu, tile_sum, 0);
@@ -389,8 +390,8 @@ __global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
         tile_max1 = __shfl_sync(0xffffffffu, tile_max1, 0);
         const float new_max0 = fmaxf(row_max0, tile_max0);
         const float new_max1 = fmaxf(row_max1, tile_max1);
-        const float correction0 = row_max0 != -FLT_MAX ? expf(row_max0 - new_max0) : 0.f;
-        const float correction1 = row_max1 != -FLT_MAX ? expf(row_max1 - new_max1) : 0.f;
+        const float correction0 = expf(row_max0 - new_max0);
+        const float correction1 = expf(row_max1 - new_max1);
         const float probability0 = lane < key_count ? expf(score0 - new_max0) : 0.f;
         const float probability1 = lane < key_count ? expf(score1 - new_max1) : 0.f;
         float tile_sum0 = sdpa_cuda_warp_sum(probability0);
@@ -941,9 +942,46 @@ static cublasStatus_t sdpa_cuda_sgemm(cublasHandle_t handle, cublasOperation_t t
                                     a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, groups);
 }
 
+// Convert a contiguous set of KV groups once per prefill. Every query in the
+// group then reuses the same FP32 keys and values in both matrix products.
+__global__ void sdpa_expand_qkv_kernel(const unsigned short* query, const unsigned short* key, const unsigned short* value,
+                                       float* dst, int query_count, int key_count, int total, bool bf16)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total)
+        return;
+
+    unsigned short bits;
+    if (i < query_count)
+        bits = query[i];
+    else if (i < query_count + key_count)
+        bits = key[i - query_count];
+    else
+        bits = value[i - query_count - key_count];
+    dst[i] = bf16 ? (float)SDPABFloat{bits} : __half2float(__ushort_as_half(bits));
+}
+
+__global__ void sdpa_store_output_kernel(const float* src, unsigned short* dst, int count, bool bf16)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    if (bf16)
+    {
+        SDPABFloat result;
+        result = src[i];
+        dst[i] = result.bits;
+    }
+    else
+    {
+        dst[i] = __half_as_ushort(__float2half_rn(src[i]));
+    }
+}
+
 static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat& key, const CudaMat& value,
                                              CudaMat& output, float scale, int num_heads_per_group,
-                                             const SDPAWorkspace& workspace, void*& handle_ptr)
+                                             const SDPAWorkspace& workspace, void*& handle_ptr, bool bf16)
 {
     const int src_seqlen = query.h;
     const int dst_seqlen = key.h;
@@ -957,13 +995,29 @@ static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat
         return 1;
 
     // Each tile completes QK, softmax and PV before reusing score storage.
-    const size_t tile_score_limit = (32u * 1024u * 1024u) / sizeof(float);
+    const size_t tile_score_limit = sdpa_workspace_limit / (2 * sizeof(float));
     const int query_columns = src_seqlen * num_heads_per_group;
     const int max_rows = (int)(tile_score_limit / dst_seqlen);
-    const int tile_groups = dst_seqlen > 1024 ? 1 : (num_groups < max_rows ? num_groups : max_rows);
+    int tile_groups = dst_seqlen > 1024 ? 1 : std::min(num_groups, max_rows);
+    const size_t query_stride = query.cstep * num_heads_per_group;
+    const size_t output_stride = output.cstep * num_heads_per_group;
+    // QK finishes before PV on the same stream. With equal widths PV can reuse
+    // the consumed Q columns without touching any later tile or another group.
+    const bool reuse_query = embed_dim == out_embed_dim;
+    size_t staging_stride = 0;
+    if (query.elemsize == 2u)
+    {
+        staging_stride = query_stride + key.cstep + value.cstep + (reuse_query ? 0 : output_stride);
+        // Reserve the other half of the workspace for converted Q/K/V and output.
+        const int max_groups = (int)(tile_score_limit / staging_stride);
+        if (!max_groups)
+            return 1;
+        tile_groups = std::min(tile_groups, max_groups);
+    }
     const int max_columns = max_rows / tile_groups;
-    const int tile_columns = query_columns < max_columns ? query_columns : max_columns;
-    if (!sdpa_cuda_prepare_workspace(workspace, (size_t)tile_groups * tile_columns * dst_seqlen))
+    const int tile_columns = std::min(query_columns, max_columns);
+    const size_t score_count = (size_t)tile_groups * tile_columns * dst_seqlen;
+    if (!sdpa_cuda_prepare_workspace(workspace, score_count + tile_groups * staging_stride))
         return 1;
 
     if (!handle_ptr)
@@ -994,22 +1048,49 @@ static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat
 
     const float alpha = 1.f;
     const float beta = 0.f;
-    const size_t query_stride = query.cstep * num_heads_per_group;
-    const size_t output_stride = output.cstep * num_heads_per_group;
     float* scores = static_cast<float*>(workspace.buffer.gpu_data);
+    const int threads_per_block = 256;
 
     for (int group = 0; group < num_groups; group += tile_groups)
     {
         const int groups = num_groups - group < tile_groups ? num_groups - group : tile_groups;
-        const float* group_keys = static_cast<const float*>(key.gpu_data) + group * key.cstep;
-        const float* group_values = static_cast<const float*>(value.gpu_data) + group * value.cstep;
+        const float* group_queries;
+        const float* group_keys;
+        const float* group_values;
+        float* group_outputs;
+        if (query.elemsize == 2u)
+        {
+            float* staging = scores + score_count;
+            const int query_count = (int)(groups * query_stride);
+            const int key_count = (int)(groups * key.cstep);
+            const int total = query_count + key_count + (int)(groups * value.cstep);
+            const int blocks_per_grid = (total + threads_per_block - 1) / threads_per_block;
+            sdpa_expand_qkv_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                static_cast<const unsigned short*>(query.gpu_data) + group * query_stride,
+                static_cast<const unsigned short*>(key.gpu_data) + group * key.cstep,
+                static_cast<const unsigned short*>(value.gpu_data) + group * value.cstep,
+                staging, query_count, key_count, total, bf16);
+            if (sdpa_cuda_check_error() != 0)
+                return -1;
+            group_queries = staging;
+            group_keys = staging + query_count;
+            group_values = group_keys + key_count;
+            group_outputs = reuse_query ? staging : staging + total;
+        }
+        else
+        {
+            group_queries = static_cast<const float*>(query.gpu_data) + group * query_stride;
+            group_keys = static_cast<const float*>(key.gpu_data) + group * key.cstep;
+            group_values = static_cast<const float*>(value.gpu_data) + group * value.cstep;
+            group_outputs = static_cast<float*>(output.gpu_data) + group * output_stride;
+        }
 
         for (int column = 0; column < query_columns; column += tile_columns)
         {
             const int columns = query_columns - column < tile_columns ? query_columns - column : tile_columns;
             const long long score_stride = (long long)columns * dst_seqlen;
-            const float* queries = static_cast<const float*>(query.gpu_data) + group * query_stride + (size_t)column * embed_dim;
-            float* outputs = static_cast<float*>(output.gpu_data) + group * output_stride + (size_t)column * out_embed_dim;
+            const float* queries = group_queries + (size_t)column * embed_dim;
+            float* outputs = group_outputs + (size_t)column * out_embed_dim;
 
             cublasStatus_t status = sdpa_cuda_sgemm(
                 handle, CUBLAS_OP_T, dst_seqlen, columns, embed_dim, &alpha,
@@ -1055,6 +1136,16 @@ static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat
                 NCNN_LOGE("  *  CUDA SDPA forward failed  cuBLAS PV failed (%d)", (int)status);
                 return -1;
             }
+        }
+
+        if (query.elemsize == 2u)
+        {
+            const int output_count = (int)(groups * output_stride);
+            const int blocks_per_grid = (output_count + threads_per_block - 1) / threads_per_block;
+            sdpa_store_output_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                group_outputs, static_cast<unsigned short*>(output.gpu_data) + group * output_stride, output_count, bf16);
+            if (sdpa_cuda_check_error() != 0)
+                return -1;
         }
     }
     return 0;
@@ -1222,6 +1313,15 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
     if (query.elemsize == 2u || (mask && mask->elemsize == 2u))
     {
         const int heads_per_group = query.c / key.c;
+        // A small prefill takes less time in the fused kernel than casting four tensors.
+        if (!mask && query.h >= 96 && key.h >= 96 && query.w >= 64 && value.w >= 64
+                && (size_t)query.h * query.c * key.h >= 256u * 1024u)
+        {
+            const int cublas_ret = sdpa_cuda_launch_cublas_attention(
+                query, key, value, output_blobs[0], actual_scale, heads_per_group, workspace, cublas_handle_cuda, opt.use_bf16_storage);
+            if (cublas_ret != 1)
+                return cublas_ret;
+        }
         int ret = opt.use_bf16_storage
                 ? sdpa_cuda_launch_storage<SDPABFloat>(query, key, value, mask, output_blobs[0], actual_scale, heads_per_group, workspace)
                 : sdpa_cuda_launch_storage<__half>(query, key, value, mask, output_blobs[0], actual_scale, heads_per_group, workspace);
@@ -1240,7 +1340,7 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
     if (!mask && !short_prefill && query.h >= 48 && key.h >= 48 && query.w >= 64 && value.w >= 64)
     {
         const int cublas_ret = sdpa_cuda_launch_cublas_attention(
-            query, key, value, output_blobs[0], actual_scale, query.c / cur_key.c, workspace, cublas_handle_cuda);
+            query, key, value, output_blobs[0], actual_scale, query.c / cur_key.c, workspace, cublas_handle_cuda, false);
         if (cublas_ret != 1)
             return cublas_ret;
     }
