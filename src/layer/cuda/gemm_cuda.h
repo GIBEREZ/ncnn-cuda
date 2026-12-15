@@ -14,6 +14,12 @@ namespace ncnn {
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta, const Option& opt);
 
+#if NCNN_INT8
+    int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                       int M, int N, int K, bool transA, bool transB, bool trans_output,
+                       int broadcast_type_C, float alpha, float beta, float B_scale, const Option& opt);
+#endif // NCNN_INT8
+
     class Gemm_cuda : public Gemm
     {
     public:
@@ -27,7 +33,10 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8 };
+#if NCNN_INT8
+        int load_model_int8(const ModelBin& mb);
+#endif // NCNN_INT8
         static Storage pipeline_storage(const Option& opt);
         int prepare_weights(Storage storage) const;
         int run(const CudaMat* inputs, size_t input_count, CudaMat& output, const Option& opt) const;
