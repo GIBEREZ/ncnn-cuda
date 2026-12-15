@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 namespace ncnn {
 
@@ -293,8 +294,102 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
     return packing_check_launch();
 }
 
-int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack)
+// Match the scalar CPU Cast rounding, including ties and underflow to signed zero.
+static __device__ unsigned short packing_float16(float value)
 {
+    const unsigned int bits = __float_as_uint(value);
+    const unsigned int magnitude = bits & 0x7fffffffu;
+    const unsigned short sign = (unsigned short)((bits >> 16) & 0x8000u);
+    if (magnitude < 0x38800000u) // below the smallest normal FP16
+        return sign;
+    if (magnitude >= 0x47800000u) // overflow, infinity or NaN
+        return sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    return sign | (unsigned short)((magnitude - (112u << 23) + 0x1000u) >> 13);
+}
+
+template<int from, int to>
+__global__ void packing_cast_kernel(const void* input, void* output, size_t count, int spatial,
+                                    int in_pack, int out_pack, size_t in_stride, size_t out_stride)
+{
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    // The packed axis is width for vectors, rows for matrices and channels otherwise.
+    // Equal packs with contiguous channels (including rank 1 and 2) need no remap.
+    size_t src = i;
+    size_t dst = i;
+    if (in_pack != out_pack)
+    {
+        const size_t lane = i / spatial;
+        const size_t pos = i % spatial;
+        src = (lane / in_pack * in_stride + pos) * in_pack + lane % in_pack;
+        dst = (lane / out_pack * out_stride + pos) * out_pack + lane % out_pack;
+    }
+    else if (in_stride != spatial || out_stride != spatial)
+    {
+        const size_t q = i / ((size_t)spatial * in_pack);
+        src += q * (in_stride - spatial) * in_pack;
+        dst += q * (out_stride - spatial) * out_pack;
+    }
+
+    float value;
+    if constexpr (from == 1)
+        value = static_cast<const float*>(input)[src];
+    else if constexpr (from == 2)
+    {
+        // __half2float canonicalizes NaNs. CPU Cast retains their sign and payload.
+        const unsigned int bits = static_cast<const unsigned short*>(input)[src];
+        value = (bits & 0x7fffu) > 0x7c00u
+                    ? __uint_as_float(((bits & 0x8000u) << 16) | 0x7f800000u | ((bits & 0x3ffu) << 13))
+                    : __half2float(__ushort_as_half((unsigned short)bits));
+    }
+    else
+        value = __uint_as_float((unsigned int)static_cast<const unsigned short*>(input)[src] << 16);
+
+    if constexpr (to == 1)
+        static_cast<float*>(output)[dst] = value;
+    else if constexpr (to == 2)
+        static_cast<unsigned short*>(output)[dst] = packing_float16(value);
+    else
+        static_cast<unsigned short*>(output)[dst] = (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16);
+}
+
+template<int from, int to>
+static int launch_packing_cast(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack)
+{
+    const int dims = input_blob.dims;
+    const int spatial = dims == 1 ? 1 : dims == 2 ? input_blob.w : input_blob.w * input_blob.h * input_blob.d;
+    const size_t in_stride = input_blob.c == 1 ? spatial : input_blob.cstep;
+    const size_t out_stride = output_blob.c == 1 ? spatial : output_blob.cstep;
+    const size_t count = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c * in_elempack;
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (int)((count + threads_per_block - 1) / threads_per_block);
+    packing_cast_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+        input_blob.gpu_data, output_blob.gpu_data, count, spatial, in_elempack, out_elempack, in_stride, out_stride);
+    return packing_check_launch();
+}
+
+int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, int type_from, int type_to)
+{
+    if (type_from == 1 && type_to == 5)
+        return launch_packing_cast<1, 5>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from == 5 && type_to == 1)
+        return launch_packing_cast<5, 1>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from == 1 && type_to == 2)
+        return launch_packing_cast<1, 2>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from == 2 && type_to == 1)
+        return launch_packing_cast<2, 1>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from == 2 && type_to == 5)
+        return launch_packing_cast<2, 5>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from == 5 && type_to == 2)
+        return launch_packing_cast<5, 2>(input_blob, output_blob, in_elempack, out_elempack);
+    if (type_from != type_to)
+    {
+        NCNN_LOGE("  *  CUDA Packing forward failed  unsupported conversion %d to %d", type_from, type_to);
+        return -1;
+    }
+
     if (input_blob.elemsize == (size_t)in_elempack * 2u)
         return launch_packing<unsigned short, ushort4>(input_blob, output_blob, in_elempack, out_elempack);
 

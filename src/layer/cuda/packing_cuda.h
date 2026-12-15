@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack);
+    int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, int type_from, int type_to);
 
     class Packing_cuda : public Packing
     {

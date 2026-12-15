@@ -19,40 +19,64 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
+    static bool packing_float_type(int type)
+    {
+        return type == 0 || type == 1 || type == 2 || type == 5;
+    }
+
     int Packing_cuda::load_param(const ParamDict& pd)
     {
         const int ret = Packing::load_param(pd);
         if (ret != 0)
             return ret;
 
-        // Repacking preserves the scalar type. A requested cast requires a separate conversion.
-        const int type = cast_type_from ? cast_type_from : cast_type_to;
-        support_cuda = (type == 0 || type == 1 || type == 2 || type == 5)
-                       && (!cast_type_to || cast_type_to == type);
-        support_fp16_storage = support_cuda && (type == 0 || type == 2);
-        support_bf16_storage = support_cuda && (type == 0 || type == 5);
+        support_cuda = packing_float_type(cast_type_from) && packing_float_type(cast_type_to);
+        const bool automatic = !cast_type_from && !cast_type_to;
+        support_fp16_storage = support_cuda && (automatic || cast_type_from == 2 || cast_type_to == 2);
+        support_bf16_storage = support_cuda && (automatic || cast_type_from == 5 || cast_type_to == 5);
         return 0;
+    }
+
+    static bool packing_valid_view(const CudaMat& m)
+    {
+        if (m.w <= 0 || m.h <= 0 || m.d <= 0 || m.c <= 0 || !m.elemsize
+            || (m.dims < 2 && m.h != 1) || (m.dims < 3 && m.c != 1) || (m.dims < 4 && m.d != 1)
+            || m.w > INT_MAX / m.h || m.w * m.h > INT_MAX / m.d)
+            return false;
+
+        const size_t plane = (size_t)m.w * m.h * m.d;
+        const size_t capacity = m.alloc_bytes / m.elemsize;
+        // Views may end at the last valid scalar, before the final channel padding.
+        return plane <= capacity && plane <= INT_MAX / m.c
+               && (m.c == 1 || (m.cstep >= plane && m.cstep <= (capacity - plane) / (m.c - 1)));
     }
 
     int Packing_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         // CudaMat stores the packed byte size. Auto mode distinguishes FP32 pack1/4
         // (4/16 bytes) from FP16 and BF16 pack1/4 (2/8 bytes).
-        const int type = cast_type_from ? cast_type_from : cast_type_to;
+        // An omitted endpoint inherits its peer, preserving the same-type auto path.
+        const int type_from = cast_type_from ? cast_type_from : cast_type_to;
+        const int type_to = cast_type_to ? cast_type_to : type_from;
+        const bool cast = type_from != type_to;
         const bool storage16 = (support_fp16_storage && opt.use_fp16_storage)
                                || (support_bf16_storage && opt.use_bf16_storage);
-        const bool use16 = type == 2 || type == 5
-                           || (type == 0 && storage16 && (input_blob.elemsize == 2u || input_blob.elemsize == 8u));
+        const bool use16 = type_from == 2 || type_from == 5
+                           || (type_from == 0 && storage16 && (input_blob.elemsize == 2u || input_blob.elemsize == 8u));
         const size_t lane_size = use16 ? 2u : 4u;
         const int in_elempack = (int)(input_blob.elemsize / lane_size);
-        NCNN_LOGE("  *  Running CUDA Packing forward  out_elempack=%d use_padding=%d in_elempack=%d", out_elempack, use_padding, in_elempack);
+        NCNN_LOGE("  *  Running CUDA Packing forward  out_elempack=%d use_padding=%d in_elempack=%d cast=%d to %d",
+                  out_elempack, use_padding, in_elempack, type_from, type_to);
         if (input_blob.empty() || !input_blob.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Packing forward failed  input blob is empty");
             return -100;
         }
         const int dims = input_blob.dims;
-        if (!support_cuda || (use16 && !storage16) || input_blob.elemsize % lane_size != 0
+        // Explicit conversions choose their own storage. Reject ambiguous pack2
+        // inputs instead of interpreting an FP32 scalar as two 16-bit values.
+        if (!support_cuda || (!cast && use16 && !storage16) || input_blob.elemsize % lane_size != 0
+            || (cast && input_blob.elemsize != lane_size && input_blob.elemsize != 4 * lane_size)
             || in_elempack <= 0 || out_elempack <= 0 || dims < 1 || dims > 4)
         {
             NCNN_LOGE("  *  CUDA Packing forward failed  unsupported dims=%d elemsize=%zu pack=%d cast=%d to %d",
@@ -60,9 +84,15 @@ namespace ncnn {
             return -1;
         }
 
+        if (cast && !packing_valid_view(input_blob))
+        {
+            NCNN_LOGE("  *  CUDA Packing forward failed  invalid input shape, channel stride or storage size");
+            return -1;
+        }
+
         const int extent = dims == 1 ? input_blob.w : dims == 2 ? input_blob.h : input_blob.c;
         const size_t lanes = (size_t)extent * in_elempack;
-        if (in_elempack == out_elempack || (!use_padding && lanes % out_elempack != 0))
+        if ((!cast && in_elempack == out_elempack) || (!use_padding && lanes % out_elempack != 0))
         {
             output_blob = input_blob;
         }
@@ -74,14 +104,16 @@ namespace ncnn {
                 return -1;
             }
             const int out_extent = (int)((lanes + out_elempack - 1) / out_elempack);
-            const size_t out_elemsize = lane_size * out_elempack;
+            const size_t out_lane_size = cast ? (type_to == 1 ? 4u : 2u) : lane_size;
+            const size_t out_elemsize = out_lane_size * out_elempack;
             const int outw = dims == 1 ? out_extent : input_blob.w;
             const int outh = dims == 2 ? out_extent : input_blob.h;
             const int outc = dims >= 3 ? out_extent : input_blob.c;
             const bool reuse = output_blob.dims == dims && output_blob.w == outw && output_blob.h == outh
                                && output_blob.d == input_blob.d && output_blob.c == outc && output_blob.elemsize == out_elemsize
                                && output_blob.allocator == opt.blob_cudaallocator && output_blob.gpu_data
-                               && output_blob.gpu_data != input_blob.gpu_data;
+                               && output_blob.gpu_data != input_blob.gpu_data && (!cast || packing_valid_view(output_blob))
+                               && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1;
             CudaMat allocated;
             CudaMat& output = reuse ? output_blob : allocated;
             if (!reuse)
@@ -101,7 +133,7 @@ namespace ncnn {
                 }
             }
 
-            const int ret = packing_cuda(input_blob, output, in_elempack, out_elempack);
+            const int ret = packing_cuda(input_blob, output, in_elempack, out_elempack, type_from, type_to);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Packing forward failed  packing_cuda returned %d", ret);
