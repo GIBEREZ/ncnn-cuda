@@ -10,6 +10,7 @@
 namespace ncnn {
 
     int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& output_blob, int op_type, const Option& opt);
+    int binaryop_cuda(const CudaMat& input_blob, float b, CudaMat& output_blob, int op_type, const Option& opt);
     int binaryop_cuda_inplace(CudaMat& input_blob, float b, int op_type, const Option& opt);
 
     class BinaryOp_cuda : public Layer
