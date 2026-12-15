@@ -315,7 +315,7 @@ static int lrn_check_cuda(cudaError_t error, const char* path, const char* opera
     if (error == cudaSuccess)
         return 0;
 
-    LRN_CUDA_ERROR_LOG("  *  CUDA LRN %s failed  %s: %s", path, operation, cudaGetErrorString(error));
+    NCNN_LOGE("  *  CUDA LRN %s failed  %s: %s", path, operation, cudaGetErrorString(error));
     return ret;
 }
 
@@ -469,7 +469,7 @@ int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
 
     if (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
     {
-        LRN_CUDA_ERROR_LOG("  *  CUDA LRN %s failed  invalid 16-bit storage options", path);
+        NCNN_LOGE("  *  CUDA LRN %s failed  invalid 16-bit storage options", path);
         return -1;
     }
 

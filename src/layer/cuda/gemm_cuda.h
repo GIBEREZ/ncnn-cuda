@@ -8,17 +8,6 @@
 
 #if NCNN_CUDA
 
-#if NCNN_STDIO && defined(NDEBUG)
-#define GEMM_CUDA_ERROR_LOG(...)      \
-    do                                \
-    {                                 \
-        fprintf(stderr, __VA_ARGS__); \
-        fprintf(stderr, "\n");        \
-    } while (0)
-#else
-#define GEMM_CUDA_ERROR_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#endif
-
 namespace ncnn {
 
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,

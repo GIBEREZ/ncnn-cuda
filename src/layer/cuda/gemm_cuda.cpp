@@ -26,7 +26,7 @@ namespace ncnn {
 
         if (quantize_term || (output_elemtype != 0 && output_elemtype != 1))
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_param failed: quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
+            NCNN_LOGE("  *  CUDA Gemm load_param failed: quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
             return -1;
         }
 
@@ -37,7 +37,7 @@ namespace ncnn {
             || (constantC && constant_broadcast_type_C == 3 && (constantM <= 0 || constantN <= 0 || constantM > INT_MAX / constantN))
             || (constantC && constant_broadcast_type_C == 4 && constantN <= 0))
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_param failed: invalid constant shapes or C broadcast type");
+            NCNN_LOGE("  *  CUDA Gemm load_param failed: invalid constant shapes or C broadcast type");
             return -1;
         }
         return 0;
@@ -47,14 +47,14 @@ namespace ncnn {
     {
         if (host.empty() || host.elemsize != sizeof(float) || host.elempack != 1)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: expected FP32 weights for %s", operand);
+            NCNN_LOGE("  *  CUDA Gemm load_model failed: expected FP32 weights for %s", operand);
             return -1;
         }
 
         device.create_like(host);
         if (device.empty())
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: %s allocation failed", operand);
+            NCNN_LOGE("  *  CUDA Gemm load_model failed: %s allocation failed", operand);
             return -100;
         }
 
@@ -64,7 +64,7 @@ namespace ncnn {
         const cudaError_t status = cudaMemcpy(device.gpu_data, host.data, bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm load_model failed: copy %s: %s", operand, cudaGetErrorString(status));
+            NCNN_LOGE("  *  CUDA Gemm load_model failed: copy %s: %s", operand, cudaGetErrorString(status));
             return -1;
         }
         return 0;
@@ -134,7 +134,7 @@ namespace ncnn {
     {
         if (output_blobs.empty())
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  no output slot");
+            NCNN_LOGE("  *  CUDA Gemm forward failed  no output slot");
             return -1;
         }
         return run(input_blobs.data(), input_blobs.size(), output_blobs[0], opt);
@@ -149,7 +149,7 @@ namespace ncnn {
         const size_t required_inputs = (size_t)!constantA + !constantB;
         if (input_count < required_inputs)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  expected %zu matrix inputs, received %zu", required_inputs, input_count);
+            NCNN_LOGE("  *  CUDA Gemm forward failed  expected %zu matrix inputs, received %zu", required_inputs, input_count);
             return -1;
         }
 
@@ -162,7 +162,7 @@ namespace ncnn {
             || !gemm_cuda_valid_matrix(A, constantA ? 4u : elemsize)
             || !gemm_cuda_valid_matrix(B, constantB ? 4u : elemsize))
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  empty matrices or incompatible input storage");
+            NCNN_LOGE("  *  CUDA Gemm forward failed  empty matrices or incompatible input storage");
             return -1;
         }
 
@@ -174,7 +174,7 @@ namespace ncnn {
         const int bK = transB ? B.w : b_rows;
         if (K != bK)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  incompatible K dimensions A=%d B=%d", K, bK);
+            NCNN_LOGE("  *  CUDA Gemm forward failed  incompatible K dimensions A=%d B=%d", K, bK);
             return -1;
         }
 
@@ -185,7 +185,7 @@ namespace ncnn {
                                                                                 : gemm_cuda_dynamic_broadcast(C, M, N);
         if (broadcast >= 0 && (!gemm_cuda_valid_matrix(C, constantC ? 4u : elemsize) || (broadcast == 1 && C.w < M) || (broadcast == 2 && C.h < M) || (broadcast == 3 && (C.w != N || C.h < M)) || (broadcast == 4 && C.w < N)))
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  invalid C for broadcast=%d M=%d N=%d", broadcast, M, N);
+            NCNN_LOGE("  *  CUDA Gemm forward failed  invalid C for broadcast=%d M=%d N=%d", broadcast, M, N);
             return -1;
         }
 
@@ -212,7 +212,7 @@ namespace ncnn {
         }
         if (result.empty())
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  output allocation failed for M=%d N=%d", M, N);
+            NCNN_LOGE("  *  CUDA Gemm forward failed  output allocation failed for M=%d N=%d", M, N);
             return -100;
         }
 

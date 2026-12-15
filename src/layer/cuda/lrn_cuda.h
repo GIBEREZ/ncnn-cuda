@@ -8,17 +8,6 @@
 
 #if NCNN_CUDA
 
-#if NCNN_STDIO && defined(NDEBUG)
-#define LRN_CUDA_ERROR_LOG(...)       \
-    do                                \
-    {                                 \
-        fprintf(stderr, __VA_ARGS__); \
-        fprintf(stderr, "\n");        \
-    } while (0)
-#else
-#define LRN_CUDA_ERROR_LOG(...) NCNN_LOGE(__VA_ARGS__)
-#endif
-
 namespace ncnn {
 
     int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,

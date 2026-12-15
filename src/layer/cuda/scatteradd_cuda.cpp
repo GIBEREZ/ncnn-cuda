@@ -11,11 +11,7 @@ namespace ncnn {
 
     static int scatteradd_error(const char* reason, int code = -1, const char* detail = "")
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA ScatterAdd forward failed  %s%s\n", reason, detail);
-#else
         NCNN_LOGE("  *  CUDA ScatterAdd forward failed  %s%s", reason, detail);
-#endif
         return code;
     }
 

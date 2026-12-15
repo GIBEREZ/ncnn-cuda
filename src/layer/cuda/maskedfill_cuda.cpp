@@ -12,11 +12,7 @@ namespace ncnn {
 
     static int maskedfill_error(const char* reason, int code = -1, const char* detail = "")
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA MaskedFill forward failed  %s%s\n", reason, detail);
-#else
         NCNN_LOGE("  *  CUDA MaskedFill forward failed  %s%s", reason, detail);
-#endif
         return code;
     }
 

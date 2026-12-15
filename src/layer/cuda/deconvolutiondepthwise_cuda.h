@@ -13,11 +13,7 @@ namespace ncnn {
 
     inline int deconvolutiondepthwise_cuda_error(int code, const char* reason)
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA DeconvolutionDepthWise forward failed  %s\n", reason);
-#else
         NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed  %s", reason);
-#endif
         return code;
     }
 

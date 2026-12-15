@@ -37,7 +37,7 @@ namespace ncnn {
 
         if (input_blobs.size() != 2 || output_blobs.empty())
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  expected two inputs and an output slot");
+            NCNN_LOGE("  *  CUDA MatMul forward failed  expected two inputs and an output slot");
             return -1;
         }
 
@@ -45,14 +45,14 @@ namespace ncnn {
         const CudaMat& B = input_blobs[1];
         if (!matmul_valid_layout(A) || !matmul_valid_layout(B))
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  empty input or invalid 1D to 4D shape, stride or allocation size");
+            NCNN_LOGE("  *  CUDA MatMul forward failed  empty input or invalid 1D to 4D shape, stride or allocation size");
             return -1;
         }
 
         const size_t elemsize = A.elemsize;
         if (elemsize != B.elemsize || (elemsize != 4u && !(elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage))))
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  incompatible storage A=%zu B=%zu fp16=%d bf16=%d",
+            NCNN_LOGE("  *  CUDA MatMul forward failed  incompatible storage A=%zu B=%zu fp16=%d bf16=%d",
                               elemsize, B.elemsize, opt.use_fp16_storage, opt.use_bf16_storage);
             return -1;
         }
@@ -66,7 +66,7 @@ namespace ncnn {
         const int K = transpose ? B.w : B.h;
         if (A.w != K || (ad != bd && ad != 1 && bd != 1) || (ac != bc && ac != 1 && bc != 1))
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  incompatible dimensions K=%d/%d depth=%d/%d channels=%d/%d",
+            NCNN_LOGE("  *  CUDA MatMul forward failed  incompatible dimensions K=%d/%d depth=%d/%d channels=%d/%d",
                               A.w, K, ad, bd, ac, bc);
             return -1;
         }
@@ -78,7 +78,7 @@ namespace ncnn {
         const int rank = A.dims > B.dims ? A.dims : B.dims;
         if (M > INT_MAX / N / depth / channels)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  output exceeds CudaMat element limit M=%d N=%d depth=%d channels=%d",
+            NCNN_LOGE("  *  CUDA MatMul forward failed  output exceeds CudaMat element limit M=%d N=%d depth=%d channels=%d",
                               M, N, depth, channels);
             return -100;
         }
@@ -103,14 +103,14 @@ namespace ncnn {
 
         if (output_blob.empty() || !output_blob.gpu_data)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  output allocation failed M=%d N=%d depth=%d channels=%d", M, N, depth, channels);
+            NCNN_LOGE("  *  CUDA MatMul forward failed  output allocation failed M=%d N=%d depth=%d channels=%d", M, N, depth, channels);
             return -100;
         }
 
         const int ret = matmul_cuda(A, B, output_blob, N, depth, channels, transpose, opt);
         if (ret != 0)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  matmul_cuda returned %d", ret);
+            NCNN_LOGE("  *  CUDA MatMul forward failed  matmul_cuda returned %d", ret);
             return ret;
         }
 

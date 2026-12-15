@@ -11,12 +11,7 @@ namespace ncnn {
 
     static int gatherelements_error(const char* reason, int code = -1, const char* detail = "")
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        // NCNN_LOGE is disabled in Release. Keep failures visible during benchmarks.
-        fprintf(stderr, "  *  CUDA GatherElements forward failed  %s%s\n", reason, detail);
-#else
         NCNN_LOGE("  *  CUDA GatherElements forward failed  %s%s", reason, detail);
-#endif
         return code;
     }
 

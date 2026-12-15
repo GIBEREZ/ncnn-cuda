@@ -39,19 +39,19 @@ namespace ncnn {
 
         if (!lrn_cuda_valid(input_blob, opt))
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
+            NCNN_LOGE("  *  CUDA LRN forward failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
             return -1;
         }
 
         if (region_type != NormRegion_ACROSS_CHANNELS && region_type != NormRegion_WITHIN_CHANNEL)
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  unsupported region_type=%d", region_type);
+            NCNN_LOGE("  *  CUDA LRN forward failed  unsupported region_type=%d", region_type);
             return -1;
         }
 
         if (local_size <= 0)
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  local_size=%d", local_size);
+            NCNN_LOGE("  *  CUDA LRN forward failed  local_size=%d", local_size);
             return -1;
         }
 
@@ -63,7 +63,7 @@ namespace ncnn {
 
         if (!lrn_cuda_shapes_match(input_blob, output_blob))
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN forward failed  output allocation failed");
+            NCNN_LOGE("  *  CUDA LRN forward failed  output allocation failed");
             return -100;
         }
 
@@ -86,19 +86,19 @@ namespace ncnn {
 
         if (!lrn_cuda_valid(input_blob, opt))
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN inplace failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
+            NCNN_LOGE("  *  CUDA LRN inplace failed  expected a valid FP32, FP16 or BF16 tensor with matching storage options");
             return -1;
         }
 
         if (region_type != NormRegion_ACROSS_CHANNELS && region_type != NormRegion_WITHIN_CHANNEL)
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN inplace failed  unsupported region_type=%d", region_type);
+            NCNN_LOGE("  *  CUDA LRN inplace failed  unsupported region_type=%d", region_type);
             return -1;
         }
 
         if (local_size <= 0)
         {
-            LRN_CUDA_ERROR_LOG("  *  CUDA LRN inplace failed  local_size=%d", local_size);
+            NCNN_LOGE("  *  CUDA LRN inplace failed  local_size=%d", local_size);
             return -1;
         }
 

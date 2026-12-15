@@ -8,12 +8,7 @@ namespace ncnn {
 
     int layernorm_cuda_error(const char* path, const char* reason, int code)
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        // Release builds compile out NCNN_LOGE.
-        fprintf(stderr, "  *  CUDA LayerNorm %s failed  %s\n", path, reason);
-#else
         NCNN_LOGE("  *  CUDA LayerNorm %s failed  %s", path, reason);
-#endif
         return code;
     }
 

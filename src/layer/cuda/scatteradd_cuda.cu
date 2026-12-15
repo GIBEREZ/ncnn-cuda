@@ -83,11 +83,7 @@ namespace ncnn {
         if (err == cudaSuccess)
             return 0;
 
-#if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA ScatterAdd forward failed  %s  %s\n", operation, cudaGetErrorString(err));
-#else
         NCNN_LOGE("  *  CUDA ScatterAdd forward failed  %s  %s", operation, cudaGetErrorString(err));
-#endif
         return -1;
     }
 

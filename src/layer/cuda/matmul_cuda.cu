@@ -326,7 +326,7 @@ namespace ncnn {
         operation = MatMulCudaOperation::FP32;
         if (elemsize != 4u && !(elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  invalid storage for operation selection");
+            NCNN_LOGE("  *  CUDA MatMul forward failed  invalid storage for operation selection");
             return -1;
         }
 
@@ -341,7 +341,7 @@ namespace ncnn {
             err = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
         if (err != cudaSuccess)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  device capability query failed  %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA MatMul forward failed  device capability query failed  %s", cudaGetErrorString(err));
             return -1;
         }
 
@@ -356,7 +356,7 @@ namespace ncnn {
                    : cudaFuncGetAttributes(&attr, matmul_tensor_kernel<false, false, 1, false>);
         if (err != cudaSuccess)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  tensor kernel query failed  %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA MatMul forward failed  tensor kernel query failed  %s", cudaGetErrorString(err));
             return -1;
         }
         if (attr.ptxVersion >= required * 10)
@@ -369,7 +369,7 @@ namespace ncnn {
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {
-            MATMUL_CUDA_ERROR("  *  CUDA MatMul forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA MatMul forward failed  kernel launch failed  %s", cudaGetErrorString(err));
             return -1;
         }
         return 0;

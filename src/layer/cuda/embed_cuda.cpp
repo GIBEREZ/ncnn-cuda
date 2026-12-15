@@ -12,11 +12,7 @@ namespace ncnn {
 
     static int embed_error(const char* path, const char* reason, int code = -1, const char* detail = "")
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        fprintf(stderr, "  *  CUDA Embed %s failed  %s%s\n", path, reason, detail);
-#else
         NCNN_LOGE("  *  CUDA Embed %s failed  %s%s", path, reason, detail);
-#endif
         return code;
     }
 

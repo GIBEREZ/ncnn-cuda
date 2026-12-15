@@ -234,7 +234,7 @@ int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int 
     T* dst = static_cast<T*>(output_blob.gpu_data);
     if (!src || !dst)
     {
-        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  missing device data");
+        NCNN_LOGE("  *  CUDA Crop forward failed  missing device data");
         return -1;
     }
 
@@ -248,7 +248,7 @@ int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int 
         const cudaError_t err = cudaMemcpyAsync(dst, src + woffset, (size_t)out_w * sizeof(T), cudaMemcpyDeviceToDevice, 0);
         if (err != cudaSuccess)
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  cudaMemcpyAsync failed: %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpyAsync failed: %s", cudaGetErrorString(err));
             return -1;
         }
     }
@@ -268,7 +268,7 @@ int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int 
         }
         if (err != cudaSuccess)
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  CUDA 2D copy failed: %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA Crop forward failed  CUDA 2D copy failed: %s", cudaGetErrorString(err));
             return -1;
         }
     }
@@ -350,14 +350,14 @@ int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int 
     }
     else
     {
-        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  unsupported input dimensions");
+        NCNN_LOGE("  *  CUDA Crop forward failed  unsupported input dimensions");
         return -1;
     }
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  CUDA kernel launch failed: %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA Crop forward failed  CUDA kernel launch failed: %s", cudaGetErrorString(err));
         return -1;
     }
 

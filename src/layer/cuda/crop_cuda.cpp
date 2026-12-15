@@ -58,7 +58,7 @@ namespace ncnn {
 
         if (woffset < 0 || hoffset < 0 || doffset < 0 || coffset < 0)
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  negative crop offset");
+            NCNN_LOGE("  *  CUDA Crop forward failed  negative crop offset");
             return -1;
         }
         if (outw <= 0 || outh <= 0 || outd <= 0 || outc <= 0
@@ -67,7 +67,7 @@ namespace ncnn {
             || outd > input_blob.d - doffset
             || outc > input_blob.c - coffset)
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  invalid crop bounds");
+            NCNN_LOGE("  *  CUDA Crop forward failed  invalid crop bounds");
             return -1;
         }
 
@@ -79,7 +79,7 @@ namespace ncnn {
 
         if (&input_blob == &output_blob)
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  crop requires a distinct output");
+            NCNN_LOGE("  *  CUDA Crop forward failed  crop requires a distinct output");
             return -1;
         }
 
@@ -106,7 +106,7 @@ namespace ncnn {
 
             if (output_blob.empty())
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  output allocation failed");
+                NCNN_LOGE("  *  CUDA Crop forward failed  output allocation failed");
                 return -100;
             }
         }
@@ -118,12 +118,12 @@ namespace ncnn {
     {
         if (input_blob.empty())
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  input is empty");
+            NCNN_LOGE("  *  CUDA Crop forward failed  input is empty");
             return -1;
         }
         if (!supported_crop_storage(input_blob, opt))
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  unsupported input storage");
+            NCNN_LOGE("  *  CUDA Crop forward failed  unsupported input storage");
             return -1;
         }
 
@@ -142,7 +142,7 @@ namespace ncnn {
             bottom_shapes[0] = cuda_mat_shape(input_blob);
             if (eval_crop_expr(bottom_shapes, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc) != 0)
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  cannot evaluate crop expression");
+                NCNN_LOGE("  *  CUDA Crop forward failed  cannot evaluate crop expression");
                 return -1;
             }
         }
@@ -168,17 +168,17 @@ namespace ncnn {
     {
         if (input_blobs.empty() || input_blobs[0].empty())
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  input is empty");
+            NCNN_LOGE("  *  CUDA Crop forward failed  input is empty");
             return -1;
         }
         if (output_blobs.empty())
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  output blob is missing");
+            NCNN_LOGE("  *  CUDA Crop forward failed  output blob is missing");
             return -1;
         }
         if (!supported_crop_storage(input_blobs[0], opt))
         {
-            NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  unsupported input storage");
+            NCNN_LOGE("  *  CUDA Crop forward failed  unsupported input storage");
             return -1;
         }
 
@@ -202,7 +202,7 @@ namespace ncnn {
 
             if (eval_crop_expr(bottom_shapes, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc) != 0)
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  cannot evaluate crop expression");
+                NCNN_LOGE("  *  CUDA Crop forward failed  cannot evaluate crop expression");
                 return -1;
             }
         }
@@ -210,7 +210,7 @@ namespace ncnn {
         {
             if (input_blobs.size() < 2)
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  crop parameter blob is missing");
+                NCNN_LOGE("  *  CUDA Crop forward failed  crop parameter blob is missing");
                 return -1;
             }
 
@@ -220,7 +220,7 @@ namespace ncnn {
             int crop_params[8];
             if (copy_reference_crop_params(input_blobs[1], required_params, crop_params) != 0)
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  cannot read crop parameter blob");
+                NCNN_LOGE("  *  CUDA Crop forward failed  cannot read crop parameter blob");
                 return -1;
             }
 
@@ -230,7 +230,7 @@ namespace ncnn {
         {
             if (input_blobs.size() < 2)
             {
-                NCNN_CROP_CUDA_LOG_ERROR("  *  CUDA Crop forward failed  reference blob is missing");
+                NCNN_LOGE("  *  CUDA Crop forward failed  reference blob is missing");
                 return -1;
             }
 

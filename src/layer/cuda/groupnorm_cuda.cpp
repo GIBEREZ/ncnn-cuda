@@ -8,12 +8,7 @@ namespace ncnn {
 
     int groupnorm_cuda_error(const char* path, const char* reason, int code)
     {
-#if NCNN_STDIO && defined(NDEBUG)
-        // Release builds compile out NCNN_LOGE.
-        fprintf(stderr, "  *  CUDA GroupNorm %s failed  %s\n", path, reason);
-#else
         NCNN_LOGE("  *  CUDA GroupNorm %s failed  %s", path, reason);
-#endif
         return code;
     }
 

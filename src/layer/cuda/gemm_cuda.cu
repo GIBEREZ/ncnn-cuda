@@ -33,7 +33,7 @@ namespace ncnn {
     {
         if (status == cudaSuccess)
             return 0;
-        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  %s: %s", operation, cudaGetErrorString(status));
+        NCNN_LOGE("  *  CUDA Gemm forward failed  %s: %s", operation, cudaGetErrorString(status));
         return -1;
     }
 
@@ -41,7 +41,7 @@ namespace ncnn {
     {
         if (status == CUBLAS_STATUS_SUCCESS)
             return 0;
-        GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  %s: cuBLAS status %d", operation, (int)status);
+        NCNN_LOGE("  *  CUDA Gemm forward failed  %s: cuBLAS status %d", operation, (int)status);
         return -1;
     }
 
@@ -355,7 +355,7 @@ namespace ncnn {
         dst.create(src.w, src.h, (size_t)4u, allocator);
         if (!dst.gpu_data)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  FP32 input workspace allocation failed");
+            NCNN_LOGE("  *  CUDA Gemm forward failed  FP32 input workspace allocation failed");
             return -100;
         }
         const int count = src.w * src.h;
@@ -388,7 +388,7 @@ namespace ncnn {
         product.create(output.w, output.h, (size_t)4u, allocator);
         if (!product.gpu_data)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  FP32 product workspace allocation failed");
+            NCNN_LOGE("  *  CUDA Gemm forward failed  FP32 product workspace allocation failed");
             return -100;
         }
         ret = gemm_cuda_fp32(a, b, CudaMat(), product, M, N, K, transA, transB, trans_output, -1, alpha, 0.f);
@@ -409,7 +409,7 @@ namespace ncnn {
 
         if (!opt.use_bf16_storage && !opt.use_fp16_storage)
         {
-            GEMM_CUDA_ERROR_LOG("  *  CUDA Gemm forward failed  expected FP16 or BF16 storage");
+            NCNN_LOGE("  *  CUDA Gemm forward failed  expected FP16 or BF16 storage");
             return -1;
         }
 

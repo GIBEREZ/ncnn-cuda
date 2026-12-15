@@ -8,17 +8,6 @@
 
 #if NCNN_CUDA
 
-#if NCNN_STDIO && defined(NDEBUG)
-#define MATMUL_CUDA_ERROR(...)        \
-    do                                \
-    {                                 \
-        fprintf(stderr, __VA_ARGS__); \
-        fprintf(stderr, "\n");        \
-    } while (0)
-#else
-#define MATMUL_CUDA_ERROR(...) NCNN_LOGE(__VA_ARGS__)
-#endif
-
 namespace ncnn {
 
     enum class MatMulCudaOperation
