@@ -79,6 +79,55 @@ namespace ncnn {
         }
     }
 
+    // Untransposed row-vector product. Each warp reads 32 consecutive
+    // columns of B and contributes a different subset of the K rows.
+    template<int warps, typename T>
+    static __global__ void matmul_row_kernel(const T* A, const T* B, T* output, MatMulShape s)
+    {
+        __shared__ float partial[warps][32];
+        const int lane = threadIdx.x;
+        const int warp = threadIdx.y;
+        const int col = blockIdx.x * 32 + lane;
+        for (unsigned int batch = blockIdx.y; batch < s.count; batch += gridDim.y)
+        {
+            const int d = batch % s.depth;
+            const int c = batch / s.depth;
+            float sum = 0.f;
+            if (col < s.N)
+            {
+                const T* a = A + s.a.offset(d, c);
+                const T* b = B + s.b.offset(d, c) + col;
+                float sums[4] = {};
+                unsigned int k = warp;
+                for (; k + 3 * warps < s.K; k += 4 * warps)
+                {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++)
+                    {
+                        const unsigned int row = k + i * warps;
+                        sums[i] += (float)a[row] * (float)b[row * s.N];
+                    }
+                }
+                sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+                for (; k < s.K; k += warps)
+                    sum += (float)a[k] * (float)b[k * s.N];
+            }
+
+            // Even the lanes outside the last column tile reach the barriers.
+            partial[warp][lane] = sum;
+            __syncthreads();
+            if (warp == 0 && col < s.N)
+            {
+                #pragma unroll
+                for (int i = 1; i < warps; i++)
+                    sum += partial[i][lane];
+                output[s.out.offset(d, c) + col] = sum;
+            }
+            if (batch + gridDim.y < s.count)
+                __syncthreads();
+        }
+    }
+
     // A warp reads one dot product in parallel when both operands are
     // contiguous along K. The bounds check is uniform across the warp.
     template<typename T>
@@ -417,6 +466,13 @@ namespace ncnn {
             const dim3 threads_per_block(32, 4);
             const dim3 blocks_per_grid((s.M * s.N - 1) / threads_per_block.y + 1, batches);
             matmul_dot_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s);
+        }
+        else if (std::is_same<T, float>::value && s.M == 1 && !s.transB && s.K >= 128)
+        {
+            constexpr int warps = 8;
+            const dim3 threads_per_block(32, warps);
+            const dim3 blocks_per_grid((s.N - 1) / 32 + 1, batches);
+            matmul_row_kernel<warps><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s);
         }
         else if (s.M * s.N <= 512 || s.K <= 16 || s.M == 1 || s.N == 1)
         {
