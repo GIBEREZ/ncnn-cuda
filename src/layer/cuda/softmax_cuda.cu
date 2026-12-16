@@ -26,7 +26,15 @@ struct SoftmaxStorage16
 
     __device__ void operator=(float value)
     {
-        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+        if constexpr (bf16)
+        {
+            // Rounding a NaN payload can carry into the sign bit and yield zero.
+            const unsigned int raw = __float_as_uint(value);
+            bits = (raw & 0x7fffffffu) > 0x7f800000u ? (unsigned short)((raw >> 16) | 0x40u)
+                                                      : (unsigned short)((raw + 0x8000u) >> 16);
+        }
+        else
+            bits = __half_as_ushort(__float2half_rn(value));
     }
 };
 
@@ -220,6 +228,52 @@ __global__ void softmax_thread_kernel(const T* input, T* output, SoftmaxParams p
     }
 }
 
+// A warp owns a contiguous row. Keep both the input and its exponential
+// in the same FP32 register until the final storage conversion.
+template<int ITEMS, typename T>
+__global__ void softmax_row_kernel(const T* input, T* output, int width, int rows, int rows_per_channel, size_t channel_padding)
+{
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows)
+        return;
+
+    size_t base = (size_t)row * width;
+    if (channel_padding)
+        base += (row / rows_per_channel) * channel_padding;
+
+    float values[ITEMS];
+    float max_value = -FLT_MAX;
+    #pragma unroll
+    for (int i = 0; i < ITEMS; i++)
+    {
+        const int x = lane + i * 32;
+        const float value = x < width ? (float)input[base + x] : -FLT_MAX;
+        values[i] = value;
+        if (value > max_value)
+            max_value = value;
+    }
+    max_value = warp_reduce_max(max_value);
+
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < ITEMS; i++)
+    {
+        // Exclude tail lanes even when a valid row contains only -FLT_MAX.
+        values[i] = lane + i * 32 < width ? __expf(values[i] - max_value) : 0.f;
+        sum += values[i];
+    }
+    const float inv_sum = 1.f / warp_reduce_sum(sum);
+
+    #pragma unroll
+    for (int i = 0; i < ITEMS; i++)
+    {
+        const int x = lane + i * 32;
+        if (x < width)
+            output[base + x] = values[i] * inv_sum;
+    }
+}
+
 template<int WARPS_PER_BLOCK, typename T>
 __global__ __launch_bounds__(WARPS_PER_BLOCK * 32) void softmax_warp_kernel(const T* input, T* output, SoftmaxParams p)
 {
@@ -393,7 +447,19 @@ static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
 template<typename T>
 static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
 {
-    if (p.stride != 1 && p.num_groups >= 128)
+    if (p.stride == 1 && (p.axis_size == 56 || (p.axis_size > 128 && p.axis_size <= 256)))
+    {
+        const int threads_per_block = 128;
+        const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 32) + 1;
+        const int rows_per_channel = p.axis == 0 ? p.num_groups : p.num_groups / p.c;
+        const size_t channel_padding = p.c > 1 && p.axis != 0 ? p.cstep - (size_t)rows_per_channel * p.axis_size : 0;
+
+        if (p.axis_size == 56)
+            softmax_row_kernel<2><<<blocks_per_grid, threads_per_block>>>(input, output, p.axis_size, p.num_groups, rows_per_channel, channel_padding);
+        else
+            softmax_row_kernel<8><<<blocks_per_grid, threads_per_block>>>(input, output, p.axis_size, p.num_groups, rows_per_channel, channel_padding);
+    }
+    else if (p.stride != 1 && p.num_groups >= 128)
     {
         const int threads = 256;
         const int blocks = (p.num_groups + threads - 1) / threads;
