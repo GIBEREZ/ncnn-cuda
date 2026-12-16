@@ -25,7 +25,15 @@ struct PoolingStorage16
 
     __device__ void operator=(float value)
     {
-        bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+        if constexpr (bf16)
+        {
+            // Rounding a NaN payload can carry into the sign bit and yield zero.
+            const unsigned int raw = __float_as_uint(value);
+            bits = (raw & 0x7fffffffu) > 0x7f800000u ? (unsigned short)((raw >> 16) | 0x40u)
+                                                      : (unsigned short)((raw + 0x8000u) >> 16);
+        }
+        else
+            bits = __half_as_ushort(__float2half_rn(value));
     }
 };
 
@@ -111,6 +119,20 @@ static int launch_small_plane(const CudaMat& input, CudaMat& output, int method)
     return (int)cudaGetLastError();
 }
 
+// Match the CPU window reduction, including unordered comparisons.
+static __device__ __forceinline__ float pooling_max(float a, float b, int index)
+{
+#if defined(_MSC_VER) && defined(_WIN64) && defined(NDEBUG)
+    // MSVC x64 Release reduces four inputs per loop with MAXSS.
+    // Only the first comparison of each group prefers the accumulator on NaN.
+    if (index % 4 != 0)
+        return a > b ? a : b;
+#else
+    (void)index;
+#endif
+    return a < b ? b : a;
+}
+
 // Each lane loads two adjacent columns. The third column belongs to a neighboring lane.
 template<typename T>
 struct alignas(2 * sizeof(T)) PoolingPair
@@ -132,38 +154,40 @@ __global__ void pooling_max_3x3s2_kernel(const T* input, T* output, int w, int h
     const T* plane = input + blockIdx.z * cstep;
     const int x = ox * 2;
     const int y = oy * 2 - pad_top;
-    float left = -FLT_MAX;
-    float right = -FLT_MAX;
+    const int neighbor = pad_left ? (lane + 31) % 32 : (lane + 1) % 32;
+    // Reducing columns first changes the result for unordered comparisons.
+    float value = 0.f;
     #pragma unroll
     for (int dy = 0; dy < 3; dy++)
     {
+        float left = -FLT_MAX;
+        float right = -FLT_MAX;
         if ((unsigned)(y + dy) < (unsigned)h && x < w)
         {
             const PoolingPair<T> pair = *reinterpret_cast<const PoolingPair<T>*>(plane + (y + dy) * w + x);
-            left = fmaxf(left, pair.x);
-            right = fmaxf(right, pair.y);
+            left = pair.x;
+            right = pair.y;
         }
-    }
 
-    const int neighbor = pad_left ? (lane + 31) % 32 : (lane + 1) % 32;
-    float third = __shfl_sync(0xffffffff, pad_left ? right : left, neighbor);
-    if (lane == (pad_left ? 0 : 31))
-    {
-        const int ix = pad_left ? x - 1 : x + 2;
-        third = -FLT_MAX;
-        if ((unsigned)ix < (unsigned)w)
+        float third = __shfl_sync(0xffffffff, pad_left ? right : left, neighbor);
+        if (lane == (pad_left ? 0 : 31))
         {
-            #pragma unroll
-            for (int dy = 0; dy < 3; dy++)
-            {
-                if ((unsigned)(y + dy) < (unsigned)h)
-                    third = fmaxf(third, plane[(y + dy) * w + ix]);
-            }
+            const int ix = pad_left ? x - 1 : x + 2;
+            third = -FLT_MAX;
+            if ((unsigned)(y + dy) < (unsigned)h && (unsigned)ix < (unsigned)w)
+                third = plane[(y + dy) * w + ix];
         }
+
+        const float a = pad_left ? third : left;
+        const float b = pad_left ? left : right;
+        const float c = pad_left ? right : third;
+        value = dy == 0 ? a : pooling_max(value, a, dy * 3);
+        value = pooling_max(value, b, dy * 3 + 1);
+        value = pooling_max(value, c, dy * 3 + 2);
     }
 
     if (ox < outw)
-        output[blockIdx.z * out_cstep + oy * outw + ox] = fmaxf(fmaxf(left, right), third);
+        output[blockIdx.z * out_cstep + oy * outw + ox] = value;
 }
 
 template<typename T>
@@ -206,16 +230,22 @@ __global__ void pooling_window_kernel(const T* input, T* output,
         {
             const int sy = sy0 + ky;
             const int iy = sy - input_pad_top;
-            if (iy < 0 || iy >= h)
-                continue;
+            const bool y_inside = (unsigned)iy < (unsigned)h;
             #pragma unroll
             for (int kx = 0; kx < kw_count; kx++)
             {
                 const int sx = sx0 + kx;
                 const int ix = sx - input_pad_left;
-                if (ix < 0 || ix >= w)
-                    continue;
-                value = fmaxf(value, pooling_load(channel + iy * w + ix));
+                const bool inside = y_inside && (unsigned)ix < (unsigned)w;
+                if constexpr (KW == 2 || KW == 3)
+                {
+                    // Only padding contributes -FLT_MAX. Real inputs can all be -infinity.
+                    const float v = inside ? pooling_load(channel + iy * w + ix) : -FLT_MAX;
+                    const int k = ky * KW + kx;
+                    value = k == 0 ? v : pooling_max(value, v, k);
+                }
+                else if (inside)
+                    value = fmaxf(value, pooling_load(channel + iy * w + ix));
             }
         }
         output[q * out_cstep + oy * outw + ox] = value;
@@ -505,6 +535,7 @@ static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMa
     }
 
     if (outw == 1 && outh == 1 && layer.kernel_w == w && layer.kernel_h == h && w * h <= 256
+            && !(layer.pooling_type == Pooling::PoolMethod_MAX && w == h && (w == 2 || w == 3))
             && pad_left_actual == 0 && pad_right_actual == 0 && pad_top_actual == 0 && pad_bottom_actual == 0
             && layer.pad_left == 0 && layer.pad_right == 0 && layer.pad_top == 0 && layer.pad_bottom == 0)
         return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type);
