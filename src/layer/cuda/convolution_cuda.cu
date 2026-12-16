@@ -1141,6 +1141,160 @@ static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
     return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
 }
 
+// For stride two, a 4-row output tile needs only 6 + K input rows.
+// Expand the overlapping windows in registers instead of writing im2col.
+// RGB has one short reduction. For deeper 3x3 convolutions, four groups
+// share the output tile and merge their partial sums within the block.
+template<int K, typename T>
+static __global__ void convolution_stride2_kernel(const T* __restrict__ input, const T* __restrict__ weights,
+                                                 const float* bias, T* output, int inw, int inh, int outw, int outh,
+                                                 size_t in_cstep, size_t out_cstep, int inch, int outch,
+                                                 int left, int top, float pad, int activation, float param0, float param1, bool bf16)
+{
+    constexpr int width = K == 7 ? 16 : 8;
+    constexpr int channels = K == 7 ? 32 : 16;
+    constexpr int groups = K == 7 ? 1 : 4;
+    constexpr int inputs = K == 7 ? 3 : 4;
+    constexpr int threads = width * 8;
+    constexpr int filters = channels / 8;
+    constexpr int pitch = width * 2 + K - 2;
+    constexpr int rows = 6 + K;
+    constexpr int taps = K * K * inputs;
+
+    __shared__ float window[groups][inputs * rows * pitch];
+    __shared__ float filter[groups][channels * taps];
+
+    const int tid = threadIdx.x;
+    const int group = threadIdx.y;
+    const int x0 = blockIdx.x * width;
+    const int y0 = blockIdx.y * 4;
+    const int oc0 = blockIdx.z * channels;
+    const int x = tid % width;
+    const int oc = tid / width;
+    if constexpr (sizeof(T) == 2)
+        pad = unpack16(pack16(pad, bf16), bf16);
+
+    float sum[filters][4] = {};
+    for (int base = 0; base < (K == 7 ? 3 : inch); base += groups * inputs)
+    {
+        const int first = base + group * inputs;
+#pragma unroll
+        for (int i = tid; i < inputs * rows * pitch; i += threads)
+        {
+            const int q = first + i / (rows * pitch);
+            const int iy = y0 * 2 - top + i / pitch % rows;
+            const int ix = x0 * 2 - left + i % pitch;
+            float value = K == 7 || q < inch ? pad : 0.f;
+            if ((K == 7 || q < inch) && (unsigned)iy < (unsigned)inh && (unsigned)ix < (unsigned)inw)
+            {
+                const T v = input[(size_t)q * in_cstep + (size_t)iy * inw + ix];
+                value = sizeof(T) == 2 ? unpack16((unsigned short)v, bf16) : (float)v;
+            }
+            window[group][i] = value;
+        }
+#pragma unroll
+        for (int i = tid; i < channels * taps; i += threads)
+        {
+            const int p = oc0 + i / taps;
+            const int k = first * K * K + i % taps;
+            float value = 0.f;
+            if (p < outch && (K == 7 || k < inch * K * K))
+            {
+                const T v = weights[(size_t)p * inch * K * K + k];
+                value = sizeof(T) == 2 ? unpack16((unsigned short)v, bf16) : (float)v;
+            }
+            filter[group][i] = value;
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int q = 0; q < inputs; q++)
+        {
+#pragma unroll
+            for (int ky = 0; ky < K; ky++)
+            {
+#pragma unroll
+                for (int kx = 0; kx < K; kx++)
+                {
+                    const int k = (q * K + ky) * K + kx;
+#pragma unroll
+                    for (int f = 0; f < filters; f++)
+                    {
+                        const float w = filter[group][(oc + f * 8) * taps + k];
+#pragma unroll
+                        for (int r = 0; r < 4; r++)
+                            sum[f][r] = fmaf(window[group][(q * rows + 2 * r + ky) * pitch + 2 * x + kx], w, sum[f][r]);
+                    }
+                }
+            }
+        }
+        if constexpr (groups > 1)
+            __syncthreads();
+    }
+
+    if constexpr (groups > 1)
+    {
+        // Reuse the filter tile after the last reduction step.
+        static_assert(channels * taps >= threads * filters * 4);
+#pragma unroll
+        for (int f = 0; f < filters; f++)
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+                filter[group][(f * 4 + r) * threads + tid] = sum[f][r];
+        __syncthreads();
+        if (group != 0)
+            return;
+#pragma unroll
+        for (int f = 0; f < filters; f++)
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+#pragma unroll
+                for (int g = 1; g < groups; g++)
+                    sum[f][r] += filter[g][(f * 4 + r) * threads + tid];
+    }
+
+    if (x0 + x >= outw)
+        return;
+#pragma unroll
+    for (int f = 0; f < filters; f++)
+    {
+        const int p = oc0 + oc + f * 8;
+        if (p >= outch)
+            continue;
+        const float b = bias ? bias[p] : 0.f;
+#pragma unroll
+        for (int r = 0; r < 4; r++)
+        {
+            if (y0 + r >= outh)
+                continue;
+            const float v = convolution_cuda_activation(sum[f][r] + b, activation, param0, param1);
+            output[(size_t)p * out_cstep + (size_t)(y0 + r) * outw + x0 + x] = sizeof(T) == 2 ? (T)pack16(v, bf16) : (T)v;
+        }
+    }
+}
+
+static bool use_stride2(const CudaMat& input, const CudaMat& output, int kw, int kh, int sw, int sh, int dw, int dh)
+{
+    return input.dims == 3 && sw == 2 && sh == 2 && dw == 1 && dh == 1 && kw == kh &&
+           ((kw == 7 && input.c == 3) || (kw == 3 && input.c >= 16)) &&
+           output.c >= 16 && output.c <= 16 * 65535 && output.h <= 4 * 65535;
+}
+
+template<int K, typename T>
+static int convolution_stride2(const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
+                               int left, int top, float pad, int activation, float param0, float param1, bool bf16)
+{
+    constexpr int width = K == 7 ? 16 : 8;
+    constexpr int channels = K == 7 ? 32 : 16;
+    const dim3 threads_per_block(width * 8, K == 7 ? 1 : 4);
+    const dim3 blocks_per_grid((output.w - 1) / width + 1, (output.h - 1) / 4 + 1, (output.c - 1) / channels + 1);
+    convolution_stride2_kernel<K><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        (const T*)input.gpu_data, (const T*)weights.gpu_data, (const float*)bias.gpu_data, (T*)output.gpu_data,
+        input.w, input.h, output.w, output.h, input.cstep, output.cstep, input.c, output.c,
+        left, top, pad, activation, param0, param1, bf16);
+    return convolution_check_launch();
+}
+
 struct ConvolutionGeometry16
 {
     int w, h, d, outw, outh, n, k, outch;
@@ -1255,6 +1409,14 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
     const unsigned short* in = (const unsigned short*)input.gpu_data;
     unsigned short* out = (unsigned short*)output.gpu_data;
     const dim3 grid((g.n - 1) / 128 + 1, g.outch < 65535 ? g.outch : 65535);
+    if (handle && !half_arithmetic && input.elemsize == 2u && weights.elemsize == 2u &&
+        use_stride2(input, output, g.kw, g.kh, g.sw, g.sh, g.dw, g.dh))
+    {
+        if (g.kw == 7)
+            return convolution_stride2<7, unsigned short>(input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
+        return convolution_stride2<3, unsigned short>(input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
+    }
+
     // Small convolutions and dynamic filters can fuse bias and activation in one launch.
     if (handle && input.elemsize == 2u && weights.elemsize == 2u && (size_t)g.n * g.k * g.outch >= 128 * 1024)
     {
@@ -1582,6 +1744,13 @@ int Convolution_cuda::convolution_cuda(
     const bool use_im2col3x3 = is_3x3 && stride_w == stride_h && (stride_w == 1 || stride_w == 2) && inch <= 65535;
     const float param0 = activation_params.w > 0 ? activation_params[0] : 0.f;
     const float param1 = activation_params.w > 1 ? activation_params[1] : 0.f;
+    if (use_stride2(input_blob, output_blob, kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h))
+    {
+        if (kernel_w == 7)
+            return convolution_stride2<7, float>(input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
+        return convolution_stride2<3, float>(input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
+    }
+
     if (input_blob.dims == 3 && use_im2col3x3 && stride_w == 2 && inch == 3 && M % 4 == 0 && M <= 32)
     {
         convolution_rgb3x3s2_kernel<<<dim3((outw + 31) / 32, (outh + 3) / 4, M / 4), dim3(32, 4)>>>(
