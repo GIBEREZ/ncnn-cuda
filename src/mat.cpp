@@ -1449,7 +1449,7 @@ CudaMat CudaMat::reshape(int w, int h) const
     m.d = 1;
     m.c = 1;
 
-    m.cstep = alignSize(w * elemsize, 16) / elemsize;
+    m.cstep = alignSize(static_cast<size_t>(w) * h * elemsize, 16) / elemsize;
     m.alloc_bytes = alignSize(total() * elemsize, 16);
 
     return std::move(m);
