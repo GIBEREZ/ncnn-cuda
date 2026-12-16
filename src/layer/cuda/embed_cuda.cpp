@@ -34,6 +34,9 @@ namespace ncnn {
         const int ret = params.load_param(pd);
         if (ret != 0)
             return ret;
+        // Q8_0 has an untagged table and one FP16 multiplier per 32 weights.
+        if (params.quantize_term == 900)
+            return embed_error("load_param", "Q8_0 embedding weights are unsupported");
         if (params.num_output <= 0 || params.input_dim <= 0
             || (long long)params.num_output * params.input_dim != params.weight_data_size)
             return embed_error("load_param", "invalid embedding table dimensions");

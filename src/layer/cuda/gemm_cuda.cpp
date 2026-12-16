@@ -24,53 +24,25 @@ namespace ncnn {
 #if NCNN_WEIGHT_QUANT
     int Gemm_cuda::load_weight_params(const ParamDict& pd)
     {
-        // This branch's CPU Gemm predates DiT and rejects transposed W4/W6.
-        // Read its common fields without routing packed B through legacy INT8.
-        ParamDict common = pd;
-        common.set(18, 0);
-        const int ret = Gemm::load_param(common);
+        const int ret = Gemm::load_param(pd);
         if (ret != 0)
             return ret;
 
-        quantize_term = pd.get(18, 0);
-        quant = {};
-        quant.rotation = pd.get(23, 0);
-        if (constantA || constantB != 1 || transB != 1 || constantN <= 0 || constantK <= 0
-            || output_elempack > 1 || (transA != 0 && transA != 1)
+        if (output_elempack > 1 || (transA != 0 && transA != 1)
             || (output_transpose != 0 && output_transpose != 1) || (output_N1M != 0 && output_N1M != 1))
         {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed  weight quantization requires dynamic A, transposed constant B and pack1");
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid quantized matrix layout or output packing");
             return -1;
         }
 
-        const bool channel = quantize_term == 901 || quantize_term == 902;
-        if (channel || quantize_term == 900)
-        {
-            quant.bits = 8;
-            quant.block_size = channel ? constantK : 32;
-            if ((!channel && constantK % 32 != 0) || (quantize_term == 902 && constantK > INT_MAX / (128 * 128)))
-            {
-                NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid K=%d for quantize_term=%d", constantK, quantize_term);
-                return -1;
-            }
-        }
-        else if (get_weight_block_quantize_params(quant.bits, quant.block_size, quant.input_scale) != 0)
-        {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed  unknown weight format %d", quantize_term);
-            return -1;
-        }
-
-        if (quant.rotation)
-        {
-            int group = quant.rotation;
-            while (group > 1 && group % 4 == 0)
-                group /= 4;
-            if (!channel || quant.rotation < 4 || group != 1 || constantK % quant.rotation != 0)
-            {
-                NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid rotation group %d", quant.rotation);
-                return -1;
-            }
-        }
+        // CUDA accepts half-width activations for all supported weight formats.
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+        quant = {};
+        quant.bits = weight_bits;
+        quant.block_size = weight_block_size ? weight_block_size : constantK;
+        quant.input_scale = weight_has_input_scale;
+        quant.rotation = weight_rotation;
 
         // All INT8 options default to true. W4A8 requires a separate opt-in
         // at model load and keeps exactly the same bytes as the W4A16 model.
