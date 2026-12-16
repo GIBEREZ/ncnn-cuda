@@ -1,49 +1,89 @@
+![ncnn](images/128-ncnn.png)
+
 # ncnn-cuda
 
-ncnn-cuda 基于 [Tencent/ncnn](https://github.com/Tencent/ncnn)，为 NVIDIA GPU 增加 CUDA 推理后端。当前 CUDA 开发和验证范围为 **batch=1、FP32**，以 NCNN CPU 实现为正确性基准。算子覆盖随开发推进，算子在当前设备上的验证结果以相应的 `test_<算子名>` 为准。
+**English** | [简体中文](README.zh.md)
 
-## 获取源码
+[![License](https://img.shields.io/badge/license-BSD_3_Clause-blue.svg?style=for-the-badge)](LICENSE.txt)
 
-```sh
-git clone --recurse-submodules https://github.com/GIBEREZ/ncnn-cuda.git
+ncnn-cuda adds a high-performance CUDA backend to [ncnn](https://github.com/Tencent/ncnn) for inference on NVIDIA GPUs.
+It uses the ncnn C++ API and the standard `.param` and `.bin` model files.
+The backend supports **FP32, BF16 and FP16**, with **INT8** support for selected operators.
+CUDA inference has been tested with **Ultralytics YOLO26** and **MiniMax-H3**.
+
+ncnn-cuda 为 [ncnn](https://github.com/Tencent/ncnn) 提供面向 NVIDIA GPU 的高性能 CUDA 推理后端，沿用 ncnn 的 C++ 接口和 `.param`、`.bin` 模型格式。
+支持 **FP32、BF16、FP16** 推理，部分算子支持 **INT8** 量化推理。已跑通 **YOLO26（YOLOv26）** 系列模型和 **MiniMax-H3** 文生音视频测试。
+
+---
+
+## Quick Start
+
+Set `net.opt.use_cuda` before loading the model. Replace the input shape, data and blob names with those of your model.
+
+```cpp
+#include "net.h"
+
+int main()
+{
+    ncnn::Net net;
+    net.opt.use_cuda = true;
+
+    if (net.load_param("model.ncnn.param") || net.load_model("model.ncnn.bin"))
+        return -1;
+
+    ncnn::Mat in(224, 224, 3);
+    in.fill(0.f);
+
+    ncnn::Extractor ex = net.create_extractor();
+    if (ex.input("in0", in))
+        return -1;
+
+    ncnn::Mat out;
+    return ex.extract("out0", out);
+}
+```
+
+Use [pnnx](tools/pnnx) to convert PyTorch or ONNX models to ncnn. Available storage, arithmetic and accumulation precisions depend on the operator and GPU.
+
+---
+
+## Build
+
+For Windows x64, install CMake, Ninja, the CUDA Toolkit and cuDNN. Set `CUDA_PATH` to the toolkit directory and make sure it includes the cuDNN headers and libraries. Run the following commands in an x64 MSVC developer shell.
+
+```shell
+git clone --recursive https://github.com/GIBEREZ/ncnn-cuda.git
 cd ncnn-cuda
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNCNN_CUDA=ON -DNCNN_VULKAN=ON
+cmake --build build --target ncnn
 ```
 
-已有工作副本可以执行 `git submodule update --init --recursive`。Vulkan 构建使用 `glslang` 子模块，提交指针与同步的 NCNN 上游版本对应。
+CUDA and Vulkan can be built together. Select one GPU backend per network.
 
-## 构建 CUDA 后端
+---
 
-下面以 Windows x64 为例。在配置了 MSVC x64 的开发终端中运行命令。安装 CMake、NVIDIA CUDA Toolkit 和 cuDNN，并将 `CUDA_PATH` 指向包含 CUDA 和 cuDNN 头文件及库的工具包目录。
+## Model and Workload Coverage
 
-```sh
-cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DNCNN_CUDA=ON -DNCNN_VULKAN=OFF -DNCNN_BUILD_TESTS=ON -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF
-cmake --build build-cuda --config Release --parallel
-```
+- **[YOLO26](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA)** — 35 models across seven tasks, including object detection, segmentation and pose estimation.
+- **MiniMax-H3** — A single text prompt generated 124 frames at 832 × 480 and 32 kHz stereo audio on a GeForce RTX 4080 SUPER. The run used W4A8 for quantized Gemm layers.
 
-构建生成 `ncnn` 库和 `ncnn_cuda` 本地调试示例。运行示例前，按本地模型修改 [main.cpp](main.cpp) 中的模型路径和输入形状。CUDA 和 Vulkan 使用各自的构建目录，Vulkan 配置使用 `-DNCNN_CUDA=OFF -DNCNN_VULKAN=ON`。
+### YOLO26 benchmark
 
-## 验证算子
+In the [35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md), CUDA had lower mean latency than Vulkan on 33 models. The table shows the five object detectors at 640 × 640.
 
-```sh
-ctest --test-dir build-cuda -C Release -R "test_(relu|binaryop|innerproduct)$" --output-on-failure
-```
+| Model | CPU (ms) | Vulkan (ms) | CUDA (ms) |
+| --- | ---: | ---: | ---: |
+| YOLO26n | 31.132 | 5.268 | 5.002 |
+| YOLO26s | 82.253 | 6.649 | 5.004 |
+| YOLO26m | 194.601 | 9.710 | 6.980 |
+| YOLO26l | 234.418 | 11.912 | 8.983 |
+| YOLO26x | 406.532 | 32.273 | 12.568 |
 
-开发 CUDA 算子时，先通过对应的 CPU/CUDA 一致性测试，再用 Release 构建进行性能测试。通用用法、模型转换和平台配置参见 [NCNN 上游文档](https://github.com/Tencent/ncnn) 和[构建指南](docs/how-to-build/how-to-build.md)。
+The benchmark used [ncnn-cuda `ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04) on Windows x64 with an AMD Ryzen 5 7500F (6 threads) and an NVIDIA GeForce RTX 4080 SUPER. All backends used FP32 and a batch size of 1.
+Each result is the mean of 20 runs after one warm-up. GPU timings include input upload and output readback. All timings exclude preprocessing and postprocessing.
 
-## 同步 NCNN 上游
+---
 
-本项目保留自己的 `.github/workflows/`。首次同步前，可用 `git remote add upstream https://github.com/Tencent/ncnn.git` 配置上游。同步时从干净的工作区开始，在完成合并提交前把整个工作流目录恢复为合并前的版本。
+## License
 
-```sh
-git fetch upstream master
-git merge --no-ff --no-commit upstream/master
-git rm -r -f -- .github/workflows/
-git restore --source=HEAD --staged --worktree -- .github/workflows/
-git diff --cached --exit-code HEAD -- .github/workflows/
-```
-
-工作流目录的暂存差异应为空。解决其余冲突并完成验证后，再提交合并。
-
-## 许可证
-
-[BSD 3-Clause](LICENSE.txt)
+[BSD 3 Clause](LICENSE.txt)
