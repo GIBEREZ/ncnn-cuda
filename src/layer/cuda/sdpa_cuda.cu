@@ -979,6 +979,278 @@ __global__ void sdpa_store_output_kernel(const float* src, unsigned short* dst, 
     }
 }
 
+// One block shares a 32-key tile across four warps of 16 query rows.
+// No attention scores or partial results are written to global memory.
+#if __CUDA_ARCH__ >= 800
+template<int Dim>
+static __device__ __forceinline__ unsigned int sdpa_flash_address(uint4* tile, int row, int vector)
+{
+    // Each 8 x 8 matrix occupies distinct banks for ldmatrix.
+    return (unsigned int)__cvta_generic_to_shared(tile + row * (Dim / 8) + (vector ^ (row & 7)));
+}
+
+template<int Dim>
+static __device__ __forceinline__ void sdpa_flash_copy(uint4* tile, const unsigned short* src, int length, int width)
+{
+    #pragma unroll
+    for (int i = 0; i < 32 * (Dim / 8); i += 128)
+    {
+        const int index = i + threadIdx.x;
+        const int row = index / (Dim / 8);
+        const int col = index % (Dim / 8);
+        const unsigned int dst = sdpa_flash_address<Dim>(tile, row, col);
+        const bool valid = row < length && col * 8 < width;
+        const uint4* ptr = reinterpret_cast<const uint4*>(src) + (valid ? row * (width / 8) + col : 0);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" : : "r"(dst), "l"(ptr), "r"(valid ? 16 : 0) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" : : : "memory");
+}
+
+template<bool BF16>
+static __device__ __forceinline__ void sdpa_flash_mma(float* d, const unsigned int* a, unsigned int b0, unsigned int b1)
+{
+    if (BF16)
+    {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+    else
+    {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+}
+
+// Keep both the rounded probability and its residual for PV.
+template<bool BF16>
+static __device__ __forceinline__ unsigned int sdpa_flash_pair(float x, float y)
+{
+    unsigned int bits;
+    if (BF16)
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(y), "f"(x));
+    else
+        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(y), "f"(x));
+    return bits;
+}
+
+template<bool BF16>
+static __device__ __forceinline__ void sdpa_flash_probability(float x, float y, float scale, unsigned int& hi, unsigned int& lo)
+{
+    x *= scale;
+    y *= scale;
+    hi = sdpa_flash_pair<BF16>(x, y);
+    const float a = BF16 ? __uint_as_float(hi << 16) : __half2float(__ushort_as_half((unsigned short)hi));
+    const float b = BF16 ? __uint_as_float(hi & 0xffff0000u) : __half2float(__ushort_as_half((unsigned short)(hi >> 16)));
+    lo = sdpa_flash_pair<BF16>(x - a, y - b);
+}
+#endif // __CUDA_ARCH__ >= 800
+
+template<int Dim, bool BF16, bool Padded>
+static __global__ void sdpa_flash_kernel(const unsigned short* __restrict__ query, const unsigned short* __restrict__ key,
+                                          const unsigned short* __restrict__ value, unsigned short* __restrict__ output, SDPACudaParam p)
+{
+#if __CUDA_ARCH__ >= 800
+    __shared__ uint4 ktile[32 * (Dim / 8)];
+    __shared__ uint4 vtile[32 * (Dim / 8)];
+    const int head = blockIdx.y;
+    const int kv_head = head / p.num_heads_per_group;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 64 + (threadIdx.x / 32) * 16 + lane / 4;
+    const int pair = lane & 3;
+    // Only the shared tiles and fragments are padded. Global strides stay native.
+    const int qk_width = Padded ? p.embed_dim : Dim;
+    const int v_width = Padded ? p.out_embed_dim : Dim;
+    const unsigned short* q = query + (size_t)head * p.query_cstep;
+    const unsigned short* k = key + (size_t)kv_head * p.key_cstep;
+    const unsigned short* v = value + (size_t)kv_head * p.value_cstep;
+    unsigned int qa[Dim / 16][4];
+    #pragma unroll
+    for (int r = 0; r < 2; r++)
+    {
+        const int index = min(row + r * 8, p.src_seqlen - 1);
+        const unsigned int* qr = reinterpret_cast<const unsigned int*>(q + (size_t)index * qk_width);
+        #pragma unroll
+        for (int d = 0; d < Dim / 16; d++)
+        {
+            qa[d][r] = d * 16 < qk_width ? qr[d * 8 + pair] : 0;
+            qa[d][r + 2] = d * 16 + 8 < qk_width ? qr[d * 8 + pair + 4] : 0;
+        }
+    }
+
+    float maximum[2] = {-FLT_MAX, -FLT_MAX};
+    float denominator[2] = {};
+    float acc[Dim / 8][4] = {};
+    // Power-of-two scaling avoids overflowing the unnormalized BF16 value
+    // sum and keeps small FP16 probabilities representable until normalization.
+    const float probability_scale = BF16 ? ldexpf(1.f, __clz(p.dst_seqlen) - 32) : 32768.f;
+    sdpa_flash_copy<Dim>(ktile, k, p.dst_seqlen, qk_width);
+    for (int start = 0; start < p.dst_seqlen; start += 32)
+    {
+        const int length = p.dst_seqlen - start;
+        asm volatile("cp.async.wait_group 0;" : : : "memory");
+        __syncthreads();
+        sdpa_flash_copy<Dim>(vtile, v + (size_t)start * v_width, length, v_width);
+        float scores[4][4] = {};
+        #pragma unroll
+        for (int d = 0; d < Dim / 16; d++)
+        {
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                const unsigned int addr = sdpa_flash_address<Dim>(ktile, j * 8 + (lane & 7), d * 2 + ((lane >> 3) & 1));
+                unsigned int b0, b1;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(addr) : "memory");
+                sdpa_flash_mma<BF16>(scores[j], qa[d], b0, b1);
+            }
+        }
+
+        asm volatile("cp.async.wait_group 0;" : : : "memory");
+        __syncthreads();
+        if (length > 32)
+            sdpa_flash_copy<Dim>(ktile, k + (size_t)(start + 32) * qk_width, length - 32, qk_width);
+
+        // Four lanes hold a row of eight scores for each MMA fragment.
+        // Rescale the previous numerator and denominator to the new maximum.
+        #pragma unroll
+        for (int r = 0; r < 2; r++)
+        {
+            float m = maximum[r];
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                #pragma unroll
+                for (int t = 0; t < 2; t++)
+                {
+                    float& score = scores[j][2 * r + t];
+                    score = j * 8 + 2 * pair + t < length ? score * p.scale : -INFINITY;
+                    m = fmaxf(m, score);
+                }
+            }
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            const float correction = expf(maximum[r] - m);
+            maximum[r] = m;
+            float partial = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+            {
+                #pragma unroll
+                for (int t = 0; t < 2; t++)
+                {
+                    float& score = scores[j][2 * r + t];
+                    score = expf(score - m);
+                    partial += score;
+                }
+            }
+            denominator[r] = denominator[r] * correction + partial;
+            #pragma unroll
+            for (int d = 0; d < Dim / 8; d++)
+            {
+                acc[d][2 * r] *= correction;
+                acc[d][2 * r + 1] *= correction;
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 2; j++)
+        {
+            unsigned int hi[4], lo[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                const float* x = scores[2 * j + i / 2] + (i & 1) * 2;
+                sdpa_flash_probability<BF16>(x[0], x[1], probability_scale, hi[i], lo[i]);
+            }
+            #pragma unroll
+            for (int d = 0; d < Dim / 8; d++)
+            {
+                const unsigned int addr = sdpa_flash_address<Dim>(vtile, j * 16 + (lane & 15), d);
+                unsigned int b0, b1;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];" : "=r"(b0), "=r"(b1) : "r"(addr) : "memory");
+                sdpa_flash_mma<BF16>(acc[d], hi, b0, b1);
+                sdpa_flash_mma<BF16>(acc[d], lo, b0, b1);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 2; r++)
+    {
+        float sum = denominator[r];
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        if (row + r * 8 >= p.src_seqlen)
+            continue;
+        const float norm = 1.f / (sum * probability_scale);
+        unsigned short* dst = output + (size_t)head * p.output_cstep + (size_t)(row + r * 8) * v_width;
+        #pragma unroll
+        for (int d = 0; d < Dim / 8; d++)
+        {
+            if (d * 8 >= v_width)
+                continue;
+            #pragma unroll
+            for (int t = 0; t < 2; t++)
+            {
+                const float result = acc[d][r * 2 + t] * norm;
+                SDPABFloat bf;
+                bf = result;
+                dst[d * 8 + 2 * pair + t] = BF16 ? bf.bits : __half_as_ushort(__float2half_rn(result));
+            }
+        }
+    }
+#endif // __CUDA_ARCH__ >= 800
+}
+
+template<int Dim, bool BF16, bool Padded = false>
+static int sdpa_cuda_launch_flash(const CudaMat& query, const CudaMat& key, const CudaMat& value,
+                                  CudaMat& output, float scale, int heads_per_group)
+{
+    int device;
+    cudaError_t err = cudaGetDevice(&device);
+    static thread_local int last_device = -1;
+    static thread_local bool available = false;
+    if (err == cudaSuccess && device != last_device)
+    {
+        // A newer GPU may still be using a pre-Ampere PTX image.
+        cudaFuncAttributes attr;
+        err = cudaFuncGetAttributes(&attr, sdpa_flash_kernel<Dim, BF16, Padded>);
+        if (err == cudaSuccess)
+        {
+            available = attr.ptxVersion >= 80 && attr.binaryVersion >= 80;
+            last_device = device;
+        }
+    }
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  query flash kernel capability  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    if (!available)
+        return 1;
+
+    SDPACudaParam p = {};
+    p.src_seqlen = query.h;
+    p.dst_seqlen = key.h;
+    p.embed_dim = query.w;
+    p.out_embed_dim = value.w;
+    p.num_heads_per_group = heads_per_group;
+    p.query_cstep = query.cstep;
+    p.key_cstep = key.cstep;
+    p.value_cstep = value.cstep;
+    p.output_cstep = output.cstep;
+    p.scale = scale;
+    const int threads_per_block = 128;
+    const dim3 blocks_per_grid((query.h - 1) / 64 + 1, query.c);
+    sdpa_flash_kernel<Dim, BF16, Padded><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        static_cast<const unsigned short*>(query.gpu_data), static_cast<const unsigned short*>(key.gpu_data),
+        static_cast<const unsigned short*>(value.gpu_data), static_cast<unsigned short*>(output.gpu_data), p);
+    return sdpa_cuda_check_error();
+}
+
 static int sdpa_cuda_launch_cublas_attention(const CudaMat& query, const CudaMat& key, const CudaMat& value,
                                              CudaMat& output, float scale, int num_heads_per_group,
                                              const SDPAWorkspace& workspace, void*& handle_ptr, bool bf16)
@@ -1313,6 +1585,28 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
     if (query.elemsize == 2u || (mask && mask->elemsize == 2u))
     {
         const int heads_per_group = query.c / key.c;
+        if (!mask && !kv_cache && query.h >= 64 && key.h >= 64 && key.h <= INT_MAX - 31 && query.c <= 65535
+                && query.w >= 64 && query.w <= 128 && value.w >= 64 && value.w <= 128 && ((query.w | value.w) & 7) == 0
+                && ((query.cstep | key.cstep | value.cstep | output_blobs[0].cstep) & 7) == 0
+                && (((uintptr_t)query.gpu_data | (uintptr_t)key.gpu_data | (uintptr_t)value.gpu_data | (uintptr_t)output_blobs[0].gpu_data) & 15) == 0)
+        {
+            int ret;
+            if (query.w == 128 && value.w == 128)
+                ret = opt.use_bf16_storage
+                    ? sdpa_cuda_launch_flash<128, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group)
+                    : sdpa_cuda_launch_flash<128, false>(query, key, value, output_blobs[0], actual_scale, heads_per_group);
+            else if (query.w == 64 && value.w == 64)
+                ret = opt.use_bf16_storage
+                    ? sdpa_cuda_launch_flash<64, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group)
+                    : sdpa_cuda_launch_flash<64, false>(query, key, value, output_blobs[0], actual_scale, heads_per_group);
+            else
+                ret = opt.use_bf16_storage
+                    ? sdpa_cuda_launch_flash<128, true, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group)
+                    : sdpa_cuda_launch_flash<128, false, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group);
+            if (ret != 1)
+                return ret;
+        }
+
         // A small prefill takes less time in the fused kernel than casting four tensors.
         if (!mask && query.h >= 96 && key.h >= 96 && query.w >= 64 && value.w >= 64
                 && (size_t)query.h * query.c * key.h >= 256u * 1024u)
