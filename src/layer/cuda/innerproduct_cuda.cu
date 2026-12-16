@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -145,6 +146,83 @@ namespace ncnn {
             if (lane == 0)
                 output[col] = epilogue.apply(sum, col);
         }
+    }
+
+    // For 2-4 dense rows, each block reuses one filter across all input rows.
+    template<int rows, bool vectorized, typename T>
+    static __global__ void innerproduct_small_matrix_kernel(const T* __restrict__ input, const float* __restrict__ weights,
+                                                            T* output, int n, int k, InnerProductEpilogue epilogue)
+    {
+        const int col = blockIdx.x;
+        const int tid = threadIdx.x;
+        weights += (size_t)col * k;
+        float sums[rows] = {};
+
+        if (vectorized)
+        {
+            #pragma unroll 2
+            for (int i = tid; i < k / 4; i += blockDim.x)
+            {
+                const float4 w = reinterpret_cast<const float4*>(weights)[i];
+                #pragma unroll
+                for (int r = 0; r < rows; r++)
+                {
+                    const InnerProductInput4<T> x = reinterpret_cast<const InnerProductInput4<T>*>(input + (size_t)r * k)[i];
+                    sums[r] += x.x * w.x;
+                    sums[r] += x.y * w.y;
+                    sums[r] += x.z * w.z;
+                    sums[r] += x.w * w.w;
+                }
+            }
+        }
+        else
+        {
+            #pragma unroll 4
+            for (unsigned int i = tid; i < k; i += blockDim.x)
+            {
+                const float w = weights[i];
+                #pragma unroll
+                for (int r = 0; r < rows; r++)
+                    sums[r] += input[(size_t)r * k + i] * w;
+            }
+        }
+
+        const int lane = tid % 32;
+        const int warp = tid / 32;
+        __shared__ float partial[rows][8];
+        #pragma unroll
+        for (int r = 0; r < rows; r++)
+        {
+            #pragma unroll
+            for (int shift = 16; shift > 0; shift >>= 1)
+                sums[r] += __shfl_down_sync(0xffffffff, sums[r], shift);
+            if (lane == 0)
+                partial[r][warp] = sums[r];
+        }
+        __syncthreads();
+
+        // One warp per input row reduces the block's four or eight partial sums.
+        if (warp < rows)
+        {
+            float sum = lane < blockDim.x / 32 ? partial[warp][lane] : 0.f;
+            #pragma unroll
+            for (int shift = 4; shift > 0; shift >>= 1)
+                sum += __shfl_down_sync(0xffffffff, sum, shift);
+            if (lane == 0)
+                output[(size_t)warp * n + col] = epilogue.apply(sum, col);
+        }
+    }
+
+    template<int rows, typename T>
+    static int launch_innerproduct_small_matrix(const T* input, const float* weights, T* output, int n, int k, InnerProductEpilogue epilogue)
+    {
+        const int threads_per_block = k < 8192 ? 128 : 256;
+        const int blocks_per_grid = n;
+        if (k % 4 == 0 && (uintptr_t)input % alignof(InnerProductInput4<T>) == 0 && (uintptr_t)weights % alignof(float4) == 0)
+            innerproduct_small_matrix_kernel<rows, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, weights, output, n, k, epilogue);
+        else
+            innerproduct_small_matrix_kernel<rows, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, weights, output, n, k, epilogue);
+        return cudaGetLastError();
     }
 
     // Matrix inputs reuse each tile of weights across 16 input rows.
@@ -288,6 +366,12 @@ namespace ncnn {
             else
                 innerproduct_vector_kernel<false><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
         }
+        else if (output.h == 2)
+            return launch_innerproduct_small_matrix<2>(x, w, y, output.w, num_input, epilogue);
+        else if (output.h == 3)
+            return launch_innerproduct_small_matrix<3>(x, w, y, output.w, num_input, epilogue);
+        else if (output.h == 4)
+            return launch_innerproduct_small_matrix<4>(x, w, y, output.w, num_input, epilogue);
         else
         {
             const dim3 block(16, 16);
