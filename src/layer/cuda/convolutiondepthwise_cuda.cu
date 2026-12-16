@@ -92,6 +92,48 @@ struct Depthwise16Params
     bool weight_float, bias_float;
 };
 
+// One thread computes two adjacent output rows. The overlapping input rows
+// are widened once and feed both accumulators in kernel-row order.
+template<int K, int Stride, bool BF16>
+static __global__ void convolutiondepthwise_rows16_kernel(const unsigned short* input, const unsigned short* weights,
+                                                         const float* bias, unsigned short* output, Depthwise16Params p)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    if (x >= p.outw || y >= p.outh)
+        return;
+
+    const int q = blockIdx.z;
+    const int x0 = x * Stride - p.left;
+    const int y0 = y * Stride - p.top;
+    const unsigned short* src = input + q * p.in_step;
+    const unsigned short* filter = weights + q * p.weight_step;
+    float first = bias ? bias[q] : 0.f;
+    float second = first;
+
+#pragma unroll
+    for (int r = 0; r < K + Stride; r++)
+    {
+        const int iy = y0 + r;
+#pragma unroll
+        for (int k = 0; k < K; k++)
+        {
+            const int ix = x0 + k;
+            const float v = (unsigned)iy < (unsigned)p.inh && (unsigned)ix < (unsigned)p.inw
+                                ? unpack16(src[(size_t)iy * p.inw + ix], BF16) : p.pad;
+            if (r < K)
+                first = fmaf(v, unpack16(filter[r * K + k], BF16), first);
+            if (r >= Stride)
+                second = fmaf(v, unpack16(filter[(r - Stride) * K + k], BF16), second);
+        }
+    }
+
+    unsigned short* dst = output + q * p.out_step + (size_t)y * p.outw + x;
+    dst[0] = pack16(convolutiondepthwise_activation(first, p.activation, p.param0, p.param1), BF16);
+    if (y + 1 < p.outh)
+        dst[p.outw] = pack16(convolutiondepthwise_activation(second, p.activation, p.param0, p.param1), BF16);
+}
+
 template<bool BF16, bool HalfProduct, typename T>
 static __global__ void convolutiondepthwise_depthwise16_kernel(const T* input, const void* weights, const void* bias,
                                                               T* output, int outch, Depthwise16Params p)
@@ -831,6 +873,12 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     const int threads = 256;
     const bool depthwise = inch == group && output_channels == group;
 
+    const bool rows16 = depthwise && low && narrow_weights && (opt.use_bf16_storage || !opt.use_fp16_arithmetic)
+                        && (!bias_term || (bias_blob.elemsize == sizeof(float) && bias_blob.c == 1))
+                        && dilation_w == 1 && dilation_h == 1 && stride_w == stride_h
+                        && (stride_w == 1 || stride_w == 2) && output_channels <= 65535 && outh <= 8 * 65535
+                        && ((kernel_w == 3 && kernel_h == 3) || (kernel_w == 5 && kernel_h == 5 && stride_w == 1));
+
 #if NCNN_INT8
     if (quantized)
     {
@@ -857,8 +905,6 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
 #endif // NCNN_INT8
     if (low || narrow_weights)
     {
-        const int block = 128;
-        const dim3 grid((outw * outh - 1) / block + 1, output_channels < 65535 ? output_channels : 65535);
         const Depthwise16Params p = {
             inw, inh, outw, outh, inch / group, output_channels / group, kernel_w, kernel_h,
             stride_w, stride_h, dilation_w, dilation_h, effective_pad_left, effective_pad_top,
@@ -868,21 +914,48 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         };
         const unsigned short* in = (const unsigned short*)input_blob.gpu_data;
         unsigned short* out = (unsigned short*)output_blob.gpu_data;
-        if (!low)
+        if (rows16)
         {
-            // FP32 activations keep their storage and FP32 arithmetic even
-            // when the pipeline owns a 16-bit filter.
+            const unsigned short* filters = (const unsigned short*)weight_blob.gpu_data;
+            const unsigned int columns = outw <= 8 ? 8 : outw <= 16 ? 16 : 32;
+            const dim3 threads_per_block(columns, 4);
+            const dim3 blocks_per_grid((outw - 1) / columns + 1, (outh - 1) / 8 + 1, output_channels);
             if (opt.use_bf16_storage)
-                convolutiondepthwise_depthwise16_kernel<true, false><<<grid, block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+            {
+                if (kernel_w == 5)
+                    convolutiondepthwise_rows16_kernel<5, 1, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                else if (stride_w == 2)
+                    convolutiondepthwise_rows16_kernel<3, 2, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                else
+                    convolutiondepthwise_rows16_kernel<3, 1, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+            }
+            else if (kernel_w == 5)
+                convolutiondepthwise_rows16_kernel<5, 1, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+            else if (stride_w == 2)
+                convolutiondepthwise_rows16_kernel<3, 2, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
             else
-                convolutiondepthwise_depthwise16_kernel<false, false><<<grid, block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+                convolutiondepthwise_rows16_kernel<3, 1, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
         }
-        else if (opt.use_bf16_storage)
-            convolutiondepthwise_depthwise16_kernel<true, false><<<grid, block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
-        else if (opt.use_fp16_arithmetic)
-            convolutiondepthwise_depthwise16_kernel<false, true><<<grid, block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
         else
-            convolutiondepthwise_depthwise16_kernel<false, false><<<grid, block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+        {
+            const int threads_per_block = 128;
+            const dim3 blocks_per_grid((unsigned int)(((size_t)outw * outh - 1) / threads_per_block + 1), output_channels < 65535 ? output_channels : 65535);
+            if (!low)
+            {
+                // FP32 activations keep their storage and FP32 arithmetic even
+                // when the pipeline owns a 16-bit filter.
+                if (opt.use_bf16_storage)
+                    convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+                else
+                    convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+            }
+            else if (opt.use_bf16_storage)
+                convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+            else if (opt.use_fp16_arithmetic)
+                convolutiondepthwise_depthwise16_kernel<false, true><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+            else
+                convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+        }
     }
     else if (depthwise)
     {
