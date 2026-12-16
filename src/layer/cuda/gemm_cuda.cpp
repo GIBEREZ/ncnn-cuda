@@ -8,6 +8,7 @@
 #include <cuda_runtime_api.h>
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace ncnn {
@@ -20,17 +21,100 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
+#if NCNN_WEIGHT_QUANT
+    int Gemm_cuda::load_weight_params(const ParamDict& pd)
+    {
+        // This branch's CPU Gemm predates DiT and rejects transposed W4/W6.
+        // Read its common fields without routing packed B through legacy INT8.
+        ParamDict common = pd;
+        common.set(18, 0);
+        const int ret = Gemm::load_param(common);
+        if (ret != 0)
+            return ret;
+
+        quantize_term = pd.get(18, 0);
+        quant = {};
+        quant.rotation = pd.get(23, 0);
+        if (constantA || constantB != 1 || transB != 1 || constantN <= 0 || constantK <= 0
+            || output_elempack > 1 || (transA != 0 && transA != 1)
+            || (output_transpose != 0 && output_transpose != 1) || (output_N1M != 0 && output_N1M != 1))
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  weight quantization requires dynamic A, transposed constant B and pack1");
+            return -1;
+        }
+
+        const bool channel = quantize_term == 901 || quantize_term == 902;
+        if (channel || quantize_term == 900)
+        {
+            quant.bits = 8;
+            quant.block_size = channel ? constantK : 32;
+            if ((!channel && constantK % 32 != 0) || (quantize_term == 902 && constantK > INT_MAX / (128 * 128)))
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid K=%d for quantize_term=%d", constantK, quantize_term);
+                return -1;
+            }
+        }
+        else if (get_weight_block_quantize_params(quant.bits, quant.block_size, quant.input_scale) != 0)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  unknown weight format %d", quantize_term);
+            return -1;
+        }
+
+        if (quant.rotation)
+        {
+            int group = quant.rotation;
+            while (group > 1 && group % 4 == 0)
+                group /= 4;
+            if (!channel || quant.rotation < 4 || group != 1 || constantK % quant.rotation != 0)
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid rotation group %d", quant.rotation);
+                return -1;
+            }
+        }
+
+        // All INT8 options default to true. W4A8 requires a separate opt-in
+        // at model load and keeps exactly the same bytes as the W4A16 model.
+        if (quant.bits == 4)
+        {
+            const char* mode = getenv("NCNN_CUDA_GEMM_W4A8");
+            quant.w4a8 = mode && strcmp(mode, "1") == 0;
+        }
+        return 0;
+    }
+#endif // NCNN_WEIGHT_QUANT
+
     int Gemm_cuda::load_param(const ParamDict& pd)
     {
+#if NCNN_WEIGHT_QUANT
+        // A new K or format invalidates both the packed stride and scale count.
+        if (weight_storage == WeightQuantized)
+        {
+            weight_storage = Unprepared;
+            model_B.release();
+            model_C.release();
+            model_scales.release();
+            model_input_scales.release();
+        }
+#endif // NCNN_WEIGHT_QUANT
         one_blob_only = false;
         support_int8_storage = false;
+        const int term = pd.get(18, 0);
+        if (pd.get(23, 0) && term != 901 && term != 902)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  rotation requires channel-wise INT8 weights");
+            return -1;
+        }
+#if NCNN_WEIGHT_QUANT
+        const int ret = term >= 400 ? load_weight_params(pd) : Gemm::load_param(pd);
+#else
         const int ret = Gemm::load_param(pd);
+#endif // NCNN_WEIGHT_QUANT
         if (ret != 0)
             return ret;
 
         // Legacy INT8 uses one scale for B. Block-quantized weights have
         // a different layout and must never be read as this format.
-        if ((quantize_term && quantize_term != 2) || (output_elemtype != 0 && output_elemtype != 1))
+        if ((quantize_term && quantize_term < 400 && quantize_term != 2) || (output_elemtype != 0 && output_elemtype != 1))
         {
             NCNN_LOGE("  *  CUDA Gemm load_param failed: quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
             return -1;
@@ -44,7 +128,7 @@ namespace ncnn {
         }
 
         if ((constantA && (constantM <= 0 || constantK <= 0 || constantM > INT_MAX / constantK))
-            || (constantB && (constantN <= 0 || constantK <= 0 || constantN > INT_MAX / constantK))
+            || (constantB && (constantN <= 0 || constantK <= 0 || (term < 400 && constantN > INT_MAX / constantK)))
             || (constantC && (constant_broadcast_type_C < -1 || constant_broadcast_type_C > 4))
             || (constantC && (constant_broadcast_type_C == 1 || constant_broadcast_type_C == 2) && constantM <= 0)
             || (constantC && constant_broadcast_type_C == 3 && (constantM <= 0 || constantN <= 0 || constantM > INT_MAX / constantN))
@@ -53,7 +137,7 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Gemm load_param failed: invalid constant shapes or C broadcast type");
             return -1;
         }
-        support_int8_storage = quantize_term == 2;
+        support_int8_storage = quantize_term == 2 || quantize_term >= 800;
         return 0;
     }
 
@@ -149,6 +233,106 @@ namespace ncnn {
         return 0;
     }
 
+#if NCNN_INT8 || NCNN_WEIGHT_QUANT
+    static int gemm_cuda_load_bias(const ModelBin& mb, Mat& bias, int type, int M, int N)
+    {
+        if (type == -1)
+            return 0;
+        const int w = type == 1 ? M : type >= 3 ? N : 1;
+        const int h = type == 2 || type == 3 ? M : 1;
+        bias = type < 2 ? mb.load(w, 0) : mb.load(w, h, 0);
+        if (bias.empty() || bias.elemsize != 4u || bias.elempack != 1 || bias.w != w || bias.h != h || bias.dims > 2 || bias.n != 1)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid FP32 bias C");
+            return -100;
+        }
+        return 0;
+    }
+#endif
+
+#if NCNN_WEIGHT_QUANT
+    static bool gemm_cuda_weight_shape(const Mat& m, int w, int h, size_t elemsize)
+    {
+        return !m.empty() && m.dims == 2 && m.n == 1 && m.elempack == 1 && m.w == w && m.h == h && m.elemsize == elemsize;
+    }
+
+    int Gemm_cuda::load_weight_model(const ModelBin& mb)
+    {
+        // Each row starts on a byte boundary. ModelBin aligns the entire
+        // untagged matrix to four bytes, including the last partial block.
+        const int row_bytes = (int)(((uint64_t)constantK * quant.bits + 7) / 8);
+        const int groups = (constantK - 1) / quant.block_size + 1;
+        const bool q8_0 = quantize_term == 900;
+        const int scale_width = q8_0 ? groups * 2 : groups;
+        if (constantN > INT_MAX / row_bytes || constantN > INT_MAX / scale_width)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  packed matrix exceeds ModelBin dimensions");
+            return -100;
+        }
+        const Mat B = mb.load(row_bytes, constantN, quantize_term >= 900 ? 3 : quant.bits);
+        if (!gemm_cuda_weight_shape(B, row_bytes, constantN, 1u))
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid packed B for quantize_term=%d", quantize_term);
+            return -100;
+        }
+        Mat bias;
+        if (constantC && gemm_cuda_load_bias(mb, bias, constant_broadcast_type_C, constantM, constantN))
+            return -100;
+
+        // Q8_0 stores little-endian FP16 multipliers. DiT stores FP32
+        // multipliers (including zero), whereas block formats use divisors.
+        const Mat scales = mb.load(scale_width, constantN, q8_0 ? 3 : 1);
+        if (!gemm_cuda_weight_shape(scales, scale_width, constantN, q8_0 ? 1u : 4u))
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid B scales");
+            return -100;
+        }
+        for (int i = 0; i < groups * constantN; i++)
+        {
+            if (q8_0 ? (((const unsigned char*)scales.data)[2 * i + 1] & 0x7c) == 0x7c
+                     : !isfinite(scales[i]) || (quantize_term < 900 && scales[i] <= 0.f))
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid B scale at %d", i);
+                return -100;
+            }
+        }
+        Mat input_scales;
+        if (quant.input_scale)
+        {
+            input_scales = mb.load(constantK, 1);
+            if (input_scales.empty() || input_scales.dims != 1 || input_scales.w != constantK
+                || input_scales.elemsize != 4u || input_scales.elempack != 1 || input_scales.n != 1)
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid input scales");
+                return -100;
+            }
+            for (int k = 0; k < constantK; k++)
+            {
+                if (!isfinite(input_scales[k]))
+                {
+                    NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid input scale at %d", k);
+                    return -100;
+                }
+            }
+        }
+
+        CudaMat weights;
+        int ret = gemm_cuda_upload(B, weights, "packed B", false, false, 1u);
+        if (ret == 0 && !bias.empty())
+            ret = gemm_cuda_upload(bias, model_C, "C", false, false);
+        if (ret == 0)
+            ret = gemm_cuda_upload(scales, model_scales, "B scales", false, false, scales.elemsize);
+        if (ret == 0 && quant.input_scale)
+            ret = gemm_cuda_upload(input_scales, model_input_scales, "input scales", false, false);
+        if (ret != 0)
+            return ret;
+
+        model_B = weights;
+        weight_storage = WeightQuantized;
+        return 0;
+    }
+#endif // NCNN_WEIGHT_QUANT
+
 #if NCNN_INT8
     int Gemm_cuda::load_model_int8(const ModelBin& mb)
     {
@@ -163,18 +347,8 @@ namespace ncnn {
         }
 
         Mat bias;
-        if (constantC && constant_broadcast_type_C != -1)
-        {
-            const int type = constant_broadcast_type_C;
-            const int w = type == 1 ? constantM : type >= 3 ? constantN : 1;
-            const int h = type == 2 || type == 3 ? constantM : 1;
-            bias = type < 2 ? mb.load(w, 0) : mb.load(w, h, 0);
-            if (bias.empty() || bias.elemsize != 4u || bias.elempack != 1 || bias.w != w || bias.h != h || bias.dims > 2 || bias.n != 1)
-            {
-                NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid FP32 bias C");
-                return -100;
-            }
-        }
+        if (constantC && gemm_cuda_load_bias(mb, bias, constant_broadcast_type_C, constantM, constantN))
+            return -100;
 
         const Mat scale = mb.load(1, 1);
         if (scale.empty() || scale.elemsize != 4u || scale.elempack != 1 || scale.dims != 1 || scale.w != 1 || scale.n != 1
@@ -207,6 +381,12 @@ namespace ncnn {
         A_data.release();
         B_data.release();
         C_data.release();
+#if NCNN_WEIGHT_QUANT
+        model_scales.release();
+        model_input_scales.release();
+        if (quantize_term >= 400)
+            return load_weight_model(mb);
+#endif // NCNN_WEIGHT_QUANT
 #if NCNN_INT8
         if (quantize_term == 2)
             return load_model_int8(mb);
@@ -270,6 +450,17 @@ namespace ncnn {
 
     int Gemm_cuda::create_pipeline(const Option& opt)
     {
+#if NCNN_WEIGHT_QUANT
+        if (quantize_term >= 400)
+        {
+            if (weight_storage != WeightQuantized)
+            {
+                NCNN_LOGE("  *  CUDA Gemm create_pipeline failed  missing packed weights");
+                return -1;
+            }
+            return 0;
+        }
+#endif // NCNN_WEIGHT_QUANT
 #if NCNN_INT8
         if (quantize_term == 2)
         {
@@ -394,7 +585,7 @@ namespace ncnn {
         const CudaMat& A = constantA ? (direct ? direct_A : model_A) : inputs[0];
         const CudaMat& B = constantB ? (direct ? direct_B : model_B) : inputs[!constantA];
         const bool narrow_weights = storage == WeightBF16 || storage == WeightFP16;
-        const size_t weight_size = storage == WeightINT8 ? 1u : narrow_weights ? 2u : 4u;
+        const size_t weight_size = storage == WeightINT8 || storage == WeightQuantized ? 1u : narrow_weights ? 2u : 4u;
         const size_t elemsize = has_dynamic ? input_size : weight_size;
         if ((narrow_weights && input_size == 2u && opt.use_bf16_storage != (storage == WeightBF16))
             || !gemm_cuda_valid_matrix(A, constantA ? weight_size : elemsize)
@@ -409,7 +600,15 @@ namespace ncnn {
         const int M = transA ? A.w : a_rows;
         const int N = transB ? b_rows : B.w;
         const int K = transA ? a_rows : A.w;
-        const int bK = transB ? B.w : b_rows;
+        const int bK = storage == WeightQuantized ? constantK : transB ? B.w : b_rows;
+#if NCNN_WEIGHT_QUANT
+        if (quantize_term >= 400 && (storage != WeightQuantized || input_count > (constantC ? 1u : 2u)
+                                    || !gemm_cuda_valid_rows(A) || M > INT_MAX / N || M > INT_MAX / constantK))
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  invalid packed weights, input count or activation layout");
+            return -1;
+        }
+#endif // NCNN_WEIGHT_QUANT
 #if NCNN_INT8
         if (quantize_term == 2)
         {
@@ -438,7 +637,7 @@ namespace ncnn {
                                                                                 : gemm_cuda_dynamic_broadcast(C, M, N);
         // A dynamic bias may stay FP32 even when the product uses 16-bit inputs.
         const bool valid_bias = gemm_cuda_valid_matrix(C, 4u) || (!constantC && gemm_cuda_valid_matrix(C, elemsize));
-        if (broadcast >= 0 && (!valid_bias || (quantize_term == 2 && !gemm_cuda_valid_rows(C))
+        if (broadcast >= 0 && (!valid_bias || (quantize_term && !gemm_cuda_valid_rows(C))
                                || (broadcast == 1 && C.w < M) || (broadcast == 2 && C.h < M)
                                || (broadcast == 3 && (C.w != N || C.h < M)) || (broadcast == 4 && C.w < N)))
         {
@@ -454,7 +653,7 @@ namespace ncnn {
         CudaMat result;
         if (gemm_cuda_valid_matrix(output, out_elemsize) && output.allocator == opt.blob_cudaallocator && output.w == width && output.h == height && output.d == 1
             && output.c == channels && output.dims == (output_N1M ? 3 : 2)
-            && (quantize_term != 2 || gemm_cuda_valid_rows(output))
+            && (!quantize_term || gemm_cuda_valid_rows(output))
             && output.refcount && NCNN_XADD(output.refcount, 0) == 1
             && output.gpu_data != A.gpu_data && output.gpu_data != B.gpu_data && output.gpu_data != C.gpu_data)
         {
@@ -483,6 +682,12 @@ namespace ncnn {
             execution.use_fp16_storage = storage == WeightFP16;
         }
         int ret;
+#if NCNN_WEIGHT_QUANT
+        if (quantize_term >= 400)
+            ret = gemm_cuda_weight_quantized(A, B, C, result, model_scales, model_input_scales, quant,
+                                             M, N, K, transA, output_transpose, broadcast, alpha, beta, quantize_term, execution);
+        else
+#endif // NCNN_WEIGHT_QUANT
 #if NCNN_INT8
         if (quantize_term == 2)
             ret = gemm_cuda_int8(A, B, C, result, M, N, K, transA, transB, output_transpose,

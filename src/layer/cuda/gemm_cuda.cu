@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -417,7 +418,6 @@ namespace ncnn {
         return gemm_cuda_check(cudaGetLastError(), "store 16-bit product");
     }
 
-#if NCNN_INT8
     static __device__ __forceinline__ float gemm_warp_max(float value)
     {
         for (int offset = 16; offset; offset >>= 1)
@@ -425,6 +425,7 @@ namespace ncnn {
         return value;
     }
 
+#if NCNN_INT8
     // One CTA per logical A row. Quantize only after finding the maximum
     // over the complete K dimension, including any transposed input.
     template<typename T>
@@ -462,6 +463,7 @@ namespace ncnn {
         if (threadIdx.x == 0)
             descales[blockIdx.x] = descale;
     }
+#endif // NCNN_INT8
 
     template<typename T>
     struct GemmInt8Output
@@ -475,9 +477,8 @@ namespace ncnn {
         float alpha;
         float beta;
 
-        __device__ __forceinline__ void store(int sum, int i, int j, int N, float descale) const
+        __device__ __forceinline__ void store_value(float value, int i, int j, int N) const
         {
-            float value = __fmul_rn((float)sum, descale);
             if (broadcast >= 0)
                 value += beta * gemm_cuda_bias(C, broadcast, i, j, N);
             value *= alpha;
@@ -487,8 +488,14 @@ namespace ncnn {
             else
                 static_cast<float*>(data)[index] = value;
         }
+
+        __device__ __forceinline__ void store(int sum, int i, int j, int N, float descale) const
+        {
+            store_value(__fmul_rn((float)sum, descale), i, j, N);
+        }
     };
 
+#if NCNN_INT8
     static __device__ __forceinline__ int gemm_warp_dot_int8(const signed char* a, const signed char* B,
                                                             int j, int N, int K, bool transB, bool packed_dot)
     {
@@ -544,6 +551,54 @@ namespace ncnn {
             out.store(sum, i, j, N, descales[i]);
     }
 
+    // One warp per column. Reuse each 16-byte weight vector across all eight rows.
+    template<int Rows, typename T>
+    static __global__ void gemm_vector_int8_kernel(const signed char* A, const signed char* B, const float* descales,
+                                                  GemmInt8Output<T> out, int N, int K)
+    {
+        const int j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (j >= N)
+            return;
+        const int lane = threadIdx.x & 31;
+#if __CUDA_ARCH__ >= 610
+        const int vectors = K / 16;
+        const int4* a = reinterpret_cast<const int4*>(A);
+        const int4* b = reinterpret_cast<const int4*>(B) + (size_t)j * vectors;
+        int sums[Rows] = {};
+        for (int k = lane; k < vectors; k += 32)
+        {
+            const int4 w = b[k];
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+            {
+                const int4 v = a[r * vectors + k];
+                sums[r] = __dp4a(v.x, w.x, sums[r]);
+                sums[r] = __dp4a(v.y, w.y, sums[r]);
+                sums[r] = __dp4a(v.z, w.z, sums[r]);
+                sums[r] = __dp4a(v.w, w.w, sums[r]);
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset; offset >>= 1)
+        {
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+                sums[r] += __shfl_down_sync(0xffffffffu, sums[r], offset);
+        }
+#else
+        int sums[Rows];
+        for (int r = 0; r < Rows; r++)
+            sums[r] = gemm_warp_dot_int8(A + (size_t)r * K, B, j, N, K, true, false);
+#endif
+        if (lane == 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+                out.store(sums[r], r, j, N, descales[r]);
+        }
+    }
+
     template<typename T>
     static __global__ void gemm_dequantize_int8_kernel(const int* sums, const float* descales, GemmInt8Output<T> out, int count, int N)
     {
@@ -586,7 +641,9 @@ namespace ncnn {
         // A single warp handles short sequences and arbitrary tails. For
         // larger aligned products reuse B across rows in cuBLAS, limiting
         // the extra INT32 output workspace to 64 MiB.
-        const bool use_blas = packed_dot && M >= 4 && N % 4 == 0
+        const bool vector_dot = packed_dot && M == 8 && N >= 256 && K >= 256
+                                && K % 16 == 0 && (uintptr_t)bq % 16 == 0;
+        const bool use_blas = !vector_dot && packed_dot && M >= 4 && N % 4 == 0
                               && (size_t)count * K >= 512 * 1024 && count <= 16 * 1024 * 1024;
         const size_t packed_words = ((size_t)M * K + 3) / 4;
         const size_t words = packed_words + M + (use_blas ? count : 0);
@@ -604,6 +661,13 @@ namespace ncnn {
             a, aq, scales, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale);
         if (gemm_cuda_check(cudaGetLastError(), "quantize INT8 activations"))
             return -1;
+
+        if (vector_dot && (uintptr_t)aq % 16 == 0)
+        {
+            const int blocks_per_grid = (N - 1) / (threads_per_block / 32) + 1;
+            gemm_vector_int8_kernel<8><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(aq, bq, scales, out, N, K);
+            return gemm_cuda_check(cudaGetLastError(), "launch vectorized INT8 dot product");
+        }
 
         if (use_blas)
         {
@@ -643,6 +707,534 @@ namespace ncnn {
                                                       broadcast_type_C, alpha, beta, B_scale, opt);
     }
 #endif // NCNN_INT8
+
+#if NCNN_WEIGHT_QUANT
+    template<typename T>
+    struct GemmWeightInput
+    {
+        GemmOperand<T> A;
+        const float* scales;
+        int row_step;
+        int k_step;
+
+        __device__ __forceinline__ float load(int i, int k) const
+        {
+            const float value = A[(size_t)i * row_step + (size_t)k * k_step];
+            return scales ? value * scales[k] : value;
+        }
+    };
+
+    // Each stage touches disjoint sets of four values. The next kernel in
+    // the same stream sees the entire preceding stage, even for large groups.
+    template<typename T>
+    static __global__ void gemm_rotate_kernel(GemmWeightInput<T> src, float* dst, int count, int K, int stride)
+    {
+        const int index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index >= count)
+            return;
+
+        const int i = index / (K / 4);
+        const int t = index % (K / 4);
+        const int k = t / stride * (4 * stride) + t % stride;
+        const float a = src.load(i, k);
+        const float b = src.load(i, k + stride);
+        const float c = src.load(i, k + 2 * stride);
+        const float d = src.load(i, k + 3 * stride);
+        const float sum = (a + b + c + d) * 0.5f;
+        float* p = dst + (size_t)i * K + k;
+        p[0] = sum - d;
+        p[stride] = sum - c;
+        p[2 * stride] = sum - b;
+        p[3 * stride] = sum - a;
+    }
+
+    // One CTA quantizes a whole DiT row or one K block. Do not include
+    // padding in absmax, and keep the original FP32 descale for zero rows.
+    template<typename T>
+    static __global__ void gemm_quantize_blocks_kernel(GemmWeightInput<T> src, signed char* dst, float* descales,
+                                                       int K, int groups, int block_size)
+    {
+        const int i = blockIdx.x / groups;
+        const int start = (blockIdx.x % groups) * block_size;
+        const int length = min(block_size, K - start);
+        const int tid = threadIdx.x;
+        float maximum = 0.f;
+        for (int t = tid; t < length; t += blockDim.x)
+            maximum = fmaxf(maximum, fabsf(src.load(i, start + t)));
+        maximum = gemm_warp_max(maximum);
+        if (blockDim.x > 32)
+        {
+            __shared__ float maxima[8];
+            if ((tid & 31) == 0)
+                maxima[tid / 32] = maximum;
+            __syncthreads();
+            maximum = gemm_warp_max((tid & 31) < 8 ? maxima[tid & 31] : 0.f);
+        }
+
+        const float scale = maximum == 0.f ? 1.f : __fdiv_rn(127.f, maximum);
+        for (int t = tid; t < length; t += blockDim.x)
+        {
+            const float q = roundf(src.load(i, start + t) * scale);
+            dst[(size_t)i * K + start + t] = (signed char)fminf(127.f, fmaxf(-127.f, q));
+        }
+        if (tid == 0)
+            descales[blockIdx.x] = __fdiv_rn(maximum, 127.f);
+    }
+
+    struct GemmPackedWeights
+    {
+        const unsigned char* data;
+        const void* scales;
+        int row_bytes;
+        int groups;
+        int block_size;
+        int term;
+
+        __device__ __forceinline__ float scale(int j, int g) const
+        {
+            const size_t index = (size_t)j * groups + g;
+            if (term == 900)
+                return __half2float(__ushort_as_half(static_cast<const unsigned short*>(scales)[index]));
+            return static_cast<const float*>(scales)[index];
+        }
+    };
+
+    // Raw little-endian signed codes. The final 6-bit value may occupy
+    // only one byte; read its neighbour only when the code crosses a byte.
+    template<int Bits>
+    static __device__ __forceinline__ int gemm_unpack_weight(const unsigned char* row, int k)
+    {
+        if (Bits == 8)
+            return (signed char)row[k];
+        const size_t bit = (size_t)k * Bits;
+        const int shift = bit & 7;
+        const unsigned char* p = row + (bit >> 3);
+        int v = p[0];
+        if (shift + Bits > 8)
+            v |= (int)p[1] << 8;
+        const int sign = 1 << (Bits - 1);
+        return (((v >> shift) & (2 * sign - 1)) ^ sign) - sign;
+    }
+
+    // DiT has one multiplier per output channel. Read four adjacent
+    // activations and weights at a time, with FP32 products and sums.
+    template<int Rows, typename T>
+    static __global__ void gemm_channel_float_kernel(const ushort4* A, int stride, const char4* B, const float* scales,
+                                                     GemmInt8Output<T> out, int count, int N, int vectors)
+    {
+        const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (index >= count)
+            return;
+        const int i = index / N * Rows;
+        const int j = index % N;
+        const int lane = threadIdx.x & 31;
+        float sums[Rows] = {};
+        for (int k = lane; k < vectors; k += 32)
+        {
+            const char4 b = B[(size_t)j * vectors + k];
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+            {
+                const ushort4 a = A[(size_t)(i + r) * stride + k];
+                sums[r] += (float)T{a.x} * b.x;
+                sums[r] += (float)T{a.y} * b.y;
+                sums[r] += (float)T{a.z} * b.z;
+                sums[r] += (float)T{a.w} * b.w;
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; r++)
+        {
+            for (int offset = 16; offset; offset >>= 1)
+                sums[r] += __shfl_down_sync(0xffffffffu, sums[r], offset);
+            if (lane == 0)
+                out.store_value(sums[r] * scales[j], i + r, j, N);
+        }
+    }
+
+    // Reuse a decoded B row across a short tile of independent A rows.
+    // A one-row tile also covers odd M and small products without padding.
+    template<int Bits, int Rows, typename T>
+    static __global__ void gemm_weight_float_kernel(GemmWeightInput<T> A, GemmPackedWeights B, GemmInt8Output<T> out,
+                                                    int count, int N, int K)
+    {
+        const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (index >= count)
+            return;
+        const int i = index / N * Rows;
+        const int j = index % N;
+        const int lane = threadIdx.x & 31;
+        const unsigned char* row = B.data + (size_t)j * B.row_bytes;
+        float sums[Rows] = {};
+        for (int g = 0; g < B.groups; g++)
+        {
+            const int start = g * B.block_size;
+            const int length = min(B.block_size, K - start);
+            const float scale = B.scale(j, g);
+            const float factor = Bits == 8 ? scale : __fdiv_rn(1.f, scale);
+            float dots[Rows] = {};
+            for (unsigned int t = lane; t < (unsigned int)length; t += 32)
+            {
+                const int k = start + t;
+                const int q = gemm_unpack_weight<Bits>(row, k);
+                const float b = Bits == 8 ? (float)q : q * factor;
+                #pragma unroll
+                for (int r = 0; r < Rows; r++)
+                    dots[r] += A.load(i + r, k) * b;
+            }
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+                sums[r] += Bits == 8 ? dots[r] * factor : dots[r];
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; r++)
+        {
+            for (int offset = 16; offset; offset >>= 1)
+                sums[r] += __shfl_down_sync(0xffffffffu, sums[r], offset);
+            if (lane == 0)
+                out.store_value(sums[r], i + r, j, N);
+        }
+    }
+
+    static __device__ __forceinline__ int gemm_unpack_four_int4(unsigned int packed)
+    {
+        // Scatter four nibbles into byte lanes and extend each sign bit.
+        const unsigned int bytes = (packed & 0x000fu) | ((packed & 0x00f0u) << 4)
+                                   | ((packed & 0x0f00u) << 8) | ((packed & 0xf000u) << 12);
+        return (int)(bytes | ((bytes & 0x08080808u) * 0x1eu));
+    }
+
+    template<int Bits, int Rows, typename T>
+    static __global__ void gemm_weight_int8_kernel(const signed char* A, const float* descales, GemmPackedWeights B,
+                                                   GemmInt8Output<T> out, int count, int N, int K, int first_row)
+    {
+        const int index = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (index >= count)
+            return;
+        const int i = first_row + index / N * Rows;
+        const int j = index % N;
+        const int lane = threadIdx.x & 31;
+        const signed char* a = A + (size_t)i * K;
+        const unsigned char* b = B.data + (size_t)j * B.row_bytes;
+        float sums[Rows] = {};
+        for (int g = 0; g < B.groups; g++)
+        {
+            const int start = g * B.block_size;
+            const int length = min(B.block_size, K - start);
+            int dots[Rows] = {};
+#if __CUDA_ARCH__ >= 610
+            if (K % 4 == 0 && (uintptr_t)a % 4 == 0 && (uintptr_t)b % (Bits == 4 ? 2 : 4) == 0)
+            {
+                for (int t = lane * 4; t < length; t += 128)
+                {
+                    const int k = start + t;
+                    const int bv = Bits == 8 ? reinterpret_cast<const int*>(b)[k / 4]
+                                             : gemm_unpack_four_int4(reinterpret_cast<const unsigned short*>(b)[k / 4]);
+                    #pragma unroll
+                    for (int r = 0; r < Rows; r++)
+                    {
+                        const int av = reinterpret_cast<const int*>(a + (size_t)r * K)[k / 4];
+                        dots[r] = __dp4a(av, bv, dots[r]);
+                    }
+                }
+            }
+            else
+#endif
+            {
+                for (int t = lane; t < length; t += 32)
+                {
+                    const int q = gemm_unpack_weight<Bits>(b, start + t);
+                    #pragma unroll
+                    for (int r = 0; r < Rows; r++)
+                        dots[r] += (int)a[(size_t)r * K + start + t] * q;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+            {
+#if __CUDA_ARCH__ >= 800
+                dots[r] = __reduce_add_sync(0xffffffffu, dots[r]);
+#else
+                for (int offset = 16; offset; offset >>= 1)
+                    dots[r] += __shfl_down_sync(0xffffffffu, dots[r], offset);
+#endif
+            }
+            if (lane == 0)
+            {
+                const float scale = B.scale(j, g);
+                #pragma unroll
+                for (int r = 0; r < Rows; r++)
+                {
+                    const float product = dots[r] * descales[(size_t)(i + r) * B.groups + g];
+                    sums[r] += B.term < 900 ? __fdiv_rn(product, scale) : product * scale;
+                }
+            }
+        }
+        if (lane == 0)
+        {
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+                out.store_value(sums[r], i + r, j, N);
+        }
+    }
+
+    // Each warp computes 32 x 16 outputs. The four lanes in a group load
+    // adjacent K fragments from one row of A or one packed row of transposed B.
+    template<typename T>
+    static __global__ void gemm_weight_mma_kernel(const int* A, const float* descales, GemmPackedWeights B,
+                                                  GemmInt8Output<T> out, int M, int N, int K)
+    {
+#if __CUDA_ARCH__ >= 800
+        const int lane = threadIdx.x & 31;
+        // Keep adjacent CTAs on the same columns so that packed B and its
+        // scales can be reused even when the whole matrix does not fit L2.
+        const int row = blockIdx.x * 32 + lane / 4;
+        const int col = (blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32) * 16;
+        if (col >= N)
+            return;
+
+        // All lanes participate even in the last tile. Replicate a valid A
+        // row there and predicate only the final stores.
+        const int t = lane % 4;
+        int rows[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            rows[i] = min(row + i * 8, M - 1);
+        float sums[4][4] = {};
+        for (int g = 0; g < B.groups; g++)
+        {
+            // Accumulators cannot span blocks with different A or B scales.
+            int dots[2][2][4] = {};
+            for (int k = g * B.block_size; k < (g + 1) * B.block_size; k += 32)
+            {
+                int av[4][2];
+                #pragma unroll
+                for (int i = 0; i < 4; i++)
+                {
+                    const int* a = A + (size_t)rows[i] * (K / 4) + k / 4 + t;
+                    av[i][0] = a[0];
+                    av[i][1] = a[4];
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; j++)
+                {
+                    const unsigned char* b = B.data + (size_t)(col + j * 8 + lane / 4) * B.row_bytes + k / 2;
+                    const unsigned short* p = reinterpret_cast<const unsigned short*>(b) + t;
+                    const int b0 = gemm_unpack_four_int4(p[0]);
+                    const int b1 = gemm_unpack_four_int4(p[4]);
+                    #pragma unroll
+                    for (int i = 0; i < 2; i++)
+                    {
+                        int* d = dots[i][j];
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                                     : "r"(av[i * 2][0]), "r"(av[i * 2 + 1][0]), "r"(av[i * 2][1]), "r"(av[i * 2 + 1][1]),
+                                       "r"(b0), "r"(b1));
+                    }
+                }
+            }
+
+            float scales[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+                scales[j] = static_cast<const float*>(B.scales)[(size_t)(col + j / 2 * 8 + t * 2 + j % 2) * B.groups + g];
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                const float descale = descales[(size_t)rows[i] * B.groups + g];
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                {
+                    const int dot = dots[i / 2][j / 2][i % 2 * 2 + j % 2];
+                    sums[i][j] += __fdiv_rn(dot * descale, scales[j]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            if (row + i * 8 < M)
+            {
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                    out.store_value(sums[i][j], row + i * 8, col + j / 2 * 8 + t * 2 + j % 2, N);
+            }
+        }
+#endif
+    }
+
+    template<typename T>
+    static int gemm_weight_mma_available(bool& supported)
+    {
+        int device;
+        if (gemm_cuda_check(cudaGetDevice(&device), "query W4A8 device"))
+            return -1;
+
+        // An older PTX image can be JIT-compiled on a newer GPU. Check the
+        // virtual architecture of the selected kernel as well as the device.
+        static thread_local int last_device = -1;
+        static thread_local bool available = false;
+        if (device != last_device)
+        {
+            int major;
+            if (gemm_cuda_check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "query W4A8 device capability"))
+                return -1;
+            cudaFuncAttributes attr = {};
+            if (major >= 8 && gemm_cuda_check(cudaFuncGetAttributes(&attr, gemm_weight_mma_kernel<T>), "query W4A8 kernel capability"))
+                return -1;
+            available = major >= 8 && attr.ptxVersion >= 80;
+            last_device = device;
+        }
+        supported = available;
+        return 0;
+    }
+
+    template<int Rows, typename T>
+    static int gemm_launch_weight_dot(GemmWeightInput<T> src, GemmPackedWeights weights, GemmInt8Output<T> out,
+                                      const signed char* aq, const float* factors, int M, int N, int K, int bits, int first_row = 0)
+    {
+        const int count = M / Rows * N;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = (count - 1) / (threads_per_block / 32) + 1;
+        if (aq)
+        {
+            if (bits == 4)
+                gemm_weight_int8_kernel<4, Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(aq, factors, weights, out, count, N, K, first_row);
+            else
+                gemm_weight_int8_kernel<8, Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(aq, factors, weights, out, count, N, K, 0);
+        }
+        else if (weights.term >= 901 && src.A.narrow && src.k_step == 1 && K % 4 == 0 && src.row_step % 4 == 0
+                 && (uintptr_t)src.A.data % 8 == 0)
+        {
+            gemm_channel_float_kernel<Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                static_cast<const ushort4*>(src.A.data), src.row_step / 4, reinterpret_cast<const char4*>(weights.data),
+                static_cast<const float*>(weights.scales), out, count, N, K / 4);
+        }
+        else if (bits == 4)
+            gemm_weight_float_kernel<4, Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(src, weights, out, count, N, K);
+        else if (bits == 6)
+            gemm_weight_float_kernel<6, Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(src, weights, out, count, N, K);
+        else
+            gemm_weight_float_kernel<8, Rows><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(src, weights, out, count, N, K);
+        return gemm_cuda_check(cudaGetLastError(), aq ? "launch packed integer product" : "launch packed floating-point product");
+    }
+
+    template<typename T>
+    static int gemm_launch_weight_quantized(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                                             const CudaMat& scales, const CudaMat& input_scales, const GemmWeightQuantization& quant,
+                                             int M, int N, int K, bool transA, bool trans_output, int broadcast,
+                                             float alpha, float beta, int term, const Option& opt)
+    {
+        const int a_stride = A.dims == 3 ? (int)A.cstep : A.w;
+        const int out_stride = output.dims == 3 ? (int)output.cstep : output.w;
+        GemmWeightInput<T> src = {{A.gpu_data, A.elemsize == 2u}, static_cast<const float*>(input_scales.gpu_data),
+                                  transA ? 1 : a_stride, transA ? a_stride : 1};
+        const GemmInt8Output<T> out = {{C.gpu_data, C.elemsize == 2u}, output.gpu_data, out_stride,
+                                       broadcast, trans_output, output.elemsize == 2u, alpha, beta};
+        const int groups = (K - 1) / quant.block_size + 1;
+        const GemmPackedWeights weights = {static_cast<const unsigned char*>(B.gpu_data), scales.gpu_data, B.w,
+                                           groups, quant.block_size, term};
+        const bool quantize_A = (quant.bits == 8 && term < 900)
+                                || (opt.use_int8_inference && (term == 900 || term == 902 || quant.w4a8));
+        CudaAllocator* allocator = opt.workspace_cudaallocator;
+        if ((quant.rotation || quantize_A) && !allocator && opt.use_local_pool_allocator)
+        {
+            int device;
+            if (gemm_cuda_check(cudaGetDevice(&device), "query weight quantization workspace device"))
+                return -1;
+            allocator = CudaAllocator::get_device_pool(device);
+        }
+
+        CudaMat rotated;
+        const int threads_per_block = 256;
+        if (quant.rotation)
+        {
+            rotated.create(K, M, (size_t)4u, allocator);
+            if (rotated.empty())
+            {
+                NCNN_LOGE("  *  CUDA Gemm forward failed  rotation workspace allocation failed");
+                return -100;
+            }
+            const int count = M * K / 4;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            for (int stride = 1; stride < quant.rotation; stride *= 4)
+            {
+                gemm_rotate_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    src, static_cast<float*>(rotated.gpu_data), count, K, stride);
+                if (gemm_cuda_check(cudaGetLastError(), "launch activation rotation"))
+                    return -1;
+                src = {{rotated.gpu_data, false}, 0, K, 1};
+            }
+        }
+
+        CudaMat packed;
+        CudaMat descales;
+        signed char* aq = 0;
+        float* factors = 0;
+        if (quantize_A)
+        {
+            packed.create(K, M, (size_t)1u, allocator);
+            descales.create(groups, M, (size_t)4u, allocator);
+            if (packed.empty() || descales.empty())
+            {
+                NCNN_LOGE("  *  CUDA Gemm forward failed  quantized activation workspace allocation failed");
+                return -100;
+            }
+            aq = static_cast<signed char*>(packed.gpu_data);
+            factors = static_cast<float*>(descales.gpu_data);
+            gemm_quantize_blocks_kernel<<<M * groups, quant.block_size <= 128 ? 32 : 256, 0, cudaStreamLegacy>>>(
+                src, aq, factors, K, groups, quant.block_size);
+            if (gemm_cuda_check(cudaGetLastError(), "launch block activation quantization"))
+                return -1;
+        }
+
+        // MMA reads complete K groups and 16 output columns per warp.
+        // Unaligned weights, short products and partial groups use the
+        // generic integer kernel. One CTA covers 64 columns.
+        if (aq && quant.bits == 4 && M >= 8 && N <= 65535 * 64 && N % 16 == 0 && K % quant.block_size == 0
+            && (size_t)M * N >= 8192 && (uintptr_t)weights.data % 2 == 0 && (uintptr_t)aq % 4 == 0)
+        {
+            bool supported;
+            if (gemm_weight_mma_available<T>(supported))
+                return -1;
+            if (supported)
+            {
+                const int threads_per_block = 128;
+                const dim3 blocks_per_grid((M - 1) / 32 + 1, (N - 1) / (16 * (threads_per_block / 32)) + 1);
+                gemm_weight_mma_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    reinterpret_cast<const int*>(aq), factors, weights, out, M, N, K);
+                return gemm_cuda_check(cudaGetLastError(), "launch W4A8 tensor product");
+            }
+        }
+
+        // Quantize once. Tail rows retain global indices for A scales, bias
+        // broadcasting and transposed or padded output.
+        if (aq && quant.bits == 4 && M >= 4 && M % 4 != 0 && M * N >= 8192)
+        {
+            const int rows = M / 4 * 4;
+            const int ret = gemm_launch_weight_dot<4>(src, weights, out, aq, factors, rows, N, K, quant.bits);
+            if (ret != 0)
+                return ret;
+            return gemm_launch_weight_dot<1>(src, weights, out, aq, factors, M - rows, N, K, quant.bits, rows);
+        }
+        if (M % 4 == 0 && M * N >= 8192)
+            return gemm_launch_weight_dot<4>(src, weights, out, aq, factors, M, N, K, quant.bits);
+        return gemm_launch_weight_dot<1>(src, weights, out, aq, factors, M, N, K, quant.bits);
+    }
+
+    int gemm_cuda_weight_quantized(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                                   const CudaMat& scales, const CudaMat& input_scales, const GemmWeightQuantization& quant,
+                                   int M, int N, int K, bool transA, bool trans_output, int broadcast_type_C,
+                                   float alpha, float beta, int quantize_term, const Option& opt)
+    {
+        if (opt.use_bf16_storage)
+            return gemm_launch_weight_quantized<GemmStorage16<true>>(A, B, C, output, scales, input_scales, quant,
+                                                                      M, N, K, transA, trans_output, broadcast_type_C, alpha, beta, quantize_term, opt);
+        return gemm_launch_weight_quantized<GemmStorage16<false>>(A, B, C, output, scales, input_scales, quant,
+                                                                   M, N, K, transA, trans_output, broadcast_type_C, alpha, beta, quantize_term, opt);
+    }
+#endif // NCNN_WEIGHT_QUANT
 
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,

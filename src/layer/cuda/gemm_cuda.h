@@ -20,6 +20,22 @@ namespace ncnn {
                        int broadcast_type_C, float alpha, float beta, float B_scale, const Option& opt);
 #endif // NCNN_INT8
 
+#if NCNN_WEIGHT_QUANT
+    struct GemmWeightQuantization
+    {
+        int bits;
+        int block_size;
+        int rotation;
+        bool input_scale;
+        bool w4a8;
+    };
+
+    int gemm_cuda_weight_quantized(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                                   const CudaMat& scales, const CudaMat& input_scales, const GemmWeightQuantization& quant,
+                                   int M, int N, int K, bool transA, bool trans_output, int broadcast_type_C,
+                                   float alpha, float beta, int quantize_term, const Option& opt);
+#endif // NCNN_WEIGHT_QUANT
+
     class Gemm_cuda : public Gemm
     {
     public:
@@ -33,10 +49,17 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8 };
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8, WeightQuantized };
 #if NCNN_INT8
         int load_model_int8(const ModelBin& mb);
 #endif // NCNN_INT8
+#if NCNN_WEIGHT_QUANT
+        int load_weight_params(const ParamDict& pd);
+        int load_weight_model(const ModelBin& mb);
+        GemmWeightQuantization quant;
+        CudaMat model_scales;
+        CudaMat model_input_scales;
+#endif // NCNN_WEIGHT_QUANT
         static Storage pipeline_storage(const Option& opt);
         int prepare_weights(Storage storage) const;
         int run(const CudaMat* inputs, size_t input_count, CudaMat& output, const Option& opt) const;
