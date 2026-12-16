@@ -460,7 +460,7 @@ __global__ void convolution3d_im2col_kernel(
     const int k = (int)(index / ntile);
     const int n = (int)(index - (size_t)k * ntile);
 
-    int tmp = n;
+    int tmp = n0 + n;
     const int ow = tmp % outw;
     tmp /= outw;
     const int oh = tmp % outh;
