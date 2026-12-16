@@ -6,8 +6,11 @@
 #if NCNN_CUDA
 
 #include <cuda_fp16.h>
+#include <float.h>
 #include <limits.h>
+#include <mutex>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -27,7 +30,15 @@ namespace ncnn {
 
         __device__ void operator=(float value)
         {
-            bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
+            if (!bf16)
+            {
+                bits = __half_as_ushort(__float2half_rn(value));
+                return;
+            }
+            // Rounding the payload of a NaN can wrap to negative zero.
+            const unsigned int raw = __float_as_uint(value);
+            bits = (raw & 0x7fffffffu) > 0x7f800000u ? (unsigned short)((raw >> 16) | 0x40u)
+                                                      : (unsigned short)((raw + 0x8000u) >> 16);
         }
     };
 
@@ -84,6 +95,8 @@ namespace ncnn {
                 if (ret != 0)
                     return ret;
                 ret = gemm_cuda_check_blas(cublasSetStream(created, cudaStreamLegacy), "set cuBLAS stream");
+                if (ret == 0)
+                    ret = gemm_cuda_check_blas(cublasSetMathMode(created, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION), "require full precision reduction");
                 if (ret != 0)
                 {
                     cublasDestroy(created);
@@ -341,6 +354,73 @@ namespace ncnn {
             return gemm_cuda_check(cudaGetLastError(), "launch GEMM epilogue");
         }
         return 0;
+    }
+
+    template<typename T>
+    struct __align__(16) GemmVector8
+    {
+        T values[8];
+    };
+
+    // Dense A * B^T. Two threads load a contiguous 16-element segment per
+    // row, then share its FP32 expansion across the entire 32x32 tile.
+    template<typename T>
+    static __global__ void gemm_dense_tile_kernel(const void* A_data, const void* B_data, void* output_data,
+                                                  int N, int K, float alpha)
+    {
+        // The two halves of a row land 8 * 34 floats apart, in disjoint banks.
+        __shared__ float left[16][34];
+        __shared__ float right[16][34];
+        const int tid = threadIdx.x;
+        const int row = blockIdx.y * 32;
+        const int col = blockIdx.x * 32;
+        const int line = tid / 2;
+        const int half_row = tid & 1;
+        const GemmVector8<T>* A = static_cast<const GemmVector8<T>*>(A_data) + (size_t)(row + line) * (K / 8) + half_row;
+        const GemmVector8<T>* B = static_cast<const GemmVector8<T>*>(B_data) + (size_t)(col + line) * (K / 8) + half_row;
+        T* output = static_cast<T*>(output_data);
+        GemmVector8<T> a = *A;
+        GemmVector8<T> b = *B;
+        const int x = tid % 8;
+        const int y = tid / 8;
+        float sum[4][4] = {};
+        for (int base = 0; base < K; base += 16)
+        {
+            #pragma unroll
+            for (int t = 0; t < 8; t++)
+            {
+                left[half_row * 8 + t][line] = a.values[t];
+                right[half_row * 8 + t][line] = b.values[t];
+            }
+            __syncthreads();
+
+            // Fetch the next pair while the current tile is in use.
+            if (base + 16 < K)
+            {
+                a = A[base / 8 + 2];
+                b = B[base / 8 + 2];
+            }
+            #pragma unroll
+            for (int k = 0; k < 16; k++)
+            {
+                #pragma unroll
+                for (int i = 0; i < 4; i++)
+                {
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++)
+                        sum[i][j] += left[k][y + 8 * i] * right[k][x + 8 * j];
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+                output[(size_t)(row + y + 8 * i) * N + col + x + 8 * j] = alpha * sum[i][j];
+        }
     }
 
     template<typename T>
@@ -1236,6 +1316,352 @@ namespace ncnn {
     }
 #endif // NCNN_WEIGHT_QUANT
 
+    static bool gemm_autotune_enabled()
+    {
+        // Set before the first dense Gemm in this process. Default inference
+        // never creates events, takes a cache lock or waits for the device.
+        static const bool enabled = []() {
+            const char* value = getenv("NCNN_CUDA_GEMM_AUTOTUNE");
+            return value && value[0] == '1' && value[1] == 0;
+        }();
+        return enabled;
+    }
+
+    enum GemmAlgorithm
+    {
+        GemmUnselected,
+        GemmTuning,
+        GemmStrided,
+        GemmTile,
+        GemmBlas
+    };
+
+    struct GemmPlanKey
+    {
+        int device;
+        int M;
+        int N;
+        int K;
+        unsigned int layout;
+
+        bool operator==(const GemmPlanKey& other) const
+        {
+            return device == other.device && M == other.M && N == other.N && K == other.K && layout == other.layout;
+        }
+    };
+
+    // Process-local cache for ephemeral layers. Never retain pointers to
+    // models, device buffers, allocators, handles or streams.
+    class GemmPlanCache
+    {
+    public:
+        GemmAlgorithm lookup(const GemmPlanKey& key, int& slot)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (int i = 0; i < capacity; i++)
+            {
+                if (plans[i].algorithm != GemmUnselected && plans[i].key == key)
+                    return plans[i].algorithm;
+            }
+
+            // Keep pending entries pinned. Concurrent misses for a pending
+            // key use the rules, without holding a lock during GPU work.
+            for (int i = 0; i < capacity; i++)
+            {
+                const int index = next;
+                next = (next + 1) % capacity;
+                if (plans[index].algorithm != GemmTuning)
+                {
+                    plans[index] = {key, GemmTuning};
+                    slot = index;
+                    return GemmUnselected;
+                }
+            }
+            return GemmTuning;
+        }
+
+        void publish(int slot, GemmAlgorithm algorithm)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            plans[slot].algorithm = algorithm;
+        }
+
+    private:
+        struct Entry
+        {
+            GemmPlanKey key;
+            GemmAlgorithm algorithm;
+        };
+
+        enum { capacity = 256 };
+        Entry plans[capacity] = {};
+        int next = 0;
+        std::mutex mutex;
+    };
+
+    // Non-owning view of a homogeneous, unpacked product. Only these layouts
+    // can be submitted without staging either operand or changing bias rounding.
+    struct GemmDense
+    {
+        const CudaMat& A;
+        const CudaMat& B;
+        CudaMat& output;
+        int M;
+        int N;
+        int K;
+        bool transA;
+        bool transB;
+        bool trans_output;
+        bool bf16;
+        float alpha;
+
+        bool can_tile() const
+        {
+            return !transA && transB && !trans_output && output.elemsize == 2u
+                   && M % 32 == 0 && M / 32 <= 65535 && N % 32 == 0 && K % 16 == 0
+                   && ((uintptr_t)A.gpu_data | (uintptr_t)B.gpu_data) % 16 == 0;
+        }
+
+        bool prefer_blas() const
+        {
+            // A long reduction can dominate even a single output row. Short
+            // reductions benefit from a fused launch until output traffic grows.
+            const size_t elements = (size_t)M * N;
+            return elements >= 1024 * 1024 || elements * K >= 16 * 1024 * 1024
+                   || (K >= 256 && (size_t)(M > N ? M : N) * K >= 256 * 1024);
+        }
+
+        int check_blas(int& device, bool& supported) const
+        {
+            supported = false;
+            if (alpha == 0.f || !isfinite(alpha) || ((uintptr_t)A.gpu_data | (uintptr_t)B.gpu_data | (uintptr_t)output.gpu_data) % 16 != 0)
+                return 0;
+            if (gemm_cuda_check(cudaGetDevice(&device), "query native GEMM device"))
+                return -1;
+
+            static thread_local int last_device = -1;
+            static thread_local int major = 0;
+            if (device != last_device)
+            {
+                if (gemm_cuda_check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "query native GEMM capability"))
+                    return -1;
+                last_device = device;
+            }
+            supported = major >= (bf16 ? 8 : 7);
+            return 0;
+        }
+
+        int blas() const
+        {
+            cublasHandle_t handle;
+            if (gemm_cuda_handle(handle) != 0)
+                return -1;
+            const cudaDataType_t type = bf16 ? CUDA_R_16BF : CUDA_R_16F;
+            const cublasOperation_t opA = transA != trans_output ? CUBLAS_OP_T : CUBLAS_OP_N;
+            const cublasOperation_t opB = transB != trans_output ? CUBLAS_OP_T : CUBLAS_OP_N;
+            const float zero = 0.f;
+            const cublasStatus_t status = cublasGemmEx(handle,
+                trans_output ? opA : opB, trans_output ? opB : opA,
+                trans_output ? M : N, trans_output ? N : M, K, &alpha,
+                trans_output ? A.gpu_data : B.gpu_data, type, trans_output ? A.w : B.w,
+                trans_output ? B.gpu_data : A.gpu_data, type, trans_output ? B.w : A.w,
+                &zero, output.gpu_data, output.elemsize == 4u ? CUDA_R_32F : type, output.w,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            // A rejected configuration has submitted no product. Never mask
+            // execution failures or errors from earlier work on this stream.
+            if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH)
+                return 1;
+            if (gemm_cuda_check_blas(status, "submit native 16-bit GEMM"))
+                return -1;
+            return gemm_cuda_check(cudaGetLastError(), "launch native 16-bit GEMM");
+        }
+
+        int tile() const
+        {
+            const int threads_per_block = 64;
+            const dim3 blocks_per_grid(N / 32, M / 32);
+            if (bf16)
+                gemm_dense_tile_kernel<GemmStorage16<true> ><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    A.gpu_data, B.gpu_data, output.gpu_data, N, K, alpha);
+            else
+                gemm_dense_tile_kernel<GemmStorage16<false> ><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    A.gpu_data, B.gpu_data, output.gpu_data, N, K, alpha);
+            return gemm_cuda_check(cudaGetLastError(), "launch tiled 16-bit product");
+        }
+
+        int strided() const
+        {
+            if (bf16)
+                return launch_gemm_narrow<GemmStorage16<true>>(A, B, CudaMat(), output, M, N, K, A.w, B.w, output.w,
+                                                              transA, transB, trans_output, -1, alpha, 0.f);
+            return launch_gemm_narrow<GemmStorage16<false>>(A, B, CudaMat(), output, M, N, K, A.w, B.w, output.w,
+                                                           transA, transB, trans_output, -1, alpha, 0.f);
+        }
+
+        GemmAlgorithm rule(bool native) const
+        {
+            if (native && prefer_blas())
+                return GemmBlas;
+            return can_tile() && K <= 256 && (size_t)M * N <= 128 * 1024 ? GemmTile : GemmStrided;
+        }
+
+        int launch(GemmAlgorithm algorithm) const
+        {
+            if (algorithm == GemmBlas)
+                return blas();
+            if (algorithm == GemmTile)
+                return tile();
+            return strided();
+        }
+
+        int measure(cudaEvent_t start, cudaEvent_t end, GemmAlgorithm& winner) const
+        {
+            // Every candidate overwrites the entire non-aliased output. No
+            // bias, temporary FP32 expansion or saved input is needed here.
+            const GemmAlgorithm candidates[] = {GemmStrided, GemmBlas, GemmTile};
+            const int count = can_tile() ? 3 : 2;
+            bool valid[3] = {};
+            for (int i = 0; i < count; i++)
+            {
+                const int ret = launch(candidates[i]);
+                if (ret < 0)
+                    return ret;
+                valid[i] = ret == 0;
+            }
+
+            const size_t work = (size_t)M * N * K;
+            const int repeats = work < 4 * 1024 * 1024 ? 24 : work < 32 * 1024 * 1024 ? 8 : 1;
+            float samples[3][3] = {};
+            for (int round = 0; round < 3; round++)
+            {
+                for (int step = 0; step < count; step++)
+                {
+                    const int i = (step + round) % count;
+                    if (!valid[i])
+                        continue;
+                    if (gemm_cuda_check(cudaEventRecord(start, cudaStreamLegacy), "record tuning start"))
+                        return -1;
+                    for (int rep = 0; rep < repeats; rep++)
+                    {
+                        const int ret = launch(candidates[i]);
+                        if (ret < 0)
+                            return ret;
+                        if (ret != 0)
+                        {
+                            valid[i] = false;
+                            break;
+                        }
+                    }
+                    if (gemm_cuda_check(cudaEventRecord(end, cudaStreamLegacy), "record tuning end")
+                        || gemm_cuda_check(cudaEventSynchronize(end), "wait for tuning sample")
+                        || gemm_cuda_check(cudaEventElapsedTime(&samples[i][round], start, end), "read tuning sample"))
+                        return -1;
+                }
+                // Avoid two more full passes over a large matrix when the
+                // first timed sample already separates the kernels by >4x.
+                // Keep all candidates for short or closely matched products.
+                if (round == 0 && repeats == 1)
+                {
+                    float fastest = FLT_MAX;
+                    int best = -1;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (valid[i] && samples[i][0] > 0.f && samples[i][0] < fastest)
+                        {
+                            best = i;
+                            fastest = samples[i][0];
+                        }
+                    }
+                    int remaining = 0;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (valid[i] && samples[i][0] > 4.f * fastest)
+                            valid[i] = false;
+                        if (valid[i])
+                            remaining++;
+                    }
+                    if (best >= 0 && remaining == 1)
+                    {
+                        winner = candidates[best];
+                        return 0;
+                    }
+                }
+            }
+
+            float best = FLT_MAX;
+            for (int i = 0; i < count; i++)
+            {
+                const float a = samples[i][0];
+                const float b = samples[i][1];
+                const float c = samples[i][2];
+                const float median = fmaxf(fminf(a, b), fminf(fmaxf(a, b), c));
+                if (valid[i] && median > 0.f && median < best)
+                {
+                    winner = candidates[i];
+                    best = median;
+                }
+            }
+            return 0;
+        }
+
+        int tune(GemmAlgorithm& winner) const
+        {
+            cudaEvent_t start = 0;
+            cudaEvent_t end = 0;
+            if (gemm_cuda_check(cudaEventCreate(&start), "create tuning start event"))
+                return -1;
+            int ret = gemm_cuda_check(cudaEventCreate(&end), "create tuning end event");
+            if (ret == 0)
+            {
+                ret = measure(start, end, winner);
+                if (gemm_cuda_check(cudaEventDestroy(end), "release tuning end event"))
+                    ret = -1;
+            }
+            if (gemm_cuda_check(cudaEventDestroy(start), "release tuning start event"))
+                ret = -1;
+            return ret;
+        }
+
+        int dispatch(const Option& opt) const
+        {
+            const bool autotune = gemm_autotune_enabled();
+            int device = -1;
+            bool native = false;
+            if ((autotune || prefer_blas()) && check_blas(device, native))
+                return -1;
+            GemmAlgorithm algorithm = rule(native);
+            if (autotune && native && A.gpu_data != output.gpu_data && B.gpu_data != output.gpu_data)
+            {
+                // Dense strides follow from M/N/K and the transpose flags.
+                // All candidates require 16-byte alignment and zero external
+                // workspace. Keep pool policies and larger alignments separate.
+                const uintptr_t pointers = (uintptr_t)A.gpu_data | (uintptr_t)B.gpu_data | (uintptr_t)output.gpu_data;
+                const unsigned int alignment = (unsigned int)(pointers & -pointers) & 255u;
+                const unsigned int layout = transA | (transB << 1) | (trans_output << 2)
+                                            | (bf16 << 3) | ((output.elemsize == 4u) << 4)
+                                            | (opt.use_local_pool_allocator << 5) | ((opt.workspace_cudaallocator != 0) << 6)
+                                            | (alignment << 8);
+                const GemmPlanKey key = {device, M, N, K, layout};
+                static GemmPlanCache cache;
+                int slot = -1;
+                const GemmAlgorithm plan = cache.lookup(key, slot);
+                if (plan == GemmUnselected)
+                {
+                    const int ret = tune(algorithm);
+                    cache.publish(slot, ret == 0 ? algorithm : GemmUnselected);
+                    if (ret != 0)
+                        return ret;
+                }
+                else if (plan != GemmTuning)
+                {
+                    algorithm = plan;
+                }
+            }
+            const int ret = launch(algorithm);
+            return ret == 1 ? launch(rule(false)) : ret;
+        }
+    };
+
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta, const Option& opt)
@@ -1249,11 +1675,21 @@ namespace ncnn {
             return -1;
         }
 
+        if (A.elemsize == 2u && B.elemsize == 2u && (output.elemsize == 2u || output.elemsize == 4u)
+            && broadcast_type_C < 0 && A.dims == 2 && B.dims == 2 && output.dims == 2
+            && A.w == (transA ? M : K) && B.w == (transB ? K : N) && output.w == (trans_output ? M : N)
+            && A.h == (transA ? K : M) && B.h == (transB ? N : K) && output.h == (trans_output ? N : M))
+        {
+            const GemmDense dense = {A, B, output, M, N, K, transA, transB, trans_output, opt.use_bf16_storage, alpha};
+            return dense.dispatch(opt);
+        }
+
         // Bound temporary storage to 64 MiB. Padded layouts and bias fusion
         // stay on the strided kernel, which needs no conversion workspace.
         const size_t workspace = (size_t)M * N + (A.elemsize == 2u ? (size_t)M * K : 0)
                                  + (B.elemsize == 2u ? (size_t)K * N : 0);
         if (A.dims == 2 && B.dims == 2 && output.dims == 2 && output.elemsize == 2u && broadcast_type_C < 0
+            && (!opt.use_bf16_storage || B.elemsize != 2u)
             && M >= 256 && N >= 256 && K >= 256 && workspace <= 16u * 1024u * 1024u)
         {
             if (opt.use_bf16_storage)
