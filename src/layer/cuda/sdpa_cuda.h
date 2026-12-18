@@ -13,6 +13,8 @@
 namespace ncnn {
 
     void sdpa_cuda_destroy_cublas(void* cublas_handle);
+    // Selected path of the last SDPA submission on this host thread.
+    const char* sdpa_cuda_last_algorithm();
 
     class SDPA_cuda : public SDPA
     {
