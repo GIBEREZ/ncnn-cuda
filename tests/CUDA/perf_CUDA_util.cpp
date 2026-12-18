@@ -95,6 +95,24 @@ bool gemm_w8a8(std::string_view layer, const ParamDict& pd)
     return layer == "Gemm" && pd.get(18, 0) == 2;
 }
 
+// The optimized CPU SDPA may use a private packed cache. The shared
+// test inputs and both GPU backends use ordinary per-head K/V rows.
+Layer* create_cpu_reference(const char* layer, const ParamDict& pd)
+{
+    if (std::string_view(layer) == "SDPA" && pd.get(7, 0))
+        return create_layer_naive(layer);
+    return create_layer_cpu(layer);
+}
+
+size_t populated_inputs(std::string_view layer, const ParamDict& pd, const std::vector<Mat>& inputs)
+{
+    const size_t count = inputs.size();
+    if (layer == "SDPA" && pd.get(7, 0) && count == (pd.get(5, 0) ? 6u : 5u)
+        && inputs[count - 2].dims == 0 && inputs[count - 1].dims == 0)
+        return count - 2;
+    return count;
+}
+
 bool matches(const Mat& m, const Mat& ref, const PerfCase& c)
 {
     if (!same_shape(m, ref))
@@ -387,13 +405,16 @@ Timing measure_cuda(const PerfCase& c, PrecisionInfo& info)
     if (!p.prepare(c.weights) || p.op->upload_model(p.opt) != 0) return fail("CUDA model or pipeline");
 
     std::vector<CudaMat> uploaded;
-    for (const auto& input : inputs)
+    const size_t populated = populated_inputs(c.layer, c.params, inputs);
+    for (size_t i = 0; i < populated; ++i)
     {
+        const Mat& input = inputs[i];
         uploaded.emplace_back(input);
         if (uploaded.back().empty()) return fail("CUDA input upload");
         if (w8a8 && uploaded.size() == 1 && (input.elempack != 1 || uploaded.back().elemsize != (c.precision == Precision::fp32 ? 4u : 2u)))
             return fail("CUDA W8A8 activation storage");
     }
+    uploaded.resize(inputs.size());
     const bool inplace = p.op->support_inplace && inputs.size() == reference.size() && !inputs.empty();
     Events events;
     if (cudaEventCreate(&events.start) != cudaSuccess || cudaEventCreate(&events.end) != cudaSuccess)
@@ -526,7 +547,7 @@ bool supports_cpu_case(const PerfCase& c, const Layer& op)
 
 Timing measure_cpu(const PerfCase& c)
 {
-    Pipeline p{std::unique_ptr<Layer>(create_layer_cpu(c.layer)), fp32_options()};
+    Pipeline p{std::unique_ptr<Layer>(create_cpu_reference(c.layer, c.params)), fp32_options()};
     if (!p.op) return skip("no CPU layer");
     if (p.op->load_param(c.params) != 0) return fail("CPU load_param");
     if (!supports_cpu_case(c, *p.op)) return skip("unsupported CPU storage for these parameters");
@@ -580,9 +601,10 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
 
     std::vector<Mat> inputs = prototypes, oracle_inputs = prototypes, weights = model;
     const bool convert_inputs = precision != Precision::fp32 && (!quant || (name == "Quantize" && narrow));
+    const size_t populated = populated_inputs(name, pd, prototypes);
     if (convert_inputs)
     {
-        for (size_t i = 0; i < inputs.size(); ++i)
+        for (size_t i = 0; i < populated; ++i)
         {
             inputs[i] = encode(prototypes[i], precision);
             if (inputs[i].empty()) break;
@@ -596,7 +618,7 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
             if (weight.elembits() == 32) weight = decode(encode(weight, precision), precision);
 
     std::vector<Mat> expected(count);
-    Pipeline oracle{std::unique_ptr<Layer>(create_layer_cpu(layer)), fp32_options()};
+    Pipeline oracle{std::unique_ptr<Layer>(create_cpu_reference(layer, pd)), fp32_options()};
     if (w8a8) oracle.opt.use_int8_inference = true;
     const auto empty_mat = [](const Mat& m) { return m.empty(); };
     const bool has_gemm_bias = w8a8 && pd.get(6, 0) == 1 && pd.get(10, 0) != -1;
@@ -604,7 +626,8 @@ void measure_case(const char* layer, const ParamDict& pd, const std::vector<Mat>
         weights.size() == (has_gemm_bias ? 3u : 2u) && weights.front().elembits() == 8 &&
         weights.back().elembits() == 32 && weights.back().w == 1 && (!has_gemm_bias || weights[1].elembits() == 32));
     const bool prepared = valid_model && count > 0 && oracle.op && oracle.op->load_param(pd) == 0 &&
-        std::none_of(inputs.begin(), inputs.end(), empty_mat) && std::none_of(oracle_inputs.begin(), oracle_inputs.end(), empty_mat) &&
+        std::none_of(inputs.begin(), inputs.begin() + populated, empty_mat) &&
+        std::none_of(oracle_inputs.begin(), oracle_inputs.begin() + populated, empty_mat) &&
         std::none_of(weights.begin(), weights.end(), empty_mat) && oracle.prepare(weights);
     Timing reference = prepared ? cpu_reference(oracle, oracle_inputs, expected, 0) : fail("CPU reference setup");
     // The CPU INT8 Gemm consumes FP32 activations. Time the same rounded values used by the oracle.
@@ -742,7 +765,8 @@ Timing measure_vk(const PerfCase& c, const char* cuda_uuid, bool& same_device)
     std::vector<VkMat> inputs(c.inputs.size());
     {
         VkCompute cmd(device);
-        for (size_t i = 0; i < c.inputs.size(); ++i)
+        const size_t populated = populated_inputs(c.layer, c.params, c.inputs);
+        for (size_t i = 0; i < populated; ++i)
         {
             const Mat& input = c.inputs[i];
             if (input.empty()) return fail("Vulkan host input");
