@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <climits>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -123,20 +124,42 @@ namespace ncnn {
             return __half_as_ushort(__float2half_rn(result));
     }
 
-    template<bool bf16, bool half_math, typename Vec>
+    template<bool bf16, bool half_math, bool broadcast_row = false, typename Vec>
     static __global__ void binaryop_vector_kernel(const Vec* a, const Vec* b, Vec* out, float scalar, int op_type, int count)
     {
-        const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i >= count)
+        const int col = blockIdx.x * blockDim.x + threadIdx.x;
+        if (col >= count)
             return;
 
+        const int i = broadcast_row ? blockIdx.y * count + col : col;
         const Vec x = a[i];
-        const Vec y = b ? b[i] : Vec{};
+        const Vec y = b ? b[col] : Vec{};
         Vec result;
         result.x = binaryop_apply<bf16, half_math, true>(x.x, b ? binaryop_load<bf16>(y.x) : scalar, op_type);
         result.y = binaryop_apply<bf16, half_math, true>(x.y, b ? binaryop_load<bf16>(y.y) : scalar, op_type);
         result.z = binaryop_apply<bf16, half_math, true>(x.z, b ? binaryop_load<bf16>(y.z) : scalar, op_type);
         result.w = binaryop_apply<bf16, half_math, true>(x.w, b ? binaryop_load<bf16>(y.w) : scalar, op_type);
+        out[i] = result;
+    }
+
+    struct alignas(16) BinaryOpPack8
+    {
+        unsigned short v[8];
+    };
+
+    template<bool bf16, int op_type>
+    static __global__ void binaryop_vector8_kernel(const BinaryOpPack8* a, const BinaryOpPack8* b, BinaryOpPack8* out, int count)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const BinaryOpPack8 x = a[i];
+        const BinaryOpPack8 y = b[i];
+        BinaryOpPack8 result;
+        #pragma unroll
+        for (int k = 0; k < 8; k++)
+            result.v[k] = binaryop_apply<bf16, false, true>(x.v[k], binaryop_load<bf16>(y.v[k]), op_type);
         out[i] = result;
     }
 
@@ -183,11 +206,37 @@ namespace ncnn {
         const bool basic = op_type == BinaryOp::Operation_ADD || op_type == BinaryOp::Operation_MUL || op_type == BinaryOp::Operation_DIV;
         const int threads_per_block = 256;
         using Vec = typename std::conditional<std::is_same<T, float>::value, float4, ushort4>::type;
-        if (basic && dense && count % 4 == 0 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(Vec)) == 0)
+        // Matching, owned channels may include a short alignment gap. Keep
+        // the last vector inside the logical extent even for a shortened view.
+        const bool padded = !dense && a.refcount && output_blob.refcount && b && b->refcount
+                            && os.cstep > plane && os.cstep - plane < 16 / (int)sizeof(T)
+                            && binaryop_same_layout(a, output_blob) && binaryop_same_layout(*b, output_blob);
+        const size_t extent = padded ? (size_t)(os.c - 1) * os.cstep + plane : count;
+        if (basic && (dense || padded) && extent <= INT_MAX && extent % 4 == 0 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(Vec)) == 0)
         {
-            const int blocks_per_grid = (count / 4 - 1) / threads_per_block + 1;
-            binaryop_vector_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
-                reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, count / 4);
+            const int blocks_per_grid = ((int)extent / 4 - 1) / threads_per_block + 1;
+            // Only use eight lanes for FP16 tensor addition and BF16 tensor multiplication.
+            constexpr int wide_op = bf16 ? BinaryOp::Operation_MUL : BinaryOp::Operation_ADD;
+            if (sizeof(T) == 2 && !half_math && bp && op_type == wide_op && extent % 8 == 0
+                && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(BinaryOpPack8)) == 0)
+            {
+                binaryop_vector8_kernel<bf16, wide_op><<<blocks_per_grid, threads_per_block / 2>>>(
+                    reinterpret_cast<const BinaryOpPack8*>(ap), reinterpret_cast<const BinaryOpPack8*>(bp),
+                    reinterpret_cast<BinaryOpPack8*>(out), (int)extent / 8);
+            }
+            else
+                binaryop_vector_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+                    reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, (int)extent / 4);
+        }
+        else if (op_type == BinaryOp::Operation_MUL && b && a.dims == 2 && b->dims == 2
+                 && b->h == 1 && b->w == a.w && a.h <= 65535 && a.w >= 256 && a.w % 4 == 0
+                 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(Vec)) == 0)
+        {
+            // Rows of A share the same vector of per-column multipliers.
+            const int width = a.w / 4;
+            const dim3 blocks_per_grid((width + threads_per_block - 1) / threads_per_block, a.h);
+            binaryop_vector_kernel<bf16, half_math, true><<<blocks_per_grid, threads_per_block>>>(
+                reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, width);
         }
         else
         {
