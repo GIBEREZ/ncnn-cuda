@@ -13,9 +13,17 @@
 #include <stdlib.h>
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_runtime.h>
 
 namespace ncnn {
+
+    static thread_local const char* gemm_algorithm = "none";
+
+    const char* gemm_cuda_last_algorithm()
+    {
+        return gemm_algorithm;
+    }
 
     // Storage only. Match NCNN BF16 rounding, including halfway values.
     template<bool bf16>
@@ -65,7 +73,7 @@ namespace ncnn {
     public:
         ~GemmCudaBlas()
         {
-            if (handles.empty())
+            if (handles.empty() && lt_handles.empty())
                 return;
 
             int original_device;
@@ -75,6 +83,11 @@ namespace ncnn {
             {
                 if (handles[i] && cudaSetDevice((int)i) == cudaSuccess)
                     cublasDestroy(handles[i]);
+            }
+            for (size_t i = 0; i < lt_handles.size(); i++)
+            {
+                if (lt_handles[i] && cudaSetDevice((int)i) == cudaSuccess)
+                    cublasLtDestroy(lt_handles[i]);
             }
             cudaSetDevice(original_device);
         }
@@ -109,14 +122,27 @@ namespace ncnn {
             return 0;
         }
 
+        int get_lt(int device, cublasLtHandle_t& handle)
+        {
+            if ((size_t)device >= lt_handles.size())
+                lt_handles.resize(device + 1, 0);
+            if (!lt_handles[device] && gemm_cuda_check_blas(cublasLtCreate(&lt_handles[device]), "create cuBLASLt handle"))
+                return -1;
+
+            handle = lt_handles[device];
+            return 0;
+        }
+
     private:
         std::vector<cublasHandle_t> handles;
+        std::vector<cublasLtHandle_t> lt_handles;
     };
+
+    static thread_local GemmCudaBlas gemm_blas;
 
     static int gemm_cuda_handle(cublasHandle_t& handle)
     {
-        static thread_local GemmCudaBlas blas;
-        return blas.get(handle);
+        return gemm_blas.get(handle);
     }
 
     template<typename CPtr>
@@ -129,6 +155,26 @@ namespace ncnn {
         if (broadcast == 4)
             return C[j];
         return C[0];
+    }
+
+    // A and transposed B both expose contiguous rows. Short dot products
+    // fit in a warp without staging either matrix in shared memory.
+    template<typename T>
+    static __global__ void gemm_short_dot_kernel(const void* A, const void* B, void* output, int N, int K, float alpha)
+    {
+        const int i = blockIdx.y;
+        const int j = blockIdx.x * 4 + threadIdx.y;
+        if (j >= N)
+            return;
+
+        const int lane = threadIdx.x;
+        float sum = 0.f;
+        if (lane < K)
+            sum = (float)static_cast<const T*>(A)[i * K + lane] * (float)static_cast<const T*>(B)[j * K + lane];
+        for (int offset = 16; offset; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0)
+            static_cast<T*>(output)[i * N + j] = alpha * sum;
     }
 
     static __global__ void gemm_small_kernel(const float* A, const float* B, const float* C, float* output,
@@ -441,6 +487,97 @@ namespace ncnn {
             dst[i] = src[i];
     }
 
+    // In column-major order, each column of B^T * A^T uses the same
+    // N-element bias. A zero leading dimension broadcasts it without a copy.
+    static int gemm_column_bias(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                                int M, int N, int K, const Option& opt)
+    {
+        // A short, narrow product is cheaper in one launch without staging.
+        const bool narrow = A.elemsize == 2u;
+        if (narrow && N < 64 && K < 64)
+            return 1;
+
+        int device;
+        if (gemm_cuda_check(cudaGetDevice(&device), "query device"))
+            return -1;
+
+        if (narrow)
+        {
+            int major;
+            if (gemm_cuda_check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "query compute capability"))
+                return -1;
+            if (major < (opt.use_bf16_storage ? 8 : 7))
+                return 1;
+        }
+
+        // Keep the bias in FP32 and round only after the addition. For 16-bit
+        // output, reuse at most 64 MiB of FP32 rows on the same stream.
+        CudaMat scratch;
+        int tile = M;
+        if (output.elemsize == 2u)
+        {
+            const int max_rows = (16 * 1024 * 1024) / N;
+            if (max_rows == 0)
+                return 1;
+            tile = M < max_rows ? M : max_rows;
+            CudaAllocator* allocator = opt.workspace_cudaallocator;
+            if (!allocator && opt.use_local_pool_allocator)
+                allocator = CudaAllocator::get_device_pool(device);
+            scratch.create(N, tile, (size_t)4u, allocator);
+            if (scratch.empty())
+                return 1;
+        }
+
+        cublasLtHandle_t handle;
+        if (gemm_blas.get_lt(device, handle))
+            return -1;
+        const cudaDataType_t type = narrow ? (opt.use_bf16_storage ? CUDA_R_16BF : CUDA_R_16F) : CUDA_R_32F;
+        const cublasOperation_t trans = CUBLAS_OP_T;
+        cublasLtMatmulDescOpaque_t op;
+        cublasLtMatrixLayoutOpaque_t b;
+        if (gemm_cuda_check_blas(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "initialize biased product")
+            || gemm_cuda_check_blas(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &trans, sizeof(trans)), "set B transpose")
+            || gemm_cuda_check_blas(cublasLtMatrixLayoutInit(&b, type, K, N, K), "describe B"))
+            return -1;
+
+        const float one = 1.f;
+        for (int start = 0; start < M; start += tile)
+        {
+            const int rows = M - start < tile ? M - start : tile;
+            cublasLtMatrixLayoutOpaque_t a, c, d;
+            if (gemm_cuda_check_blas(cublasLtMatrixLayoutInit(&a, type, K, rows, K), "describe A")
+                || gemm_cuda_check_blas(cublasLtMatrixLayoutInit(&c, CUDA_R_32F, N, rows, 0), "describe column bias")
+                || gemm_cuda_check_blas(cublasLtMatrixLayoutInit(&d, CUDA_R_32F, N, rows, N), "describe output"))
+                return -1;
+
+            const void* input = static_cast<const unsigned char*>(A.gpu_data) + (size_t)start * K * A.elemsize;
+            float* product = output.elemsize == 4u ? static_cast<float*>(output.gpu_data) : static_cast<float*>(scratch.gpu_data);
+            const cublasStatus_t status = cublasLtMatmul(handle, &op, &one, B.gpu_data, &b, input, &a, &one,
+                                                        C.gpu_data, &c, product, &d, 0, 0, 0, cudaStreamLegacy);
+            if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH)
+                return 1;
+            if (gemm_cuda_check_blas(status, "submit biased GEMM") || gemm_cuda_check(cudaGetLastError(), "launch biased GEMM"))
+                return -1;
+
+            if (output.elemsize == 2u)
+            {
+                const int count = rows * N;
+                const int threads_per_block = 256;
+                const int blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
+                if (opt.use_bf16_storage)
+                    gemm_store_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                        product, static_cast<GemmStorage16<true>*>(output.gpu_data) + (size_t)start * N, count);
+                else
+                    gemm_store_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                        product, static_cast<GemmStorage16<false>*>(output.gpu_data) + (size_t)start * N, count);
+                if (gemm_cuda_check(cudaGetLastError(), "store biased product"))
+                    return -1;
+            }
+        }
+        gemm_algorithm = narrow ? (opt.use_bf16_storage ? "lt_bf16_bias" : "lt_fp16_bias") : "lt_fp32_bias";
+        return 0;
+    }
+
     // Expand both dense 16-bit operands in one launch. An FP32 operand
     // aliases its input with a zero conversion count. cuBLAS stays FP32.
     template<typename T>
@@ -498,6 +635,75 @@ namespace ncnn {
         return gemm_cuda_check(cudaGetLastError(), "store 16-bit product");
     }
 
+    template<typename Kernel>
+    static int gemm_mma_available(Kernel kernel, bool& supported)
+    {
+        int device;
+        if (gemm_cuda_check(cudaGetDevice(&device), "query MMA device"))
+            return -1;
+        // The runtime may select an older PTX image on a newer device.
+        static thread_local int last_device = -1;
+        static thread_local bool available = false;
+        if (last_device != device)
+        {
+            cudaFuncAttributes attr = {};
+            if (gemm_cuda_check(cudaFuncGetAttributes(&attr, kernel), "query MMA kernel capability"))
+                return -1;
+            available = attr.ptxVersion >= 80 && attr.binaryVersion >= 80;
+            last_device = device;
+        }
+        supported = available;
+        return 0;
+    }
+
+    // A warp produces one 16 x 8 output fragment. Adjacent K halves
+    // remain in their native order for FP32 accumulation.
+    template<bool bf16>
+    static __global__ void gemm_dense_mma_kernel(const int* A, const int* B, GemmStorage16<bf16>* output, int N, int K)
+    {
+#if __CUDA_ARCH__ >= 800
+        const int lane = threadIdx.x & 31;
+        const int i = blockIdx.y * 16 + lane / 4;
+        const int j = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 8;
+        const int t = lane & 3;
+        const int* a = A + i * (K / 2) + t;
+        const int* b = B + (j + lane / 4) * (K / 2) + t;
+        float d[4] = {};
+        #pragma unroll 4
+        for (int k = 0; k < K / 2; k += 8)
+        {
+            const int a0 = a[k];
+            const int a1 = a[k + 4 * K];
+            const int a2 = a[k + 4];
+            const int a3 = a[k + 4 * K + 4];
+            const int b0 = b[k];
+            const int b1 = b[k + 4];
+            if (bf16)
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            else
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; r++)
+        {
+            GemmStorage16<bf16>& dst = output[(i + r / 2 * 8) * N + j + t * 2 + (r & 1)];
+            if (bf16)
+            {
+                // Match the native cuBLAS output conversion (round to nearest even).
+                asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(dst.bits) : "f"(d[r]));
+            }
+            else
+                dst = d[r];
+        }
+#endif
+    }
+
     static __device__ __forceinline__ float gemm_warp_max(float value)
     {
         for (int offset = 16; offset; offset >>= 1)
@@ -506,6 +712,49 @@ namespace ncnn {
     }
 
 #if NCNN_INT8
+    // One contiguous group of up to 4 activations per thread per pass.
+    // Reuse the loaded values for the max reduction and quantization.
+    template<typename T, int Passes>
+    static __global__ void gemm_pack_row_kernel(const ushort4* A, char4* packed, float* descales,
+                                               int width, float B_scale)
+    {
+        const int tid = threadIdx.x;
+        const int base = blockIdx.x * width + tid;
+        ushort4 v[Passes] = {};
+        float maximum = 0.f;
+        #pragma unroll
+        for (int p = 0; p < Passes; p++)
+        {
+            if (tid + p * 256 < width)
+                v[p] = A[base + p * 256];
+            const float a = fmaxf(fabsf((float)T{v[p].x}), fabsf((float)T{v[p].y}));
+            const float b = fmaxf(fabsf((float)T{v[p].z}), fabsf((float)T{v[p].w}));
+            maximum = fmaxf(maximum, fmaxf(a, b));
+        }
+        __shared__ float maxima[8];
+        maximum = gemm_warp_max(maximum);
+        if (!(tid & 31))
+            maxima[tid / 32] = maximum;
+        __syncthreads();
+        maximum = gemm_warp_max((tid & 31) < 8 ? maxima[tid & 31] : 0.f);
+        const float scale = maximum == 0.f ? 1.f : 127.f / maximum;
+        if (tid == 0)
+            descales[blockIdx.x] = 1.f / (scale * B_scale);
+        #pragma unroll
+        for (int p = 0; p < Passes; p++)
+        {
+            if (tid + p * 256 < width)
+            {
+                char4 q;
+                q.x = (signed char)fminf(127.f, fmaxf(-127.f, roundf((float)T{v[p].x} * scale)));
+                q.y = (signed char)fminf(127.f, fmaxf(-127.f, roundf((float)T{v[p].y} * scale)));
+                q.z = (signed char)fminf(127.f, fmaxf(-127.f, roundf((float)T{v[p].z} * scale)));
+                q.w = (signed char)fminf(127.f, fmaxf(-127.f, roundf((float)T{v[p].w} * scale)));
+                packed[base + p * 256] = q;
+            }
+        }
+    }
+
     // One CTA per logical A row. Quantize only after finding the maximum
     // over the complete K dimension, including any transposed input.
     template<typename T>
@@ -609,7 +858,8 @@ namespace ncnn {
         __shared__ __align__(4) signed char row[256];
         const float descale = gemm_quantize_int8_row(A, row, K, row_step, k_step, B_scale);
         __syncthreads();
-        for (int j = threadIdx.x / 32; j < N; j += blockDim.x / 32)
+        const int warps = blockDim.x / 32;
+        for (int j = blockIdx.y * warps + threadIdx.x / 32; j < N; j += gridDim.y * warps)
         {
             const int sum = gemm_warp_dot_int8(row, B, j, N, K, transB, packed_dot);
             if (!(threadIdx.x & 31))
@@ -631,7 +881,7 @@ namespace ncnn {
             out.store(sum, i, j, N, descales[i]);
     }
 
-    // One warp per column. Reuse each 16-byte weight vector across all eight rows.
+    // One warp per column. Reuse each 16-byte weight vector across the rows.
     template<int Rows, typename T>
     static __global__ void gemm_vector_int8_kernel(const signed char* A, const signed char* B, const float* descales,
                                                   GemmInt8Output<T> out, int N, int K)
@@ -679,6 +929,59 @@ namespace ncnn {
         }
     }
 
+    // Each warp consumes 16 weight rows. A second tile size reuses each
+    // weight vector over 32 activations for long, wider products.
+    // Adjacent lanes apply the same K permutation on both operands.
+    template<int Rows, typename T>
+    static __global__ void gemm_int8_mma_kernel(const int4* A, const int4* B, const float* descales,
+                                               GemmInt8Output<T> out, int N, int K)
+    {
+#if __CUDA_ARCH__ >= 800
+        const int lane = threadIdx.x & 31;
+        const int i = blockIdx.y * Rows;
+        const int j = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * 16;
+        if (j >= N)
+            return;
+        const int stride = K / 16;
+        const int t = lane & 3;
+        const int4* a = A + (size_t)(i + lane / 4) * stride + t;
+        const int4* b = B + (size_t)(j + lane / 4) * stride + t;
+        int sums[Rows / 8][4] = {};
+        #pragma unroll 2
+        for (int k = 0; k < stride; k += 4)
+        {
+            const int4 y = b[k];
+            const int4 z = b[k + 8 * stride];
+            #pragma unroll
+            for (int s = 0; s < Rows / 8; s++)
+            {
+                const int4 x = a[k + s * 8 * stride];
+                int* d = sums[s];
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                             : "r"(y.x), "r"(z.x), "r"(y.y), "r"(z.y), "r"(x.x), "r"(x.y));
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+                             : "r"(y.z), "r"(z.z), "r"(y.w), "r"(z.w), "r"(x.z), "r"(x.w));
+            }
+        }
+        #pragma unroll
+        for (int s = 0; s < Rows / 8; s++)
+        {
+            #pragma unroll
+            for (int r = 0; r < 2; r++)
+            {
+                const int row = i + s * 8 + t * 2 + r;
+                const float descale = descales[row];
+                out.store(sums[s][r], row, j + lane / 4, N, descale);
+                out.store(sums[s][r + 2], row, j + lane / 4 + 8, N, descale);
+            }
+        }
+#endif
+    }
+
     template<typename T>
     static __global__ void gemm_dequantize_int8_kernel(const int* sums, const float* descales, GemmInt8Output<T> out, int count, int N)
     {
@@ -704,7 +1007,11 @@ namespace ncnn {
         const bool packed_dot = opt.use_int8_storage && opt.use_int8_arithmetic && transB && K % 4 == 0;
         if (K <= 256 && N <= 128 && (size_t)count * K < 512 * 1024)
         {
-            gemm_small_int8_kernel<<<M, threads_per_block, 0, cudaStreamLegacy>>>(
+            // Split columns only when there are too few independent rows
+            // and repeating the short quantization is inexpensive.
+            const int groups = M <= 16 && K <= 128 ? (N + 15) / 16 : 1;
+            const dim3 blocks_per_grid(M, groups);
+            gemm_small_int8_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
                 a, bq, out, N, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale, transB, packed_dot);
             return gemm_cuda_check(cudaGetLastError(), "launch fused INT8 product");
         }
@@ -721,9 +1028,17 @@ namespace ncnn {
         // A single warp handles short sequences and arbitrary tails. For
         // larger aligned products reuse B across rows in cuBLAS, limiting
         // the extra INT32 output workspace to 64 MiB.
-        const bool vector_dot = packed_dot && M == 8 && N >= 256 && K >= 256
+        // Avoid rereading the same weight tile for each group of eight
+        // queries once there are enough output tiles to fill the device.
+        const bool wide_mma = count > 128 * 1024 && count <= 512 * 1024 && M % 32 == 0 && K <= 8192;
+        bool mma = false;
+        if (packed_dot && M % 8 == 0 && M <= 8 * 65535 && N % 16 == 0 && K % 64 == 0 && K <= INT_MAX / 16384
+            && count >= 8192 && (count <= 128 * 1024 || wide_mma) && (uintptr_t)bq % 16 == 0
+            && gemm_mma_available(gemm_int8_mma_kernel<8, T>, mma))
+            return -1;
+        const bool vector_dot = packed_dot && (M == 1 || M == 8) && N >= 256 && K >= 256
                                 && K % 16 == 0 && (uintptr_t)bq % 16 == 0;
-        const bool use_blas = !vector_dot && packed_dot && M >= 4 && N % 4 == 0
+        const bool use_blas = !mma && !vector_dot && packed_dot && M >= 4 && N % 4 == 0
                               && (size_t)count * K >= 512 * 1024 && count <= 16 * 1024 * 1024;
         const size_t packed_words = ((size_t)M * K + 3) / 4;
         const size_t words = packed_words + M + (use_blas ? count : 0);
@@ -737,15 +1052,38 @@ namespace ncnn {
         }
         signed char* aq = static_cast<signed char*>(workspace.gpu_data);
         float* scales = static_cast<float*>(workspace.gpu_data) + packed_words;
-        gemm_quantize_int8_kernel<<<M, threads_per_block, 0, cudaStreamLegacy>>>(
-            a, aq, scales, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale);
+        if (!transA && a.narrow && a_stride == K && K % 4 == 0 && K <= 6144 && (uintptr_t)a.data % 8 == 0)
+        {
+            if (K <= 1024)
+                gemm_pack_row_kernel<T, 1><<<M, threads_per_block, 0, cudaStreamLegacy>>>(
+                    static_cast<const ushort4*>(a.data), reinterpret_cast<char4*>(aq), scales, K / 4, B_scale);
+            else
+                gemm_pack_row_kernel<T, 6><<<M, threads_per_block, 0, cudaStreamLegacy>>>(
+                    static_cast<const ushort4*>(a.data), reinterpret_cast<char4*>(aq), scales, K / 4, B_scale);
+        }
+        else
+            gemm_quantize_int8_kernel<<<M, threads_per_block, 0, cudaStreamLegacy>>>(
+                a, aq, scales, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale);
         if (gemm_cuda_check(cudaGetLastError(), "quantize INT8 activations"))
             return -1;
+
+        if (mma && (uintptr_t)aq % 16 == 0)
+        {
+            const dim3 blocks_per_grid((N - 1) / (wide_mma ? 16 : 32) + 1, M / (wide_mma ? 32 : 8));
+            const int4* pa = reinterpret_cast<const int4*>(aq);
+            const int4* pb = reinterpret_cast<const int4*>(bq);
+            if (wide_mma)
+                gemm_int8_mma_kernel<32><<<blocks_per_grid, 32, 0, cudaStreamLegacy>>>(pa, pb, scales, out, N, K);
+            else
+                gemm_int8_mma_kernel<8><<<blocks_per_grid, 64, 0, cudaStreamLegacy>>>(pa, pb, scales, out, N, K);
+            return gemm_cuda_check(cudaGetLastError(), "launch INT8 tensor product");
+        }
 
         if (vector_dot && (uintptr_t)aq % 16 == 0)
         {
             const int blocks_per_grid = (N - 1) / (threads_per_block / 32) + 1;
-            gemm_vector_int8_kernel<8><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(aq, bq, scales, out, N, K);
+            auto kernel = M == 1 ? gemm_vector_int8_kernel<1, T> : gemm_vector_int8_kernel<8, T>;
+            kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(aq, bq, scales, out, N, K);
             return gemm_cuda_check(cudaGetLastError(), "launch vectorized INT8 dot product");
         }
 
@@ -780,6 +1118,7 @@ namespace ncnn {
                        int M, int N, int K, bool transA, bool transB, bool trans_output,
                        int broadcast_type_C, float alpha, float beta, float B_scale, const Option& opt)
     {
+        gemm_algorithm = "w8a8";
         if (opt.use_bf16_storage)
             return gemm_launch_int8<GemmStorage16<true>>(A, B, C, output, M, N, K, transA, transB, trans_output,
                                                          broadcast_type_C, alpha, beta, B_scale, opt);
@@ -1308,6 +1647,7 @@ namespace ncnn {
                                    int M, int N, int K, bool transA, bool trans_output, int broadcast_type_C,
                                    float alpha, float beta, int quantize_term, const Option& opt)
     {
+        gemm_algorithm = "weight_quantized";
         if (opt.use_bf16_storage)
             return gemm_launch_weight_quantized<GemmStorage16<true>>(A, B, C, output, scales, input_scales, quant,
                                                                       M, N, K, transA, trans_output, broadcast_type_C, alpha, beta, quantize_term, opt);
@@ -1625,6 +1965,36 @@ namespace ncnn {
         int dispatch(const Option& opt) const
         {
             const bool autotune = gemm_autotune_enabled();
+            if (!autotune && !transA && transB && !trans_output && output.elemsize == 2u
+                && K <= 32 && (size_t)M * N <= 4096)
+            {
+                const dim3 threads_per_block(32, 4);
+                const dim3 blocks_per_grid((N + 3) / 4, M);
+                auto kernel = bf16 ? gemm_short_dot_kernel<GemmStorage16<true>> : gemm_short_dot_kernel<GemmStorage16<false>>;
+                kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(A.gpu_data, B.gpu_data, output.gpu_data, N, K, alpha);
+                gemm_algorithm = "short_dot";
+                return gemm_cuda_check(cudaGetLastError(), "launch short dot product");
+            }
+            if (!autotune && can_tile() && prefer_blas() && K <= 256 && (size_t)M * N <= 128 * 1024 && alpha == 1.f)
+            {
+                bool mma;
+                if (gemm_mma_available(gemm_dense_mma_kernel<false>, mma))
+                    return -1;
+                if (mma)
+                {
+                    const dim3 blocks_per_grid(N / 16, M / 16);
+                    if (bf16)
+                        gemm_dense_mma_kernel<true><<<blocks_per_grid, 64, 0, cudaStreamLegacy>>>(
+                            static_cast<const int*>(A.gpu_data), static_cast<const int*>(B.gpu_data),
+                            static_cast<GemmStorage16<true>*>(output.gpu_data), N, K);
+                    else
+                        gemm_dense_mma_kernel<false><<<blocks_per_grid, 64, 0, cudaStreamLegacy>>>(
+                            static_cast<const int*>(A.gpu_data), static_cast<const int*>(B.gpu_data),
+                            static_cast<GemmStorage16<false>*>(output.gpu_data), N, K);
+                    gemm_algorithm = "mma";
+                    return gemm_cuda_check(cudaGetLastError(), "launch dense tensor product");
+                }
+            }
             int device = -1;
             bool native = false;
             if ((autotune || prefer_blas()) && check_blas(device, native))
@@ -1666,6 +2036,20 @@ namespace ncnn {
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta, const Option& opt)
     {
+        gemm_algorithm = "standard";
+        // NCNN scales the whole biased sum by alpha. Keep non-unit scales
+        // and other layouts on their existing epilogues.
+        if (broadcast_type_C == 4 && C.elemsize == 4u && alpha == 1.f && beta == 1.f
+            && !transA && transB && !trans_output && A.dims == 2 && B.dims == 2 && output.dims == 2
+            && A.w == K && B.w == K && output.w == N && A.elemsize == B.elemsize
+            && (A.elemsize == 4u || opt.use_fp16_storage || opt.use_bf16_storage)
+            && M >= 16 && N >= 16 && K >= 8 && (size_t)M * N * K >= 512 * 1024)
+        {
+            const int ret = gemm_column_bias(A, B, C, output, M, N, K, opt);
+            if (ret != 1)
+                return ret;
+        }
+
         if (A.elemsize != 2u && B.elemsize != 2u && C.elemsize != 2u)
             return gemm_cuda_fp32(A, B, C, output, M, N, K, transA, transB, trans_output, broadcast_type_C, alpha, beta);
 

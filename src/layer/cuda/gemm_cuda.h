@@ -10,6 +10,9 @@
 
 namespace ncnn {
 
+    // Selected path of the last Gemm submission on this host thread.
+    const char* gemm_cuda_last_algorithm();
+
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta, const Option& opt);
