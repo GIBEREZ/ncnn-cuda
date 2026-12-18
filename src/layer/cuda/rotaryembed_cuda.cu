@@ -5,7 +5,10 @@
 
 #if NCNN_CUDA
 
+#include <climits>
+
 #include <cuda_fp16.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -130,7 +133,7 @@ static __device__ void rotary_store(void* data, size_t offset, bool narrow, floa
 
 template<bool bf16, bool half_arithmetic>
 static __global__ void rotaryembed_storage_kernel(const void* input, const void* cosine, const void* sine, void* output,
-                                                   int width, int height, int heads, size_t cstep, int cos_w, int sin_w,
+                                                   int width, int height, int heads, size_t cstep, size_t output_cstep, int cos_w, int sin_w,
                                                    bool narrow, bool narrow_cos, bool narrow_sin, bool interleaved)
 {
     int half_width = width / 2;
@@ -140,8 +143,10 @@ static __global__ void rotaryembed_storage_kernel(const void* input, const void*
         return;
     int head = row / height;
     int y = row % height;
-    size_t a = head * cstep + (size_t)y * width + (interleaved ? 2 * pair : pair);
-    size_t b = a + (interleaved ? 1 : half_width);
+    const size_t offset = (size_t)y * width + (interleaved ? 2 * pair : pair);
+    const int delta = interleaved ? 1 : half_width;
+    const size_t a = head * cstep + offset;
+    const size_t b = a + delta;
     size_t cos_index = (size_t)y * cos_w + pair;
     size_t sin_index = (size_t)y * sin_w + pair;
     int second = !interleaved && cos_w == width ? half_width : 0;
@@ -162,8 +167,117 @@ static __global__ void rotaryembed_storage_kernel(const void* input, const void*
         y0 = __fmul_rn(x0, c0) - __fmul_rn(x1, s0);
         y1 = __fmul_rn(x0, s1) + __fmul_rn(x1, c1);
     }
-    rotary_store<bf16>(output, a, narrow, y0);
-    rotary_store<bf16>(output, b, narrow, y1);
+    const size_t dst = head * output_cstep + offset;
+    rotary_store<bf16>(output, dst, narrow, y0);
+    rotary_store<bf16>(output, dst + delta, narrow, y1);
+}
+
+static __device__ ushort4 rotary_load4(const unsigned short* ptr, bool vectorized)
+{
+    if (vectorized)
+        return *reinterpret_cast<const ushort4*>(ptr);
+    return make_ushort4(ptr[0], ptr[1], ptr[2], ptr[3]);
+}
+
+template<bool bf16, bool half_arithmetic>
+static __global__ void rotaryembed_rmsnorm_kernel(const unsigned short* input, const float4* gamma, float eps,
+                                                  const unsigned short* cosine, const unsigned short* sine, ushort4* output,
+                                                  int heads, int tokens, size_t cstep, int rotary_vectors, bool vectorized)
+{
+    // A warp owns one head of one token, including the unrotated suffix.
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= heads * tokens)
+        return;
+
+    const int lane = threadIdx.x;
+    const int token = row / heads;
+    const int head = row % heads;
+    const ushort4 x = rotary_load4(input + token * cstep + head * 128 + lane * 4, vectorized);
+    const float4 g = gamma[lane];
+    const float weights[4] = {g.x, g.y, g.z, g.w};
+    float values[4];
+    float sums[4];
+
+    // Match RMSNorm's 128-thread tree: offsets 16,8,4,2,1 within each
+    // 32-element group, then combine groups (0+2) and (1+3).
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        values[i] = rotary_load<bf16>(&x, i, true);
+        float s = values[i] * values[i];
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            s += __shfl_down_sync(0xffffffff, s, offset);
+        sums[i] = s;
+    }
+    float sum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    sum += __shfl_down_sync(0xffffffff, sum, 16);
+    sum += __shfl_down_sync(0xffffffff, sum, 8);
+    const float scale = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / 128.f + eps);
+
+    // Preserve the storage rounding at the original RMSNorm output.
+    ushort4 y;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        rotary_store<bf16>(&y, i, true, __fmul_rn(__fmul_rn(values[i], scale), weights[i]));
+
+    const unsigned mask = __ballot_sync(0xffffffff, lane < rotary_vectors);
+    if (lane < rotary_vectors)
+    {
+        const bool first = lane < rotary_vectors / 2;
+        const int partner = lane + (first ? rotary_vectors / 2 : -rotary_vectors / 2);
+        const int index = (token * rotary_vectors + lane) * 4;
+        const ushort4 c = rotary_load4(cosine + index, vectorized);
+        const ushort4 s = rotary_load4(sine + index, vectorized);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const float a = rotary_load<bf16>(&y, i, true);
+            const float b = __shfl_sync(mask, a, partner);
+            const float cos_val = rotary_load<bf16>(&c, i, true);
+            const float sin_val = rotary_load<bf16>(&s, i, true);
+            float v;
+            if (half_arithmetic)
+            {
+                const __half ac = __hmul_rn(__float2half(a), __float2half(cos_val));
+                const __half bs = __hmul_rn(__float2half(b), __float2half(sin_val));
+                v = __half2float(first ? __hsub(ac, bs) : __hadd(bs, ac));
+            }
+            else
+            {
+                const float ac = __fmul_rn(a, cos_val);
+                const float bs = __fmul_rn(b, sin_val);
+                v = first ? ac - bs : bs + ac;
+            }
+            rotary_store<bf16>(&y, i, true, v);
+        }
+    }
+    output[(head * tokens + token) * 32 + lane] = y;
+}
+
+int rotaryembed_rmsnorm_cuda(const CudaMat& input_blob, const CudaMat& gamma, float eps, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& output_blob, const Option& opt)
+{
+    // Non-owning views may start partway through an allocation.
+    const auto aligned = [](const CudaMat& m) { return m.refcount || (uintptr_t)m.gpu_data % alignof(ushort4) == 0; };
+    const bool vectorized = aligned(input_blob) && aligned(cos_cache) && aligned(sin_cache) && input_blob.cstep % 4 == 0;
+    const dim3 threads_per_block(32, 4);
+    const int blocks_per_grid = (input_blob.h * input_blob.c + threads_per_block.y - 1) / threads_per_block.y;
+    auto kernel = opt.use_bf16_storage ? rotaryembed_rmsnorm_kernel<true, false>
+                : opt.use_fp16_arithmetic ? rotaryembed_rmsnorm_kernel<false, true>
+                                          : rotaryembed_rmsnorm_kernel<false, false>;
+    kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const unsigned short*>(input_blob.gpu_data),
+                                                  static_cast<const float4*>(gamma.gpu_data), eps,
+                                                  static_cast<const unsigned short*>(cos_cache.gpu_data),
+                                                  static_cast<const unsigned short*>(sin_cache.gpu_data),
+                                                  static_cast<ushort4*>(output_blob.gpu_data),
+                                                  input_blob.h, input_blob.c, input_blob.cstep, cos_cache.w / 4, vectorized);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  rmsnorm_permute launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& output_blob, int interleaved, const Option& opt)
@@ -181,7 +295,7 @@ int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const 
         return -1;
     if (cos_cache.h < seqlen || sin_cache.h < seqlen)
         return -1;
-    if ((size_t)input_blob.cstep * num_heads > 0x7fffffff)
+    if (input_blob.cstep > (size_t)INT_MAX / num_heads || output_blob.cstep > (size_t)INT_MAX / num_heads)
         return -1;
 
     const int rows = seqlen * num_heads;
@@ -191,14 +305,15 @@ int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const 
     float* output = static_cast<float*>(output_blob.gpu_data);
     const int cache_w = cos_cache.w;
 
-    if (input_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w)
+    if (input_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w
+        || input_blob.cstep != output_blob.cstep)
     {
         const dim3 block = rotaryembed_block(half);
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
         auto kernel = opt.use_bf16_storage ? rotaryembed_storage_kernel<true, false>
                     : opt.use_fp16_arithmetic && input_blob.elemsize == 2u ? rotaryembed_storage_kernel<false, true>
                                                                            : rotaryembed_storage_kernel<false, false>;
-        kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, input_blob.cstep, cache_w, sin_cache.w,
+        kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, input_blob.cstep, output_blob.cstep, cache_w, sin_cache.w,
                                 input_blob.elemsize == 2u, cos_cache.elemsize == 2u, sin_cache.elemsize == 2u, interleaved != 0);
     }
     else if (interleaved)
@@ -207,7 +322,8 @@ int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const 
         const dim3 grid((rows + block.y - 1) / block.y, (half + block.x - 1) / block.x);
         rotaryembed_interleaved_kernel<<<grid, block>>>(input, cos_ptr, sin_ptr, output, embed_dim, seqlen, num_heads, (int)input_blob.cstep, cache_w);
     }
-    else if (half % 4 == 0 && cache_w % 4 == 0)
+    else if (half % 4 == 0 && cache_w % 4 == 0 && input_blob.cstep % 4 == 0
+             && (((uintptr_t)input | (uintptr_t)cos_ptr | (uintptr_t)sin_ptr | (uintptr_t)output) % alignof(float4)) == 0)
     {
         const int pair_vectors = half / 4;
         const dim3 block = rotaryembed_block(pair_vectors);
