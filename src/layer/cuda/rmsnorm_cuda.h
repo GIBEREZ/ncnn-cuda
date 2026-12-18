@@ -24,7 +24,21 @@ namespace ncnn {
         using RMSNorm::forward_inplace;
         int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
 
+        const CudaMat& gamma_cuda() const { return gamma_data_cuda; }
+
+        // Optional graph fusion. selector * table + bias has two contiguous
+        // [shift, scale, gate] triples, one for each residual branch.
+        int forward_adaln(const CudaMat& input_blob, const CudaMat& selector, const CudaMat& table, const CudaMat& bias,
+                          int branch, CudaMat& output_blob, const Option& opt) const;
+        int forward_adaln_residual(const CudaMat& input_blob, const CudaMat& residual, const CudaMat& selector,
+                                   const CudaMat& table, const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const;
+
     private:
+        int run_adaln(const CudaMat& input_blob, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
+                      const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const;
+        int rmsnorm_adaln_cuda(const CudaMat& input_blob, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
+                               const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const;
+
         int run(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, bool inplace) const;
         int rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const;
 

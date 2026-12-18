@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 #include <cuda_fp16.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -173,6 +174,167 @@ static void rmsnorm_dispatch(T* data, size_t cstep, int groups, int group_size, 
         rmsnorm_launch<128>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
     else
         rmsnorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
+}
+
+// Retain the rounding at each former Gemm, RMSNorm and BinaryOp boundary
+// without materializing the six L x width modulation matrices.
+template<typename T>
+static __device__ __forceinline__ float adaln_round(float x)
+{
+    T y;
+    y = x;
+    return y;
+}
+
+template<typename T, int pack>
+struct alignas(pack * sizeof(T)) AdaLNVector
+{
+    T v[pack];
+};
+
+template<typename T, int pack>
+static __device__ __forceinline__ AdaLNVector<T, pack> adaln_parameter(const T* selector, int k, int selected,
+                                                                      const AdaLNVector<T, pack>* table,
+                                                                      const AdaLNVector<T, pack>* bias, int stride)
+{
+    AdaLNVector<T, pack> value = *bias;
+    if (selected >= 0)
+    {
+        const AdaLNVector<T, pack> row = table[(size_t)selected * stride];
+        #pragma unroll
+        for (int i = 0; i < pack; i++)
+            value.v[i] = (float)value.v[i] + (float)row.v[i];
+        return value;
+    }
+
+    float sum[pack];
+    #pragma unroll
+    for (int i = 0; i < pack; i++)
+        sum[i] = value.v[i];
+    for (int j = 0; j < k; j++)
+    {
+        const AdaLNVector<T, pack> row = table[(size_t)j * stride];
+        #pragma unroll
+        for (int i = 0; i < pack; i++)
+            sum[i] = fmaf((float)selector[j], (float)row.v[i], sum[i]);
+    }
+    #pragma unroll
+    for (int i = 0; i < pack; i++)
+        value.v[i] = sum[i];
+    return value;
+}
+
+template<typename T, int pack, bool gated>
+static __global__ void rmsnorm_adaln_kernel(const T* input, const T* residual, const T* selector, const T* table,
+                                             const T* bias, T* output, int width, int k, float eps, const float* gamma)
+{
+    const int row = blockIdx.x;
+    const size_t offset = (size_t)row * width;
+    input += offset;
+    selector += (size_t)row * k;
+
+    // A one-hot selector reduces the projection to a gather. Mixed selectors
+    // use the same FP32 dot product and bias order as the narrow Gemm.
+    const int lane = threadIdx.x % 32;
+    const float weight = lane < k ? (float)selector[lane] : 0.f;
+    const unsigned int active = __ballot_sync(0xffffffff, weight != 0.f);
+    const unsigned int ones = __ballot_sync(0xffffffff, weight == 1.f);
+    const int selected = active == ones && __popc(ones) == 1 ? __ffs(ones) - 1 : -1;
+
+    float inv_rms = 0.f;
+    if constexpr (!gated)
+    {
+        // Keep the existing reduction order, also for short rows.
+        __shared__ float warp_sums[8];
+        float sum = 0.f;
+        for (int col = threadIdx.x; col < width; col += 256)
+        {
+            const float x = input[col];
+            sum = fmaf(x, x, sum);
+        }
+        sum = rmsnorm_block_sum<256>(sum, warp_sums);
+        inv_rms = rsqrtf(sum / width + eps);
+    }
+
+    typedef AdaLNVector<T, pack> Vec;
+    const int n = width / pack;
+    const Vec* params = reinterpret_cast<const Vec*>(table);
+    const Vec* add = reinterpret_cast<const Vec*>(bias);
+    for (int col = threadIdx.x; col < n; col += 256)
+    {
+        const Vec x = reinterpret_cast<const Vec*>(input)[col];
+        Vec y;
+        if constexpr (gated)
+        {
+            const int g = 2 * n + col;
+            const Vec gate = adaln_parameter(selector, k, selected, params + g, add + g, 6 * n);
+            const Vec skip = reinterpret_cast<const Vec*>(residual + offset)[col];
+            #pragma unroll
+            for (int i = 0; i < pack; i++)
+                y.v[i] = adaln_round<T>((float)x.v[i] * (float)gate.v[i]) + (float)skip.v[i];
+        }
+        else
+        {
+            const Vec shift = adaln_parameter(selector, k, selected, params + col, add + col, 6 * n);
+            const Vec scale = adaln_parameter(selector, k, selected, params + n + col, add + n + col, 6 * n);
+            #pragma unroll
+            for (int i = 0; i < pack; i++)
+            {
+                float norm = __fmul_rn((float)x.v[i], inv_rms);
+                if (gamma)
+                    norm = __fmul_rn(norm, gamma[col * pack + i]);
+                const float scaled = adaln_round<T>(norm) * (float)scale.v[i];
+                y.v[i] = adaln_round<T>(scaled) + (float)shift.v[i];
+            }
+        }
+        reinterpret_cast<Vec*>(output + offset)[col] = y;
+    }
+}
+
+template<typename T, int pack>
+static void launch_adaln(const CudaMat& input, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
+                         const CudaMat& bias, int branch, CudaMat& output, float eps, const float* gamma)
+{
+    const T* x = static_cast<const T*>(input.gpu_data);
+    const T* weights = static_cast<const T*>(selector.gpu_data);
+    const T* params = static_cast<const T*>(table.gpu_data) + branch * 3 * input.w;
+    const T* add = static_cast<const T*>(bias.gpu_data) + branch * 3 * input.w;
+    T* y = static_cast<T*>(output.gpu_data);
+    const int blocks_per_grid = input.h;
+    const int threads_per_block = 256;
+    if (residual)
+        rmsnorm_adaln_kernel<T, pack, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            x, static_cast<const T*>(residual->gpu_data), weights, params, add, y, input.w, selector.w, eps, gamma);
+    else
+        rmsnorm_adaln_kernel<T, pack, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            x, 0, weights, params, add, y, input.w, selector.w, eps, gamma);
+}
+
+int RMSNorm_cuda::rmsnorm_adaln_cuda(const CudaMat& input_blob, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
+                                     const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const
+{
+    const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
+    // The tiled executor can pass non-owning views with an offset.
+    const auto aligned = [](const CudaMat& x) { return x.refcount || (uintptr_t)x.gpu_data % 8 == 0; };
+    const bool vectorized = input_blob.w % 4 == 0 && aligned(input_blob) && aligned(table) && aligned(bias) && (!residual || aligned(*residual));
+    if (opt.use_bf16_storage)
+    {
+        if (vectorized)
+            launch_adaln<RMSNormBFloat16, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+        else
+            launch_adaln<RMSNormBFloat16, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+    }
+    else
+    {
+        if (vectorized)
+            launch_adaln<__half, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+        else
+            launch_adaln<__half, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+    }
+    const cudaError_t status = cudaGetLastError();
+    if (status != cudaSuccess)
+        return rmsnorm_cuda_error("forward", cudaGetErrorString(status));
+    return 0;
 }
 
 int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
