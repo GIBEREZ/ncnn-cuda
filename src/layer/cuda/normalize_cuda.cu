@@ -33,7 +33,7 @@ struct NormalizeStorage16
 
 namespace cg = cooperative_groups;
 
-// Keep vector loads and stores for full groups. A channel tail uses scalar I/O.
+// Vectorized accesses are limited to complete groups of four.
 static __device__ __forceinline__ float4 normalize_load4(const float* ptr)
 {
     return *reinterpret_cast<const float4*>(ptr);
@@ -83,6 +83,8 @@ template<int block_size>
 static __device__ __forceinline__ float normalize_block_sum(float value, float* warp_sums)
 {
     value = normalize_warp_sum(value);
+    if constexpr (block_size == 32)
+        return __shfl_sync(0xffffffff, value, 0);
 
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
@@ -128,196 +130,200 @@ __global__ void normalize_spatial_channel_kernel(const T* input, T* output, cons
         outptr[i] = ptr[i] * factor;
 }
 
-template<int block_size, class T>
-__global__ void normalize_channel_atomic_sum_kernel(const T* input, float* coeff,
-                                                    size_t cstep, int size)
+// A short channel fits in the registers of one block. Preserve FP32
+// values across the reduction so the input is loaded and decoded once.
+template<int vectors, class T>
+static __global__ void normalize_spatial_cached_kernel(T* data, const float* scale, size_t cstep, int size,
+                                                       float eps, int eps_mode, int channel_shared)
 {
-    __shared__ float warp_sums[block_size / 32];
-
+    constexpr int threads_per_block = 256;
+    __shared__ float warp_sums[threads_per_block / 32];
     const int q = blockIdx.x;
-    const T* ptr = input + q * cstep;
-
+    T* ptr = data + q * cstep;
+    float4 values[vectors];
     float sqsum = 0.f;
-    for (int i = threadIdx.x; i < size; i += block_size)
+    #pragma unroll
+    for (int k = 0; k < vectors; ++k)
     {
-        const float v = ptr[i];
-        sqsum = fmaf(v, v, sqsum);
-    }
-
-    sqsum = normalize_block_sum<block_size>(sqsum, warp_sums);
-    if (threadIdx.x == 0)
-        atomicAdd(coeff, sqsum);
-}
-
-template<class T>
-__global__ void normalize_global_apply_kernel(const T* input, T* output, const float* scale,
-                                              const float* sqsum, size_t cstep, int size, float eps,
-                                              int eps_mode, int channel_shared)
-{
-    __shared__ float a;
-
-    if (threadIdx.x == 0)
-        a = normalize_eps_coeff(sqsum[0], eps, eps_mode);
-    __syncthreads();
-
-    const int q = blockIdx.y;
-    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    const size_t channel_offset = q * cstep;
-    const float factor = a * scale[channel_shared ? 0 : q];
-
-    if (i + 3 < size)
-    {
-        const float4 v = normalize_load4(input + channel_offset + i);
-        normalize_store4(output + channel_offset + i, make_float4(
-            v.x * factor, v.y * factor, v.z * factor, v.w * factor));
-    }
-    else
-    {
-        for (int j = i; j < size; j++)
-            output[channel_offset + j] = input[channel_offset + j] * factor;
-    }
-}
-
-template<int block_size, class T>
-__global__ void normalize_global_cooperative_kernel(T* data, const float* scale, float* sqsum,
-                                                    size_t cstep, int channels, int size, float eps,
-                                                    int eps_mode, int channel_shared)
-{
-    __shared__ float warp_sums[block_size / 32];
-    __shared__ float a;
-
-    cg::grid_group grid = cg::this_grid();
-
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-        sqsum[0] = 0.f;
-    grid.sync();
-
-    for (int q = blockIdx.x; q < channels; q += gridDim.x)
-    {
-        const T* ptr = data + q * cstep;
-
-        float channel_sqsum = 0.f;
-        for (int i = threadIdx.x; i < size; i += block_size)
+        const int i = (threadIdx.x + k * threads_per_block) * 4;
+        if (i < size)
         {
-            const float v = ptr[i];
-            channel_sqsum = fmaf(v, v, channel_sqsum);
+            const float4 v = normalize_load4(ptr + i);
+            values[k] = v;
+            sqsum = fmaf(v.x, v.x, sqsum);
+            sqsum = fmaf(v.y, v.y, sqsum);
+            sqsum = fmaf(v.z, v.z, sqsum);
+            sqsum = fmaf(v.w, v.w, sqsum);
         }
-
-        channel_sqsum = normalize_block_sum<block_size>(channel_sqsum, warp_sums);
-        if (threadIdx.x == 0)
-            atomicAdd(sqsum, channel_sqsum);
     }
-    grid.sync();
 
-    if (threadIdx.x == 0)
-        a = normalize_eps_coeff(sqsum[0], eps, eps_mode);
-    __syncthreads();
-
-    const int tiles = (size + block_size * 4 - 1) / (block_size * 4);
-    for (int tile_index = blockIdx.x; tile_index < channels * tiles; tile_index += gridDim.x)
+    sqsum = normalize_block_sum<threads_per_block>(sqsum, warp_sums);
+    const float factor = normalize_eps_coeff(sqsum, eps, eps_mode) * scale[channel_shared ? 0 : q];
+    #pragma unroll
+    for (int k = 0; k < vectors; ++k)
     {
-        const int q = tile_index / tiles;
-        const int tile = tile_index - q * tiles;
-        const int i = (tile * block_size + threadIdx.x) * 4;
-        const size_t channel_offset = q * cstep;
-        const float factor = a * scale[channel_shared ? 0 : q];
-
-        if (i + 3 < size)
+        const int i = (threadIdx.x + k * threads_per_block) * 4;
+        if (i < size)
         {
-            const float4 v = normalize_load4(data + channel_offset + i);
-            normalize_store4(data + channel_offset + i, make_float4(
-                v.x * factor, v.y * factor, v.z * factor, v.w * factor));
-        }
-        else
-        {
-            for (int j = i; j < size; j++)
-                data[channel_offset + j] = data[channel_offset + j] * factor;
+            const float4 v = values[k];
+            normalize_store4(ptr + i, make_float4(v.x * factor, v.y * factor, v.z * factor, v.w * factor));
         }
     }
 }
 
-template<class T>
-__global__ void normalize_channel_per_spatial_kernel(const T* input, T* output, const float* scale,
-                                                     size_t cstep, int channels, int size, float eps,
-                                                     int eps_mode, int channel_shared)
+// Map adjacent lanes to adjacent spatial positions. The other lanes
+// split the channel reduction. For long reductions stream the data twice.
+template<int columns, int items, class T>
+static __global__ void normalize_channel_tile_kernel(T* data, const float* scale, size_t cstep,
+                                                    int channels, int size, float eps, int eps_mode, int channel_shared)
 {
-    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    constexpr int threads_per_block = 128;
+    constexpr int rows = threads_per_block / columns;
+    const int x = threadIdx.x % columns;
+    const int i = blockIdx.x * columns + x;
+    const int first = threadIdx.x / columns;
+
+    float values[items ? items : 1];
+    float sqsum = 0.f;
+    if constexpr (items > 0)
+    {
+        #pragma unroll
+        for (int k = 0; k < items; ++k)
+        {
+            const int q = first + k * rows;
+            if (i < size && q < channels)
+            {
+                const float v = data[q * cstep + i];
+                values[k] = v;
+                sqsum = fmaf(v, v, sqsum);
+            }
+        }
+    }
+    else if (i < size)
+    {
+        for (int q = first; q < channels; q += rows)
+        {
+            const float v = data[q * cstep + i];
+            sqsum = fmaf(v, v, sqsum);
+        }
+    }
+
+    if constexpr (rows > 1)
+    {
+        __shared__ float partials[4][columns];
+        #pragma unroll
+        for (int offset = 16; offset >= columns; offset /= 2)
+            sqsum += __shfl_down_sync(0xffffffff, sqsum, offset);
+
+        if (threadIdx.x % 32 < columns)
+            partials[threadIdx.x / 32][x] = sqsum;
+        __syncthreads();
+        sqsum = (partials[0][x] + partials[1][x]) + (partials[2][x] + partials[3][x]);
+    }
+
     if (i >= size)
         return;
 
-    if (i + 3 >= size)
+    const float a = normalize_eps_coeff(sqsum, eps, eps_mode);
+    const float factor = channel_shared ? a * scale[0] : a;
+    if constexpr (items > 0)
     {
-        for (int j = i; j < size; j++)
+        #pragma unroll
+        for (int k = 0; k < items; ++k)
         {
-            float sqsum = 0.f;
-            for (int q = 0; q < channels; q++)
+            const int q = first + k * rows;
+            if (q < channels)
             {
-                const float v = input[q * cstep + j];
-                sqsum = fmaf(v, v, sqsum);
+                const float v = values[k] * factor;
+                data[q * cstep + i] = channel_shared ? v : v * scale[q];
             }
-
-            const float a = normalize_eps_coeff(sqsum, eps, eps_mode);
-            if (channel_shared)
-            {
-                const float factor = a * scale[0];
-                for (int q = 0; q < channels; q++)
-                {
-                    const size_t offset = q * cstep + j;
-                    output[offset] = input[offset] * factor;
-                }
-            }
-            else
-            {
-                for (int q = 0; q < channels; q++)
-                {
-                    const size_t offset = q * cstep + j;
-                    output[offset] = input[offset] * a * scale[q];
-                }
-            }
-        }
-        return;
-    }
-
-    float sqsum_x = 0.f;
-    float sqsum_y = 0.f;
-    float sqsum_z = 0.f;
-    float sqsum_w = 0.f;
-    for (int q = 0; q < channels; q++)
-    {
-        const float4 v = normalize_load4(input + q * cstep + i);
-        sqsum_x = fmaf(v.x, v.x, sqsum_x);
-        sqsum_y = fmaf(v.y, v.y, sqsum_y);
-        sqsum_z = fmaf(v.z, v.z, sqsum_z);
-        sqsum_w = fmaf(v.w, v.w, sqsum_w);
-    }
-
-    const float a_x = normalize_eps_coeff(sqsum_x, eps, eps_mode);
-    const float a_y = normalize_eps_coeff(sqsum_y, eps, eps_mode);
-    const float a_z = normalize_eps_coeff(sqsum_z, eps, eps_mode);
-    const float a_w = normalize_eps_coeff(sqsum_w, eps, eps_mode);
-
-    if (channel_shared)
-    {
-        const float factor_x = a_x * scale[0];
-        const float factor_y = a_y * scale[0];
-        const float factor_z = a_z * scale[0];
-        const float factor_w = a_w * scale[0];
-        for (int q = 0; q < channels; q++)
-        {
-            const size_t offset = q * cstep + i;
-            const float4 v = normalize_load4(input + offset);
-            normalize_store4(output + offset, make_float4(
-                v.x * factor_x, v.y * factor_y, v.z * factor_z, v.w * factor_w));
         }
     }
     else
     {
-        for (int q = 0; q < channels; q++)
+        for (int q = first; q < channels; q += rows)
         {
-            const size_t offset = q * cstep + i;
-            const float4 v = normalize_load4(input + offset);
-            normalize_store4(output + offset, make_float4(
-                v.x * a_x * scale[q], v.y * a_y * scale[q], v.z * a_z * scale[q], v.w * a_w * scale[q]));
+            const size_t index = q * cstep + i;
+            const float v = data[index] * factor;
+            data[index] = channel_shared ? v : v * scale[q];
+        }
+    }
+}
+
+// Partition the logical tensor instead of launching one reduction per
+// channel. One FP32 sum per block is sufficient even for very small planes.
+// The cooperative path needs just one grid barrier and no atomic updates.
+enum class NormalizePhase { Single, Cooperative, Sum, Apply };
+
+template<NormalizePhase phase, class T>
+static __global__ void normalize_global_kernel(T* data, const float* scale, float* partials, size_t cstep,
+                                               int channels, int size, float eps, int eps_mode,
+                                               int channel_shared, bool vectorized)
+{
+    constexpr int threads_per_block = 256;
+    __shared__ float warp_sums[threads_per_block / 32];
+    const int width = vectorized ? size / 4 : size;
+    const size_t count = (size_t)width * channels;
+    const size_t first = blockIdx.x * threads_per_block + threadIdx.x;
+    const size_t stride = gridDim.x * threads_per_block;
+    const size_t padding = cstep - size;
+    float sqsum = 0.f;
+
+    if constexpr (phase != NormalizePhase::Apply)
+    {
+        for (size_t j = first; j < count; j += stride)
+        {
+            const size_t gap = padding ? j / width * padding : 0;
+            if (vectorized)
+            {
+                const float4 v = normalize_load4(data + j * 4 + gap);
+                sqsum = fmaf(v.x, v.x, sqsum);
+                sqsum = fmaf(v.y, v.y, sqsum);
+                sqsum = fmaf(v.z, v.z, sqsum);
+                sqsum = fmaf(v.w, v.w, sqsum);
+            }
+            else
+            {
+                const float v = data[j + gap];
+                sqsum = fmaf(v, v, sqsum);
+            }
+        }
+        sqsum = normalize_block_sum<threads_per_block>(sqsum, warp_sums);
+        if constexpr (phase != NormalizePhase::Single)
+        {
+            if (threadIdx.x == 0)
+                partials[blockIdx.x] = sqsum;
+        }
+        if constexpr (phase == NormalizePhase::Cooperative)
+        {
+            cg::grid_group grid = cg::this_grid();
+            grid.sync();
+        }
+    }
+
+    if constexpr (phase != NormalizePhase::Sum)
+    {
+        if constexpr (phase != NormalizePhase::Single)
+        {
+            const float partial = threadIdx.x < gridDim.x ? partials[threadIdx.x] : 0.f;
+            sqsum = normalize_block_sum<threads_per_block>(partial, warp_sums);
+        }
+        const float a = normalize_eps_coeff(sqsum, eps, eps_mode);
+        for (size_t j = first; j < count; j += stride)
+        {
+            const size_t q = !padding && channel_shared ? 0 : j / width;
+            const size_t gap = q * padding;
+            const float factor = a * scale[channel_shared ? 0 : q];
+            if (vectorized)
+            {
+                T* ptr = data + j * 4 + gap;
+                const float4 v = normalize_load4(ptr);
+                normalize_store4(ptr, make_float4(v.x * factor, v.y * factor, v.z * factor, v.w * factor));
+            }
+            else
+            {
+                data[j + gap] = data[j + gap] * factor;
+            }
         }
     }
 }
@@ -354,123 +360,136 @@ int Normalize_cuda::normalize_cuda_inplace(CudaMat& input_blob, const Option& op
 template<class T>
 int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
 {
-    const int size = input_blob.w * input_blob.h * input_blob.d;
-    const int channels = input_blob.c;
-    const size_t cstep = input_blob.cstep;
-    const T* input = static_cast<const T*>(input_blob.gpu_data);
-    T* output = static_cast<T*>(input_blob.gpu_data);
+    int size = input_blob.w * input_blob.h * input_blob.d;
+    int channels = input_blob.c;
+    size_t cstep = input_blob.cstep;
+    T* data = static_cast<T*>(input_blob.gpu_data);
     const float* scale = static_cast<const float*>(scale_data_cuda.gpu_data);
+    // Owned buffers have aligned channels. External views can start at
+    // an arbitrary element or have nonstandard gaps between channels.
+    bool vectorized = size % 4 == 0 && (input_blob.refcount ||
+        ((size_t)data % (4 * sizeof(T)) == 0 && cstep % 4 == 0));
 
     if (across_spatial && !across_channel)
     {
-        const int block_size = 256;
-        normalize_spatial_channel_kernel<block_size><<<channels, block_size>>>(
-            input, output, scale, cstep, size, eps, eps_mode, channel_shared);
+        constexpr int threads_per_block = 256;
+        if (size <= 128)
+            normalize_spatial_channel_kernel<32><<<channels, 32>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
+        else if (vectorized && size <= threads_per_block * 4)
+            normalize_spatial_cached_kernel<1><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+        else if (vectorized && size <= threads_per_block * 8)
+            normalize_spatial_cached_kernel<2><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+        else if (vectorized && size <= threads_per_block * 16)
+            normalize_spatial_cached_kernel<4><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+        else
+            normalize_spatial_channel_kernel<threads_per_block><<<channels, threads_per_block>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
     }
     else if (!across_spatial && across_channel)
     {
-        const int block_size = 256;
-        const int grid_size = (size + block_size * 4 - 1) / (block_size * 4);
-        normalize_channel_per_spatial_kernel<<<grid_size, block_size>>>(
-            input, output, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+        constexpr int threads_per_block = 128;
+        constexpr int columns = 8;
+        constexpr int rows = threads_per_block / columns;
+        const int blocks_per_grid = (size - 1) / columns + 1;
+        if (channels <= 8)
+            normalize_channel_tile_kernel<threads_per_block, 8><<<(size - 1) / threads_per_block + 1, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+        else if (channels <= rows * 4)
+            normalize_channel_tile_kernel<columns, 4><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+        else if (channels <= rows * 8)
+            normalize_channel_tile_kernel<columns, 8><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+        else
+            normalize_channel_tile_kernel<columns, 0><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
     }
     else
     {
-        const int block_size = 256;
-        if (coeff_cuda.empty())
+        constexpr int threads_per_block = 256;
+        const size_t count = (size_t)(vectorized ? size / 4 : size) * channels;
+        if (count <= threads_per_block * 2)
         {
-            coeff_cuda.create(1);
-            if (coeff_cuda.empty())
-            {
-                NCNN_LOGE("  *  CUDA Normalize inplace failed  FP32 coefficient allocation failed");
-                return -100;
-            }
-        }
-
-        float* coeff = static_cast<float*>(coeff_cuda.gpu_data);
-        const int tiles = (size + block_size * 4 - 1) / (block_size * 4);
-        const int blocks = channels * tiles;
-
-        static int max_cooperative_blocks = -1;
-        if (max_cooperative_blocks < 0)
-        {
-            int device = 0;
-            int multiprocessor_count = 0;
-            int cooperative_launch = 0;
-            int active_blocks_per_multiprocessor = 0;
-            if (cudaGetDevice(&device) == cudaSuccess
-                && cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess
-                && cudaDeviceGetAttribute(&cooperative_launch, cudaDevAttrCooperativeLaunch, device) == cudaSuccess
-                && cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks_per_multiprocessor,
-                                                                 normalize_global_cooperative_kernel<block_size, T>,
-                                                                 block_size, 0) == cudaSuccess)
-                max_cooperative_blocks = cooperative_launch ? multiprocessor_count * active_blocks_per_multiprocessor : 0;
-            else
-                max_cooperative_blocks = 0;
-        }
-
-        int cooperative_blocks = blocks < max_cooperative_blocks ? blocks : max_cooperative_blocks;
-        if (cooperative_blocks > 64)
-            cooperative_blocks = 64;
-        if (cooperative_blocks > 0)
-        {
-            T* data = output;
-            const float* scale_ptr = scale;
-            float* sqsum_ptr = coeff;
-            size_t cstep_arg = cstep;
-            int channels_arg = channels;
-            int size_arg = size;
-            float eps_arg = eps;
-            int eps_mode_arg = eps_mode;
-            int channel_shared_arg = channel_shared;
-            void* args[] = {
-                static_cast<void*>(&data),
-                static_cast<void*>(&scale_ptr),
-                static_cast<void*>(&sqsum_ptr),
-                static_cast<void*>(&cstep_arg),
-                static_cast<void*>(&channels_arg),
-                static_cast<void*>(&size_arg),
-                static_cast<void*>(&eps_arg),
-                static_cast<void*>(&eps_mode_arg),
-                static_cast<void*>(&channel_shared_arg)
-            };
-            const cudaError_t error = cudaLaunchCooperativeKernel(
-                reinterpret_cast<void*>(normalize_global_cooperative_kernel<block_size, T>),
-                dim3(cooperative_blocks), dim3(block_size), args, 0, 0);
-            if (error != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Normalize inplace failed  cooperative kernel launch failed  %s", cudaGetErrorString(error));
-                return -1;
-            }
+            normalize_global_kernel<NormalizePhase::Single><<<1, threads_per_block>>>(
+                data, scale, nullptr, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
         }
         else
         {
-            const cudaError_t clear_error = cudaMemsetAsync(coeff, 0, sizeof(float));
-            if (clear_error != cudaSuccess)
+            if (coeff_cuda.empty())
             {
-                NCNN_LOGE("  *  CUDA Normalize inplace failed  coefficient clear failed  %s", cudaGetErrorString(clear_error));
+                coeff_cuda.create(threads_per_block);
+                if (coeff_cuda.empty())
+                {
+                    NCNN_LOGE("  *  CUDA Normalize inplace failed  FP32 partial sum allocation failed");
+                    return -100;
+                }
+            }
+            float* partials = static_cast<float*>(coeff_cuda.gpu_data);
+            // Bound the partials by one block, so every block can reduce
+            // them without a separate coefficient kernel.
+            const size_t tiles = (count - 1) / threads_per_block + 1;
+            int blocks_per_grid = tiles < threads_per_block ? (int)tiles : threads_per_block;
+            static thread_local int cached_device = -1;
+            static thread_local int max_cooperative_blocks = 0;
+            int device;
+            cudaError_t error = cudaGetDevice(&device);
+            if (error != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Normalize inplace failed  device query failed  %s", cudaGetErrorString(error));
                 return -1;
             }
-
-            normalize_channel_atomic_sum_kernel<block_size><<<channels, block_size>>>(
-                input, coeff, cstep, size);
-            const cudaError_t sum_error = cudaGetLastError();
-            if (sum_error != cudaSuccess)
+            if (device != cached_device)
             {
-                NCNN_LOGE("  *  CUDA Normalize inplace failed  sum kernel launch failed  %s", cudaGetErrorString(sum_error));
-                return -1;
+                int cooperative_launch = 0;
+                int multiprocessors = 0;
+                int active_blocks = 0;
+                error = cudaDeviceGetAttribute(&cooperative_launch, cudaDevAttrCooperativeLaunch, device);
+                if (error == cudaSuccess && cooperative_launch)
+                    error = cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device);
+                if (error == cudaSuccess && cooperative_launch)
+                    error = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks,
+                        normalize_global_kernel<NormalizePhase::Cooperative, T>, threads_per_block, 0);
+                if (error != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Normalize inplace failed  cooperative launch query failed  %s", cudaGetErrorString(error));
+                    return -1;
+                }
+                max_cooperative_blocks = multiprocessors * active_blocks;
+                cached_device = device;
             }
+            if (max_cooperative_blocks > 0)
+            {
+                if (blocks_per_grid > max_cooperative_blocks)
+                    blocks_per_grid = max_cooperative_blocks;
 
-            const dim3 grid(tiles, channels);
-            normalize_global_apply_kernel<<<grid, block_size>>>(
-                input, output, scale, coeff, cstep, size, eps, eps_mode, channel_shared);
+                float eps_arg = eps;
+                int mode = eps_mode;
+                int shared = channel_shared;
+                void* args[] = {&data, &scale, &partials, &cstep, &channels, &size, &eps_arg, &mode, &shared, &vectorized};
+                error = cudaLaunchCooperativeKernel(
+                    reinterpret_cast<void*>(normalize_global_kernel<NormalizePhase::Cooperative, T>),
+                    dim3(blocks_per_grid), dim3(threads_per_block), args, 0, cudaStreamLegacy);
+                if (error != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Normalize inplace failed  cooperative kernel launch failed  %s", cudaGetErrorString(error));
+                    return -1;
+                }
+            }
+            else
+            {
+                normalize_global_kernel<NormalizePhase::Sum><<<blocks_per_grid, threads_per_block>>>(
+                    data, scale, partials, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
+                error = cudaGetLastError();
+                if (error != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Normalize inplace failed  sum kernel launch failed  %s", cudaGetErrorString(error));
+                    return -1;
+                }
+                normalize_global_kernel<NormalizePhase::Apply><<<blocks_per_grid, threads_per_block>>>(
+                    data, scale, partials, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
+            }
         }
     }
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA Normalize %s failed  kernel launch failed  %s", "inplace", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA Normalize inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
         return -1;
     }
     return 0;
