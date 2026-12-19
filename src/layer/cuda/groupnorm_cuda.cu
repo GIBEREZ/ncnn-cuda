@@ -62,7 +62,8 @@ template<int block_size>
 __global__ void groupnorm_kernel(const float* input, float* output, size_t cstep, int size, int channels_g, float eps,
                                  const float* gamma, const float* beta)
 {
-    __shared__ double reduce_sums[block_size / 32];
+    __shared__ double mean_sums[block_size / 32];
+    __shared__ double variance_sums[block_size / 32];
 
     const int group = blockIdx.x;
     const int channel_begin = group * channels_g;
@@ -79,7 +80,7 @@ __global__ void groupnorm_kernel(const float* input, float* output, size_t cstep
         for (int i = tid; i < size; i += block_size)
             sum += ptr[i] - anchor;
     }
-    const double mean = anchor + groupnorm_block_sum<block_size>(sum, reduce_sums) / group_area;
+    const double mean = anchor + groupnorm_block_sum<block_size>(sum, mean_sums) / group_area;
 
     double sqsum = 0.0;
     for (int q = 0; q < channels_g; q++)
@@ -91,7 +92,7 @@ __global__ void groupnorm_kernel(const float* input, float* output, size_t cstep
             sqsum += diff * diff;
         }
     }
-    const double var = groupnorm_block_sum<block_size>(sqsum, reduce_sums) / group_area;
+    const double var = groupnorm_block_sum<block_size>(sqsum, variance_sums) / group_area;
     const double inv_stddev = 1.0 / sqrt(var + eps);
 
     for (int q = 0; q < channels_g; q++)
@@ -248,30 +249,121 @@ static __global__ void groupnorm_apply_kernel(float* data, size_t cstep, int siz
     }
 }
 
-// Each block normalizes one group. Offset calculations skip channel padding.
-template<typename T>
-static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, int channels_g,
-                                               float eps, const float* gamma, const float* beta)
+// With complete 256-element strips the flattened traversal visits each lane's
+// values in the same order as the channel loop. Reuse them in both statistics
+// and the in-place write. Each strip needs just one pair of affine parameters.
+template<int items, typename T>
+static __global__ void groupnorm_cached_kernel(T* data, int size, int channels_g, float eps,
+                                              const float* gamma, const float* beta)
 {
-    __shared__ float warp_sums[8];
+    __shared__ float mean_sums[8];
+    __shared__ float variance_sums[8];
+    __shared__ float2 coeffs[items];
+
+    const int count = size * channels_g;
+    const int strips = count / 256;
+    const int tid = threadIdx.x;
+    T* ptr = data + (size_t)blockIdx.x * count;
+    const float anchor = ptr[0];
+    float values[items];
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        if (j < strips)
+        {
+            values[j] = (float)ptr[j * 256 + tid];
+            sum += values[j] - anchor;
+        }
+    }
+    const float mean = anchor + groupnorm_block_sum<256>(sum, mean_sums) / count;
+    float sqsum = 0;
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        if (j < strips)
+        {
+            const float diff = values[j] - mean;
+            sqsum += diff * diff;
+        }
+    }
+    const float var = groupnorm_block_sum<256>(sqsum, variance_sums) / count;
+
+    if (gamma && tid < strips)
+    {
+        const int channel = blockIdx.x * channels_g + tid * 256 / size;
+        coeffs[tid] = make_float2(gamma[channel], beta[channel]);
+    }
+    __syncthreads();
+
+    const float scale = 1.f / sqrtf(var + eps);
+    #pragma unroll
+    for (int j = 0; j < items; j++)
+    {
+        if (j < strips)
+        {
+            float result = (values[j] - mean) * scale;
+            if (gamma)
+                result = __fadd_rn(__fmul_rn(result, coeffs[j].x), coeffs[j].y);
+            ptr[j * 256 + tid] = result;
+        }
+    }
+}
+
+template<typename T>
+static void groupnorm_cached(T* data, int groups, int size, int channels_g, float eps,
+                             const float* gamma, const float* beta)
+{
+    if (size * channels_g <= 256 * 16)
+        groupnorm_cached_kernel<16><<<groups, 256>>>(data, size, channels_g, eps, gamma, beta);
+    else
+        groupnorm_cached_kernel<64><<<groups, 256>>>(data, size, channels_g, eps, gamma, beta);
+}
+
+// Each block normalizes one group. A dense group can skip all per-element
+// stride calculations. On long planes unroll the reads to overlap memory
+// requests while keeping the original FP32 accumulation order.
+template<typename T, bool dense>
+static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, int channels_g,
+                                             float eps, const float* gamma, const float* beta)
+{
+    __shared__ float mean_sums[8];
+    __shared__ float variance_sums[8];
     const int first_channel = blockIdx.x * channels_g;
     T* group_data = data + first_channel * cstep;
     const int count = size * channels_g;
     const float anchor = group_data[0];
     float sum = 0.f;
+    #pragma unroll (dense ? 8 : 1)
     for (int t = threadIdx.x; t < count; t += 256)
-        sum += (float)group_data[(t / size) * cstep + t % size] - anchor;
-    const float mean = anchor + groupnorm_block_sum<256>(sum, warp_sums) / count;
+        sum += (float)group_data[dense ? t : (t / size) * cstep + t % size] - anchor;
+    const float mean = anchor + groupnorm_block_sum<256>(sum, mean_sums) / count;
 
     float sqsum = 0.f;
+    #pragma unroll (dense ? 8 : 1)
     for (int t = threadIdx.x; t < count; t += 256)
     {
-        const float x = (float)group_data[(t / size) * cstep + t % size] - mean;
+        const float x = (float)group_data[dense ? t : (t / size) * cstep + t % size] - mean;
         sqsum += x * x;
     }
-    __syncthreads();
-    const float variance = groupnorm_block_sum<256>(sqsum, warp_sums) / count;
+    const float variance = groupnorm_block_sum<256>(sqsum, variance_sums) / count;
     const float scale = 1.f / sqrtf(variance + eps);
+    if (dense)
+    {
+        for (int q = 0; q < channels_g; q++)
+        {
+            T* ptr = group_data + q * cstep;
+            const float g = gamma ? gamma[first_channel + q] : 1.f;
+            const float b = gamma ? beta[first_channel + q] : 0.f;
+            #pragma unroll 8
+            for (int i = threadIdx.x; i < size; i += 256)
+            {
+                const float result = ((float)ptr[i] - mean) * scale;
+                ptr[i] = gamma ? __fadd_rn(__fmul_rn(result, g), b) : result;
+            }
+        }
+        return;
+    }
     for (int t = threadIdx.x; t < count; t += 256)
     {
         const int q = t / size;
@@ -281,6 +373,18 @@ static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, i
             result = __fadd_rn(__fmul_rn(result, gamma[first_channel + q]), beta[first_channel + q]);
         value = result;
     }
+}
+
+template<typename T>
+static void groupnorm_16bit(T* data, size_t cstep, int groups, int size, int channels_g, float eps,
+                            const float* gamma, const float* beta)
+{
+    if (cstep == (size_t)size && size % 256 == 0 && size * channels_g <= 256 * 64)
+        groupnorm_cached(data, groups, size, channels_g, eps, gamma, beta);
+    else if (cstep == (size_t)size && size >= 256)
+        groupnorm_16bit_kernel<T, true><<<groups, 256>>>(data, cstep, size, channels_g, eps, gamma, beta);
+    else
+        groupnorm_16bit_kernel<T, false><<<groups, 256>>>(data, cstep, size, channels_g, eps, gamma, beta);
 }
 
 int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
@@ -310,9 +414,9 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
     if (input_blob.elemsize == 2u)
     {
         if (opt.use_bf16_storage)
-            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta);
         else
-            groupnorm_16bit_kernel<<<group, 256>>>(static_cast<__half*>(input_blob.gpu_data), cstep, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit(static_cast<__half*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta);
     }
     else if (opt.workspace_cudaallocator && size >= 16384 && channels <= 65535)
     {
