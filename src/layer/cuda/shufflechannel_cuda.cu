@@ -6,106 +6,96 @@
 #if NCNN_CUDA
 
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace ncnn {
 
 namespace {
 
-template<bool VECTOR, typename Vec4, typename T>
-__global__ void shufflechannel_kernel(const T* __restrict__ bottom,
-                                      T* __restrict__ top,
-                                      int channels,
-                                      int group_channels,
-                                      int channels_per_group,
-                                      size_t feature_elems,
-                                      size_t in_cstep,
-                                      size_t out_cstep)
+// Each channel is a point in the group x channels-per-group matrix.
+// Its transpose changes only the two strides, leaving the spatial axis contiguous.
+template<typename Vec, typename T>
+__global__ void shufflechannel_kernel(const Vec* __restrict__ bottom,
+                                      Vec* __restrict__ top,
+                                      unsigned major_count,
+                                      size_t src_major, size_t src_minor,
+                                      size_t dst_major, size_t dst_minor,
+                                      unsigned vectors, unsigned tail)
 {
-    const int output_channel = blockIdx.y + blockIdx.z * gridDim.y;
-    if (output_channel >= channels)
+    const unsigned major = blockIdx.x * blockDim.y + threadIdx.y;
+    if (major >= major_count)
         return;
 
-    const size_t source_channel = (size_t)(output_channel % group_channels) * channels_per_group + output_channel / group_channels;
-    const T* src = bottom + source_channel * in_cstep;
-    T* dst = top + (size_t)output_channel * out_cstep;
+    const unsigned minor = blockIdx.y;
+    const Vec* src = bottom + major * src_major + minor * src_minor;
+    Vec* dst = top + major * dst_major + minor * dst_minor;
 
-    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    // Only extraordinarily long planes need more than one pass over grid.z.
+    for (unsigned i = blockIdx.z * blockDim.x + threadIdx.x; i < vectors; i += gridDim.z * blockDim.x)
+        dst[i] = src[i];
 
-    if constexpr (VECTOR)
+    if constexpr (sizeof(Vec) > sizeof(T))
     {
-        const size_t vector_count = feature_elems / 4;
-        if (index < vector_count)
-        {
-            reinterpret_cast<Vec4*>(dst)[index] = reinterpret_cast<const Vec4*>(src)[index];
-            return;
-        }
-
-        if (index == vector_count)
-        {
-            const size_t scalar_begin = vector_count * 4;
-            for (size_t i = scalar_begin; i < feature_elems; i++)
-                dst[i] = src[i];
-        }
-    }
-    else
-    {
-        if (index < feature_elems)
-            dst[index] = src[index];
+        // The channel gap can belong to another view. Copy only valid lanes.
+        if (blockIdx.z == 0 && threadIdx.x < tail)
+            reinterpret_cast<T*>(dst + vectors)[threadIdx.x] = reinterpret_cast<const T*>(src + vectors)[threadIdx.x];
     }
 }
 
-template<typename T, typename Vec4>
-static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
+template<typename Vec, typename T>
+static void launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob,
+                                  unsigned groups, unsigned channels_per_group, unsigned plane)
 {
-    const int channels = input_blob.c;
-    const int group_channels = reverse ? channels / group : group;
-    const int channels_per_group = channels / group_channels;
-    const size_t feature_elems = (size_t)input_blob.w * input_blob.h * input_blob.d;
+    constexpr unsigned lanes = sizeof(Vec) / sizeof(T);
+    const unsigned vectors = plane / lanes;
+    const unsigned tail = plane % lanes;
+    const unsigned work = vectors > tail ? vectors : tail;
+    unsigned width = 1;
+    while (width < work && width < 256)
+        width *= 2;
 
-    const int threads_per_block = 256;
-    const size_t channels_per_grid = channels < 65535 ? channels : 65535;
-    const size_t channel_blocks = ((size_t)channels + channels_per_grid - 1) / channels_per_grid;
-    const bool vectorized = input_blob.cstep % 4 == 0 && output_blob.cstep % 4 == 0
-                            && (size_t)input_blob.gpu_data % alignof(Vec4) == 0
-                            && (size_t)output_blob.gpu_data % alignof(Vec4) == 0;
-    const size_t work_items = vectorized ? feature_elems / 4 + (feature_elems % 4 != 0) : feature_elems;
-    const dim3 blocks_per_grid((unsigned int)((work_items + threads_per_block - 1) / threads_per_block),
-                               (unsigned int)channels_per_grid,
-                               (unsigned int)channel_blocks);
+    // Place the longer channel axis on grid.x. The shorter axis is at most
+    // sqrt(INT_MAX), so even very wide tensors fit grid.y without flattening.
+    const bool major_is_group = groups > channels_per_group;
+    const unsigned major = major_is_group ? groups : channels_per_group;
+    const unsigned minor = major_is_group ? channels_per_group : groups;
+    const size_t src_step = input_blob.cstep / lanes;
+    const size_t dst_step = output_blob.cstep / lanes;
+    const size_t src_major = major_is_group ? channels_per_group * src_step : src_step;
+    const size_t src_minor = major_is_group ? src_step : channels_per_group * src_step;
+    const size_t dst_major = major_is_group ? dst_step : groups * dst_step;
+    const size_t dst_minor = major_is_group ? groups * dst_step : dst_step;
 
-    if (vectorized)
-    {
-        shufflechannel_kernel<true, Vec4><<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const T*>(input_blob.gpu_data),
-            static_cast<T*>(output_blob.gpu_data),
-            channels,
-            group_channels,
-            channels_per_group,
-            feature_elems,
-            input_blob.cstep,
-            output_blob.cstep);
-    }
+    // Share a block across short channels instead of launching one block per channel.
+    const unsigned rows = width < 64 ? 64 / width : 1;
+    const unsigned tiles = (work + width - 1) / width;
+    const dim3 threads_per_block(width, rows);
+    const dim3 blocks_per_grid((major + rows - 1) / rows, minor, tiles < 65535 ? tiles : 65535);
+
+    shufflechannel_kernel<Vec, T><<<blocks_per_grid, threads_per_block>>>(
+        static_cast<const Vec*>(input_blob.gpu_data), static_cast<Vec*>(output_blob.gpu_data),
+        major, src_major, src_minor, dst_major, dst_minor, vectors, tail);
+}
+
+static bool vector_aligned(const CudaMat& blob)
+{
+    // Owned CudaMat allocations have 16-byte aligned channels. Borrowed
+    // views can have an element offset or an arbitrary channel stride.
+    return blob.refcount || ((reinterpret_cast<uintptr_t>(blob.gpu_data) | (blob.cstep * blob.elemsize)) & 15u) == 0;
+}
+
+template<typename T>
+static void dispatch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
+{
+    const unsigned other = input_blob.c / group;
+    const unsigned groups = reverse ? other : group;
+    const unsigned channels_per_group = reverse ? group : other;
+    const unsigned plane = (unsigned)input_blob.w * input_blob.h * input_blob.d;
+
+    if (plane >= sizeof(uint4) / sizeof(T) && vector_aligned(input_blob) && vector_aligned(output_blob))
+        launch_shufflechannel<uint4, T>(input_blob, output_blob, groups, channels_per_group, plane);
     else
-    {
-        shufflechannel_kernel<false, Vec4><<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const T*>(input_blob.gpu_data),
-            static_cast<T*>(output_blob.gpu_data),
-            channels,
-            group_channels,
-            channels_per_group,
-            feature_elems,
-            input_blob.cstep,
-            output_blob.cstep);
-    }
-
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess)
-    {
-        NCNN_LOGE("  *  CUDA ShuffleChannel forward failed  CUDA kernel launch failed: %s", cudaGetErrorString(err));
-        return -1;
-    }
-
-    return 0;
+        launch_shufflechannel<T, T>(input_blob, output_blob, groups, channels_per_group, plane);
 }
 
 } // namespace
@@ -113,9 +103,18 @@ static int launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob
 int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
 {
     if (input_blob.elemsize == 2u)
-        return launch_shufflechannel<unsigned short, ushort4>(input_blob, output_blob, group, reverse);
+        dispatch_shufflechannel<unsigned short>(input_blob, output_blob, group, reverse);
+    else
+        dispatch_shufflechannel<unsigned int>(input_blob, output_blob, group, reverse);
 
-    return launch_shufflechannel<float, float4>(input_blob, output_blob, group, reverse);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA ShuffleChannel forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+
+    return 0;
 }
 
 } // namespace ncnn
