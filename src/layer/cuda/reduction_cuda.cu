@@ -79,6 +79,8 @@ struct ReductionCudaParam
     int reduce_d;
     int reduce_c;
     int reduce_size;
+    int element_stride;
+    size_t block_stride;
 
     int map_w;
     int map_h;
@@ -267,9 +269,65 @@ __global__ void reduction_contiguous_kernel(const T* __restrict__ input_blob,
         output_blob[output_offset] = reduction_cuda_finalize<OP>(acc, p.coeff);
 }
 
+static __device__ __forceinline__ int reduction_cuda_strided_offset(int index, const ReductionCudaParam& p)
+{
+    int offset = 0;
+    if (p.reduce_w)
+    {
+        offset = index % p.in_w;
+        index /= p.in_w;
+    }
+    if (p.reduce_h)
+    {
+        offset += (index % p.in_h) * p.in_w;
+        index /= p.in_h;
+    }
+    if (p.dims == 4 && p.reduce_d)
+    {
+        offset += (index % p.in_d) * (p.in_w * p.in_h);
+        index /= p.in_d;
+    }
+    if (p.dims >= 3 && p.reduce_c)
+        offset += index * p.in_cstep;
+    return offset;
+}
+
+template<int OP, bool LogMax>
+static __device__ __forceinline__ float reduction_cuda_strided_apply(float acc, float value, float shift)
+{
+    if constexpr (LogMax)
+        return fmaxf(acc, value);
+    if constexpr (OP == ReductionCudaOp_LogSumExp)
+        return acc + expf(value - shift);
+    return reduction_cuda_apply<OP>(acc, value);
+}
+
+template<int OP, bool LogMax, typename T>
+static __device__ __forceinline__ float reduction_cuda_strided_accumulate(const T* input, const ReductionCudaParam& p, float shift)
+{
+    float acc = reduction_cuda_init<OP>();
+    if (threadIdx.x >= p.reduce_size)
+        return acc;
+
+    if (p.block_stride)
+    {
+        // Keep the same lane assignment and FP32 accumulation order as the general path.
+        size_t offset = p.element_stride ? threadIdx.x * p.element_stride : reduction_cuda_strided_offset(threadIdx.x, p);
+        #pragma unroll 4
+        for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x, offset += p.block_stride)
+            acc = reduction_cuda_strided_apply<OP, LogMax>(acc, input[offset], shift);
+    }
+    else
+    {
+        for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
+            acc = reduction_cuda_strided_apply<OP, LogMax>(acc, input[reduction_cuda_strided_offset(t, p)], shift);
+    }
+    return acc;
+}
+
 template<int OP, typename T>
 __global__ void reduction_strided_kernel(const T* __restrict__ input_blob,
-                                              T* __restrict__ output_blob, ReductionCudaParam p)
+                                         T* __restrict__ output_blob, ReductionCudaParam p)
 {
     __shared__ float warp_values[32];
 
@@ -282,45 +340,23 @@ __global__ void reduction_strided_kernel(const T* __restrict__ input_blob,
 
     const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
     const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
-    const int plane_size = p.in_h * p.in_w;
 
-    float acc = reduction_cuda_init<OP>();
-    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
+    float shift = 0.f;
+    if constexpr (OP == ReductionCudaOp_LogSumExp)
     {
-        int index = t;
-
-        int iw = 0;
-        int ih = 0;
-        int id = 0;
-        int ic = 0;
-
-        if (p.reduce_w)
-        {
-            iw = index % p.in_w;
-            index /= p.in_w;
-        }
-        if (p.reduce_h)
-        {
-            ih = index % p.in_h;
-            index /= p.in_h;
-        }
-        if (p.dims == 4 && p.reduce_d)
-        {
-            id = index % p.in_d;
-            index /= p.in_d;
-        }
-        if (p.dims >= 3 && p.reduce_c)
-        {
-            ic = index % p.in_c;
-        }
-
-        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
-        acc = reduction_cuda_apply<OP>(acc, input_blob[input_offset]);
+        __shared__ float warp_maxima[32];
+        shift = reduction_cuda_strided_accumulate<ReductionCudaOp_MAX, true>(input_blob + input_base, p, 0.f);
+        shift = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(shift, warp_maxima);
     }
 
+    float acc = reduction_cuda_strided_accumulate<OP, false>(input_blob + input_base, p, shift);
     acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
     if (threadIdx.x == 0)
+    {
+        if constexpr (OP == ReductionCudaOp_LogSumExp)
+            acc = shift + logf(acc);
         output_blob[output_offset] = reduction_cuda_finalize<OP>(acc, p.coeff);
+    }
 }
 
 template<int OP, typename T>
@@ -384,91 +420,6 @@ __global__ void reduction_logsumexp_contiguous_kernel(const T* __restrict__ inpu
         output_blob[output_offset] = (max_value + logf(sum)) * p.coeff;
 }
 
-template<typename T>
-__global__ void reduction_logsumexp_strided_kernel(const T* __restrict__ input_blob,
-                                                        T* __restrict__ output_blob, ReductionCudaParam p)
-{
-    __shared__ float warp_values[32];
-
-    const int output_index = blockIdx.x;
-    if (output_index >= p.out_total)
-        return;
-
-    int ow, oh, od, oc;
-    reduction_cuda_decode_output(output_index, p, ow, oh, od, oc);
-
-    const int input_base = reduction_cuda_input_base(ow, oh, od, oc, p);
-    const int output_offset = reduction_cuda_output_offset(ow, oh, od, oc, p);
-    const int plane_size = p.in_h * p.in_w;
-
-    float max_value = -FLT_MAX;
-    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
-    {
-        int index = t;
-        int iw = 0;
-        int ih = 0;
-        int id = 0;
-        int ic = 0;
-
-        if (p.reduce_w)
-        {
-            iw = index % p.in_w;
-            index /= p.in_w;
-        }
-        if (p.reduce_h)
-        {
-            ih = index % p.in_h;
-            index /= p.in_h;
-        }
-        if (p.dims == 4 && p.reduce_d)
-        {
-            id = index % p.in_d;
-            index /= p.in_d;
-        }
-        if (p.dims >= 3 && p.reduce_c)
-            ic = index % p.in_c;
-
-        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
-        max_value = fmaxf(max_value, input_blob[input_offset]);
-    }
-    max_value = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(max_value, warp_values);
-
-    float sum = 0.f;
-    for (int t = threadIdx.x; t < p.reduce_size; t += blockDim.x)
-    {
-        int index = t;
-        int iw = 0;
-        int ih = 0;
-        int id = 0;
-        int ic = 0;
-
-        if (p.reduce_w)
-        {
-            iw = index % p.in_w;
-            index /= p.in_w;
-        }
-        if (p.reduce_h)
-        {
-            ih = index % p.in_h;
-            index /= p.in_h;
-        }
-        if (p.dims == 4 && p.reduce_d)
-        {
-            id = index % p.in_d;
-            index /= p.in_d;
-        }
-        if (p.dims >= 3 && p.reduce_c)
-            ic = index % p.in_c;
-
-        const int input_offset = input_base + ic * p.in_cstep + id * plane_size + ih * p.in_w + iw;
-        sum += expf(input_blob[input_offset] - max_value);
-    }
-    sum = reduction_cuda_block_reduce<ReductionCudaOp_SUM>(sum, warp_values);
-
-    if (threadIdx.x == 0)
-        output_blob[output_offset] = (max_value + logf(sum)) * p.coeff;
-}
-
 static int reduction_cuda_block_size(int reduce_size)
 {
     if (reduce_size <= 64)
@@ -478,6 +429,39 @@ static int reduction_cuda_block_size(int reduce_size)
     if (reduce_size <= 1024)
         return 128;
     return 256;
+}
+
+static void reduction_cuda_prepare_strides(ReductionCudaParam& p)
+{
+    // Fold consecutive reduced axes. A gap (unreduced axis or channel padding)
+    // advances by a fixed amount only if every block step crosses whole groups.
+    const int sizes[] = {p.in_w, p.in_h, p.in_d, p.in_c};
+    const int strides[] = {1, p.in_w, p.in_w * p.in_h, p.in_cstep};
+    const int reduced[] = {p.reduce_w, p.reduce_h, p.reduce_d, p.reduce_c};
+    const int threads_per_block = reduction_cuda_block_size(p.reduce_size);
+    int group = 1;
+    size_t extent = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        if (!reduced[i] || sizes[i] <= 1)
+            continue;
+
+        if ((size_t)strides[i] != extent)
+        {
+            if (threads_per_block % group != 0)
+            {
+                p.block_stride = 0;
+                return;
+            }
+            if (group == 1)
+                p.element_stride = strides[i];
+            else if (group < threads_per_block)
+                p.element_stride = 0; // decode the first offset once per lane
+            p.block_stride = (size_t)(threads_per_block / group) * strides[i];
+        }
+        extent = (size_t)sizes[i] * strides[i];
+        group *= sizes[i];
+    }
 }
 
 template<int OP, typename T>
@@ -504,7 +488,7 @@ static int reduction_cuda_launch(int op, const T* input_blob, T* output_blob, co
         if (contiguous)
             reduction_logsumexp_contiguous_kernel<<<p.out_total, block_size>>>(input_blob, output_blob, p);
         else
-            reduction_logsumexp_strided_kernel<<<p.out_total, block_size>>>(input_blob, output_blob, p);
+            reduction_strided_kernel<ReductionCudaOp_LogSumExp><<<p.out_total, block_size>>>(input_blob, output_blob, p);
         // clang-format on
 
         return reduction_check_launch();
@@ -768,6 +752,11 @@ int Reduction_cuda::reduction_cuda(const CudaMat& input_blob, CudaMat& output_bl
     const bool contiguous = !reduce_channel && reduce_w
                             && (!reduce_h || reduce_w)
                             && (!reduce_depth || (reduce_h && reduce_w));
+
+    p.element_stride = 0;
+    p.block_stride = 0;
+    if (!contiguous)
+        reduction_cuda_prepare_strides(p);
 
     CudaMat partials;
     int partial_count = 0;
