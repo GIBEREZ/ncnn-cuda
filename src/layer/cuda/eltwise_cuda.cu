@@ -176,15 +176,30 @@ __global__ void eltwise_vector_kernel(EltwiseParam<float> param, float4* output,
 }
 
 // The two-input, unweighted SUM is the residual connection in ResNet.
-__global__ void eltwise_sum2_dense_kernel(const float4* a, const float4* b, float4* output, int count)
+template<typename T>
+struct alignas(16) EltwiseSum2Pack
+{
+    static constexpr int lanes = 16 / sizeof(T);
+    T values[lanes];
+};
+
+template<typename T>
+__global__ void eltwise_sum2_dense_kernel(const EltwiseSum2Pack<T>* a, const EltwiseSum2Pack<T>* b,
+                                          EltwiseSum2Pack<T>* output, int count)
 {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
 
-    const float4 x = a[i];
-    const float4 y = b[i];
-    output[i] = make_float4(x.x + y.x, x.y + y.y, x.z + y.z, x.w + y.w);
+    const EltwiseSum2Pack<T> x = a[i];
+    const EltwiseSum2Pack<T> y = b[i];
+    EltwiseSum2Pack<T> result;
+    // EltwiseStorage16 widens before the add and rounds only on assignment.
+    #pragma unroll
+    for (int j = 0; j < EltwiseSum2Pack<T>::lanes; j++)
+        result.values[j] = x.values[j] + y.values[j];
+
+    output[i] = result;
 }
 
 template<typename T>
@@ -200,22 +215,35 @@ __global__ void eltwise_sum2_strided_kernel(const T* a, const T* b, T* output, i
     output[q * output_stride + inner] = a[q * a_stride + inner] + b[q * b_stride + inner];
 }
 
+template<typename T>
 int launch_sum2(const CudaMat& a, const CudaMat& b, CudaMat& output, int plane)
 {
-    const int threads = 128;
-    const unsigned int count = (unsigned int)plane * a.c;
-    if (plane % 4 == 0 && (a.c == 1 || (a.cstep == plane && b.cstep == plane && output.cstep == plane)))
+    using Pack = EltwiseSum2Pack<T>;
+    // Equal, owned layouts allow one linear pass across channel padding.
+    // A borrowed or shortened view may end before the final padding bytes.
+    const size_t channel_bytes = alignSize((size_t)plane * sizeof(T), sizeof(Pack));
+    const size_t stride = channel_bytes / sizeof(T);
+    const size_t bytes = channel_bytes * output.c;
+    if (a.refcount && b.refcount && output.refcount
+        && a.cstep == stride && b.cstep == stride && output.cstep == stride
+        && a.alloc_bytes >= bytes && b.alloc_bytes >= bytes && output.alloc_bytes >= bytes
+        && (stride == plane || NCNN_XADD(output.refcount, 0) == 1))
     {
-        const unsigned int vectors = count / 4;
-        eltwise_sum2_dense_kernel<<<(vectors + threads - 1) / threads, threads>>>(
-            static_cast<const float4*>(a.gpu_data), static_cast<const float4*>(b.gpu_data),
-            static_cast<float4*>(output.gpu_data), vectors);
+        const int vectors = (int)(bytes / sizeof(Pack));
+        const int threads_per_block = 128;
+        const int blocks_per_grid = (vectors - 1) / threads_per_block + 1;
+        eltwise_sum2_dense_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const Pack*>(a.gpu_data), static_cast<const Pack*>(b.gpu_data),
+            static_cast<Pack*>(output.gpu_data), vectors);
     }
     else
     {
-        eltwise_sum2_strided_kernel<<<(count + threads - 1) / threads, threads>>>(
-            static_cast<const float*>(a.gpu_data), static_cast<const float*>(b.gpu_data),
-            static_cast<float*>(output.gpu_data), count, plane, a.cstep, b.cstep, output.cstep);
+        const int count = plane * a.c;
+        const int threads_per_block = sizeof(T) == 4 ? 128 : 256;
+        const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+        eltwise_sum2_strided_kernel<<<blocks_per_grid, threads_per_block>>>(
+            static_cast<const T*>(a.gpu_data), static_cast<const T*>(b.gpu_data),
+            static_cast<T*>(output.gpu_data), count, plane, a.cstep, b.cstep, output.cstep);
     }
     return eltwise_check_launch();
 }
@@ -363,17 +391,13 @@ template<typename T>
 int launch_eltwise_narrow(const std::vector<CudaMat>& inputs, const Mat& coeffs, CudaMat& output,
                           int op_type, int plane, CudaAllocator* workspace_allocator)
 {
+    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && inputs.size() == 2)
+        return launch_sum2<T>(inputs[0], inputs[1], output, plane);
+
     const int count = plane * output.c;
     const int threads_per_block = 256;
     const int blocks_per_grid = (count - 1) / threads_per_block + 1;
     T* dst = static_cast<T*>(output.gpu_data);
-    if (op_type == Eltwise::Operation_SUM && coeffs.w == 0 && inputs.size() == 2)
-    {
-        eltwise_sum2_strided_kernel<<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const T*>(inputs[0].gpu_data), static_cast<const T*>(inputs[1].gpu_data),
-            dst, count, plane, inputs[0].cstep, inputs[1].cstep, output.cstep);
-        return eltwise_check_launch();
-    }
 
     // Preserve FP32 state between chunks and round only on the last write.
     const int input_count = (int)inputs.size();
@@ -450,7 +474,7 @@ int eltwise_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, 
     }
 
     if (sum2)
-        return launch_sum2(first, input_blobs[1], output_blob, (int)plane);
+        return launch_sum2<float>(first, input_blobs[1], output_blob, (int)plane);
 
     if (first.c > 1 && output_blob.cstep != first.cstep)
         return -1;
