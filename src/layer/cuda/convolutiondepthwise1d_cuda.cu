@@ -81,7 +81,7 @@ static __device__ __forceinline__ float convolutiondepthwise1d_load_guarded(cons
     return (unsigned)x < (unsigned)w ? row[x] : pad_value;
 }
 
-template<typename T, typename W>
+template<int Kernel, typename T, typename W>
 __global__ void convolutiondepthwise1d_depthwise_kernel(
     const T* input,
     T* output,
@@ -109,53 +109,115 @@ __global__ void convolutiondepthwise1d_depthwise_kernel(
     const W* kptr = weight + (size_t)channel * weight_channel_stride;
     float sum = bias_term ? bias[channel] : 0.f;
 
-    for (int k = 0; k < kernel_w; k++)
+    const int taps = Kernel ? Kernel : kernel_w;
+    const int start = ox * stride_w - pad_left;
+#pragma unroll 4
+    for (int k = 0; k < taps; k++)
     {
-        const int ix = ox * stride_w + k * dilation_w - pad_left;
+        const int ix = start + k * dilation_w;
         sum += convolutiondepthwise1d_load_guarded(inptr, ix, inw, pad_value) * kptr[k];
     }
 
     output[(size_t)channel * outw + ox] = convolutiondepthwise1d_activation(sum, activation_type, act_param0, act_param1);
 }
 
-template<typename T, typename W>
-__global__ void convolutiondepthwise1d_depthwise_3x_kernel(
-    const T* input,
-    T* output,
-    const W* weight,
-    const W* bias,
-    size_t weight_channel_stride,
-    int inw,
-    int outw,
-    float pad_value,
-    int bias_term,
-    int activation_type,
-    float act_param0,
-    float act_param1)
+// Each aligned quartet produces either four adjacent outputs or two stride-2
+// outputs. Centered filters need the halo of one element on either side;
+// a causal filter needs only the preceding quartet.
+template<typename T, int N>
+struct alignas(sizeof(T) * N) ConvolutionDepthWise1DVector
 {
-    const int ox = blockIdx.x * blockDim.x + threadIdx.x;
-    const int channel = blockIdx.y;
-    if (ox >= outw)
+    T data[N];
+};
+
+template<int Kernel, int Stride, typename T, typename W>
+static __global__ void convolutiondepthwise1d_columns_kernel(
+    const T* input, T* output, const W* weight, const W* bias, size_t weight_channel_stride,
+    int inw, float pad_value, int activation_type, float act_param0, float act_param1)
+{
+    const int x = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (x >= inw)
         return;
 
-    const T* inptr = input + (size_t)channel * inw;
-    const W* kptr = weight + (size_t)channel * weight_channel_stride;
-    float sum = bias_term ? bias[channel] : 0.f;
-
-    if (ox >= 1 && ox + 1 < inw)
+    const int channel = blockIdx.y;
+    const size_t offset = (size_t)channel * inw + x;
+    const T* src = input + offset;
+    using Quartet = ConvolutionDepthWise1DVector<T, 4>;
+    const Quartet values = *reinterpret_cast<const Quartet*>(src);
+    constexpr int left = Kernel == 3 ? 1 : Kernel - 1;
+    constexpr int count = 4 / Stride;
+    float window[Kernel + (count - 1) * Stride];
+    if constexpr (Kernel == 3)
     {
-        sum += inptr[ox - 1] * kptr[0];
-        sum += inptr[ox] * kptr[1];
-        sum += inptr[ox + 1] * kptr[2];
+        window[0] = x ? (float)src[-1] : pad_value;
+        if constexpr (Stride == 1)
+            window[5] = x + 4 < inw ? (float)src[4] : pad_value;
     }
     else
     {
-        sum += convolutiondepthwise1d_load_guarded(inptr, ox - 1, inw, pad_value) * kptr[0];
-        sum += convolutiondepthwise1d_load_guarded(inptr, ox, inw, pad_value) * kptr[1];
-        sum += convolutiondepthwise1d_load_guarded(inptr, ox + 1, inw, pad_value) * kptr[2];
+        Quartet prev = {};
+        if (x)
+            prev = *reinterpret_cast<const Quartet*>(src - 4);
+#pragma unroll
+        for (int i = 0; i < left; i++)
+            window[i] = x ? (float)prev.data[4 - left + i] : pad_value;
     }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        window[left + i] = values.data[i];
 
-    output[(size_t)channel * outw + ox] = convolutiondepthwise1d_activation(sum, activation_type, act_param0, act_param1);
+    const W* filter = weight + (size_t)channel * weight_channel_stride;
+    const float initial = bias ? (float)bias[channel] : 0.f;
+    ConvolutionDepthWise1DVector<T, count> result;
+#pragma unroll
+    for (int i = 0; i < count; i++)
+    {
+        float sum = initial;
+#pragma unroll
+        for (int k = 0; k < Kernel; k++)
+            sum += window[i * Stride + k] * filter[k];
+        result.data[i] = convolutiondepthwise1d_activation(sum, activation_type, act_param0, act_param1);
+    }
+    reinterpret_cast<ConvolutionDepthWise1DVector<T, count>*>(output)[offset / 4] = result;
+}
+
+// Sharing each sampled value across a pair of output channels cuts input
+// traffic for large groups. Short rows keep one channel per block for occupancy.
+template<int Kernel, int Channels, typename T, typename W>
+static __global__ void convolutiondepthwise1d_group_columns_kernel(
+    const T* input, T* output, const W* weight, const W* bias, size_t weight_channel_stride,
+    int inw, int outw, int inch_g, int outch_g, int pad_left, float pad_value,
+    int activation_type, float act_param0, float act_param1)
+{
+    const int ox = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ox >= outw)
+        return;
+
+    const int oc = blockIdx.y * Channels;
+    const int group = oc / outch_g;
+    const T* src = input + (size_t)group * inch_g * inw;
+    const W* filter = weight + (size_t)oc * weight_channel_stride;
+    float sums[Channels];
+#pragma unroll
+    for (int j = 0; j < Channels; j++)
+        sums[j] = bias ? (float)bias[oc + j] : 0.f;
+
+    const int start = ox - pad_left;
+#pragma unroll 4
+    for (int q = 0; q < inch_g; q++)
+    {
+#pragma unroll
+        for (int k = 0; k < Kernel; k++)
+        {
+            const float v = convolutiondepthwise1d_load_guarded(src + (size_t)q * inw, start + k, inw, pad_value);
+#pragma unroll
+            for (int j = 0; j < Channels; j++)
+                sums[j] += v * filter[(size_t)j * weight_channel_stride + q * Kernel + k];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < Channels; j++)
+        output[(size_t)(oc + j) * outw + ox] = convolutiondepthwise1d_activation(sums[j], activation_type, act_param0, act_param1);
 }
 
 template<typename T, typename W>
@@ -332,38 +394,48 @@ static int launch_convolutiondepthwise1d(
     const W* weight_ptr = static_cast<const W*>(weight_blob.gpu_data);
     const W* bias_ptr = bias_term ? static_cast<const W*>(bias_blob.gpu_data) : 0;
 
-    const int threads_per_block = 256;
-    const int x_blocks = (outw + threads_per_block - 1) / threads_per_block;
     const bool depthwise = inch == group && num_output == group;
-
-    if (depthwise)
+    const int threads_per_block = outw <= 32 ? 32 : outw <= 128 ? 64 : 128;
+    const int x_blocks = (outw - 1) / threads_per_block + 1;
+    // Full rows must align every vector load and store. Odd widths, arbitrary
+    // padding and dilation use per-element bounds checks below.
+    const bool centered = kernel_w == 3 && effective_pad_left == 1 && stride_w <= 2;
+    const bool causal = kernel_w == 5 && effective_pad_left == 4 && stride_w == 1;
+    if (depthwise && dilation_w == 1 && (centered || causal) && inw >= 256 && inw % 4 == 0 && outw == inw / stride_w
+        && input_blob.refcount && output_blob.refcount)
+    {
+        const dim3 blocks_per_grid((inw / 4 - 1) / threads_per_block + 1, num_output);
+        auto kernel = stride_w == 2 ? convolutiondepthwise1d_columns_kernel<3, 2, T, W>
+                      : kernel_w == 3 ? convolutiondepthwise1d_columns_kernel<3, 1, T, W>
+                                      : convolutiondepthwise1d_columns_kernel<5, 1, T, W>;
+        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+                                                       inw, pad_value, activation_type, act_param0, act_param1);
+    }
+    else if (depthwise)
     {
         const dim3 blocks_per_grid(x_blocks, num_output);
-        if (kernel_w == 3 && stride_w == 1 && dilation_w == 1 && effective_pad_left == 1)
-        {
-            convolutiondepthwise1d_depthwise_3x_kernel<<<blocks_per_grid, threads_per_block>>>(
-                input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride, inw, outw, pad_value, bias_term, activation_type, act_param0, act_param1);
-        }
-        else
-        {
-            convolutiondepthwise1d_depthwise_kernel<<<blocks_per_grid, threads_per_block>>>(
-                input_ptr,
-                output_ptr,
-                weight_ptr,
-                bias_ptr,
-                weight_channel_stride,
-                inw,
-                outw,
-                kernel_w,
-                stride_w,
-                dilation_w,
-                effective_pad_left,
-                pad_value,
-                bias_term,
-                activation_type,
-                act_param0,
-                act_param1);
-        }
+        auto kernel = kernel_w == 3 ? convolutiondepthwise1d_depthwise_kernel<3, T, W>
+                      : kernel_w == 5 ? convolutiondepthwise1d_depthwise_kernel<5, T, W>
+                                      : convolutiondepthwise1d_depthwise_kernel<0, T, W>;
+        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+                                                       inw, outw, kernel_w, stride_w, dilation_w, effective_pad_left,
+                                                       pad_value, bias_term, activation_type, act_param0, act_param1);
+    }
+    else if (stride_w == 1 && dilation_w == 1 && (kernel_w == 1 || kernel_w == 3 || kernel_w == 5))
+    {
+        const int outch_g = num_output / group;
+        const bool pair = outch_g % 2 == 0 && (size_t)outw * num_output >= 16384;
+        const dim3 blocks_per_grid(x_blocks, num_output / (pair ? 2 : 1));
+        auto kernel = kernel_w == 1 ? convolutiondepthwise1d_group_columns_kernel<1, 1, T, W>
+                      : kernel_w == 3 ? convolutiondepthwise1d_group_columns_kernel<3, 1, T, W>
+                                      : convolutiondepthwise1d_group_columns_kernel<5, 1, T, W>;
+        if (pair)
+            kernel = kernel_w == 1 ? convolutiondepthwise1d_group_columns_kernel<1, 2, T, W>
+                     : kernel_w == 3 ? convolutiondepthwise1d_group_columns_kernel<3, 2, T, W>
+                                     : convolutiondepthwise1d_group_columns_kernel<5, 2, T, W>;
+        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+                                                       inw, outw, inch_g, outch_g, effective_pad_left, pad_value,
+                                                       activation_type, act_param0, act_param1);
     }
     else
     {
