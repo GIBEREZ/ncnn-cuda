@@ -424,6 +424,53 @@ __global__ void convolution3d_winograd_output_kernel(
     }
 }
 
+static bool convolution3d_use_3x3_gather(int kw, int kh, int kd, int dw, int dh, int dd, int inch)
+{
+    return kw == 3 && kh == 3 && (kd == 1 || kd == 3) && dw == 1 && dh == 1 && dd == 1 && inch <= 65535;
+}
+
+// Each lane gathers one 3x3 plane of a receptive field. Adjacent lanes
+// write consecutive positions in each of the nine rows consumed by cuBLAS.
+template<typename T>
+static __global__ void convolution3d_im2col_3x3_kernel(
+    const T* __restrict__ input, T* __restrict__ col,
+    int w, int h, int d, size_t in_cstep, int outw, int outh,
+    int sw, int sh, int sd, int left, int top, int front,
+    float pad_value, bool bf16, int n0, int ntile)
+{
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= ntile)
+        return;
+
+    // Decode the global position, but index the temporary matrix locally.
+    const unsigned spatial = n0 + n;
+    const unsigned row = spatial / outw;
+    const int x = (int)(spatial % outw) * sw - left;
+    const int y = (int)(row % outh) * sh - top;
+    const int z = (int)(row / outh) * sd - front + (int)blockIdx.z;
+    const T* src = input + blockIdx.y * in_cstep;
+    const unsigned k = (blockIdx.y * gridDim.z + blockIdx.z) * 9;
+    T* dst = col + (size_t)k * ntile + n;
+    T pad;
+    convolution3d_store(pad, pad_value, bf16);
+
+#pragma unroll
+    for (int ky = 0; ky < 3; ky++)
+    {
+        const int iy = y + ky;
+        const bool valid_row = (unsigned)z < (unsigned)d && (unsigned)iy < (unsigned)h;
+#pragma unroll
+        for (int kx = 0; kx < 3; kx++)
+        {
+            const int ix = x + kx;
+            T value = pad;
+            if (valid_row && (unsigned)ix < (unsigned)w)
+                value = src[((size_t)z * h + iy) * w + ix];
+            dst[(ky * 3 + kx) * ntile] = value;
+        }
+    }
+}
+
 __global__ void convolution3d_im2col_kernel(
     const float* input,
     float* col,
@@ -1264,7 +1311,10 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
                                !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
         // Bound im2col and accumulation scratch for long audio clips and video volumes.
         const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
-        const size_t capacity = (2u * 1024 * 1024) / bytes_per_position;
+        // A pooled tile is shared across layers. Allow larger 3D panels to
+        // amortize the gather, GEMM and epilogue without growing layer caches.
+        const size_t workspace_limit = opt.workspace_cudaallocator && g.kd > 1 ? 8u * 1024 * 1024 : 2u * 1024 * 1024;
+        const size_t capacity = workspace_limit / bytes_per_position;
         int tile = g.n;
         if (capacity < (size_t)tile)
             tile = capacity >= 128 ? (int)(capacity / 128 * 128) : capacity ? (int)capacity : 1;
@@ -1280,14 +1330,25 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
         const float alpha = 1.f, beta = 0.f;
         const cudaDataType_t dtype = bf16 ? CUDA_R_16BF : CUDA_R_16F;
         const cublasComputeType_t compute = half_arithmetic || bf16 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        const bool gather_3x3 = convolution3d_use_3x3_gather(g.kw, g.kh, g.kd, g.dw, g.dh, g.dd, input.c);
         for (int start = 0; start < g.n;)
         {
             const int count = tile < g.n - start ? tile : g.n - start;
             const dim3 blocks((count - 1) / 128 + 1, grid.y);
             if (!pointwise)
             {
-                const dim3 gather(blocks.x, g.k < 65535 ? g.k : 65535);
-                convolution3d_im2col16_kernel<<<gather, 128, 0, cudaStreamLegacy>>>(in, (unsigned short*)columns.gpu_data, g, bf16, start, count);
+                if (gather_3x3)
+                {
+                    const dim3 blocks_per_grid(blocks.x, input.c, g.kd);
+                    convolution3d_im2col_3x3_kernel<<<blocks_per_grid, 128, 0, cudaStreamLegacy>>>(
+                        in, (unsigned short*)columns.gpu_data, g.w, g.h, g.d, input.cstep, g.outw, g.outh,
+                        g.sw, g.sh, g.sd, g.left, g.top, g.front, g.pad, bf16, start, count);
+                }
+                else
+                {
+                    const dim3 gather(blocks.x, g.k < 65535 ? g.k : 65535);
+                    convolution3d_im2col16_kernel<<<gather, 128, 0, cudaStreamLegacy>>>(in, (unsigned short*)columns.gpu_data, g, bf16, start, count);
+                }
                 if (convolution3d_check_launch() != 0)
                     return -1;
             }
@@ -1572,6 +1633,7 @@ int convolution3d_cuda(
 
         float* col = static_cast<float*>(workspace_blob.gpu_data);
         const int threads = 256;
+        const bool gather_3x3 = convolution3d_use_3x3_gather(kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d, inch);
         for (int n0 = 0; n0 < outsize; n0 += (int)max_tile_size)
         {
             const int ntile = outsize - n0 < (int)max_tile_size ? outsize - n0 : (int)max_tile_size;
@@ -1589,6 +1651,14 @@ int convolution3d_cuda(
                     input_pad_left, input_pad_top, input_pad_front,
                     n0, ntile, K,
                     pad_value);
+            }
+            else if (gather_3x3)
+            {
+                const int threads_per_block = 128;
+                const dim3 blocks_per_grid((ntile - 1) / threads_per_block + 1, inch, kernel_d);
+                convolution3d_im2col_3x3_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    input, col, inw, inh, ind, input_blob.cstep, outw, outh,
+                    stride_w, stride_h, stride_d, input_pad_left, input_pad_top, input_pad_front, pad_value, false, n0, ntile);
             }
             else
             {
