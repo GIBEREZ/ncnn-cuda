@@ -45,62 +45,80 @@ static __device__ __forceinline__ float layernorm_block_sum(float value, float* 
         warp_sums[warp] = value;
     __syncthreads();
 
-    if (warp == 0)
-    {
-        value = lane < block_size / 32 ? warp_sums[lane] : 0.f;
-        value = layernorm_warp_sum(value);
-        if (lane == 0)
-            warp_sums[0] = value;
-    }
-    __syncthreads();
-
-    return warp_sums[0];
+    // Every warp finishes the same reduction tree. Separate scratch for the
+    // two passes lets each warp use the result without a second barrier.
+    const int warps = block_size / 32;
+    value = warp_sums[lane % warps];
+    for (int offset = warps / 2; offset > 0; offset /= 2)
+        value += __shfl_xor_sync(0xffffffff, value, offset);
+    return value;
 }
 
-template<int block_size, typename T>
+template<int block_size, int cached = 0, typename T>
 __global__ __launch_bounds__(block_size) void layernorm_kernel(T* data, size_t cstep,
                                                                int groups_per_channel, int group_size,
                                                                float eps, const float* gamma,
                                                                const float* beta)
 {
-    __shared__ float reduce_sums[block_size / 32];
+    __shared__ float reduce_sums[2][block_size / 32];
 
     const int group_index = blockIdx.x;
     const int channel = group_index / groups_per_channel;
     const int group_in_channel = group_index - channel * groups_per_channel;
     T* ptr = data + channel * cstep + group_in_channel * group_size;
 
+    // Cache complete strips in registers. Keep the original column assignment
+    // and FP32 summation order, including on unaligned views.
+    const int tid = threadIdx.x;
+    const int span = cached ? cached * block_size : group_size - tid;
+    float values[cached ? cached : 1];
     const float anchor = ptr[0];
     float sum = 0.f;
-    for (int i = threadIdx.x; i < group_size; i += block_size)
-        sum += (float)ptr[i] - anchor;
-    const float mean = anchor + layernorm_block_sum<block_size>(sum, reduce_sums) / group_size;
+    #pragma unroll
+    for (int i = 0; i < span; i += block_size)
+    {
+        const float v = ptr[tid + i];
+        if (cached)
+            values[i / block_size] = v;
+        sum += v - anchor;
+    }
+    const float mean = anchor + layernorm_block_sum<block_size>(sum, reduce_sums[0]) / group_size;
 
     float sqsum = 0.f;
-    for (int i = threadIdx.x; i < group_size; i += block_size)
+    #pragma unroll
+    for (int i = 0; i < span; i += block_size)
     {
-        const float diff = (float)ptr[i] - mean;
+        const float v = cached ? values[i / block_size] : (float)ptr[tid + i];
+        const float diff = v - mean;
         sqsum += diff * diff;
     }
-    // All warps must finish reading the first reduction before reusing its scratch.
-    __syncthreads();
-    const float var = layernorm_block_sum<block_size>(sqsum, reduce_sums) / group_size;
+    const float var = layernorm_block_sum<block_size>(sqsum, reduce_sums[1]) / group_size;
 
     const float a = 1.f / sqrtf(var + eps);
     const float b = -mean * a;
-    if (gamma && beta)
+    #pragma unroll
+    for (int i = 0; i < span; i += block_size)
     {
-        for (int i = threadIdx.x; i < group_size; i += block_size)
-        {
-            const float v = __fadd_rn(__fmul_rn(ptr[i], a), b);
-            ptr[i] = __fadd_rn(__fmul_rn(v, gamma[i]), beta[i]);
-        }
+        const float x = cached ? values[i / block_size] : (float)ptr[tid + i];
+        float v = __fadd_rn(__fmul_rn(x, a), b);
+        if (gamma && beta)
+            v = __fadd_rn(__fmul_rn(v, gamma[tid + i]), beta[tid + i]);
+        ptr[tid + i] = v;
     }
+}
+
+template<int block_size, typename T>
+static void layernorm_launch(T* data, size_t cstep, int groups, int group_size, int groups_per_channel,
+                             float eps, const float* gamma, const float* beta)
+{
+    if (group_size == block_size * 4)
+        layernorm_kernel<block_size, 4><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+    else if (group_size == block_size * 8)
+        layernorm_kernel<block_size, 8><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+    else if (group_size == block_size * 16)
+        layernorm_kernel<block_size, 16><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else
-    {
-        for (int i = threadIdx.x; i < group_size; i += block_size)
-            ptr[i] = __fadd_rn(__fmul_rn(ptr[i], a), b);
-    }
+        layernorm_kernel<block_size><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
 }
 
 // Norm statistics and affine use FP32 even when FP16 arithmetic is permitted.
@@ -112,12 +130,10 @@ static void layernorm_dispatch(T* data, size_t cstep, int groups, int group_size
         layernorm_kernel<32><<<groups, 32>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else if (group_size <= 128)
         layernorm_kernel<128><<<groups, 128>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
-    else if (group_size <= 1024)
-        layernorm_kernel<256><<<groups, 256>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
-    else if (groups >= 128)
-        layernorm_kernel<256><<<groups, 256>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+    else if (group_size <= 1024 || groups >= 128)
+        layernorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
     else
-        layernorm_kernel<1024><<<groups, 1024>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_launch<1024>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
 }
 
 int LayerNorm_cuda::layernorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
