@@ -81,6 +81,32 @@ CUDA 和 Vulkan 可以在同一次构建中启用。运行时，每个网络选�
 
 ---
 
+## GeForce RTX 4080 SUPER 上的 benchncnn 实测
+
+图中左侧为 **ncnn 上游版 Vulkan**，右侧为 **ncnn-cuda 的 CUDA 后端**。两边均使用 Windows x64 Release 构建，在同一块显卡上运行 `benchncnn` 自带的 35 个模型。按平均推理耗时比较，CUDA 在 13 个模型上更快，Vulkan 在 22 个模型上更快。
+
+**两边的精度设置不同。** Vulkan 在支持的路径上允许使用 FP16 打包、存储和运算。CUDA 对浮点模型使用 FP32。两边均为量化模型启用 INT8 推理。
+
+配置 CMake 时启用 `NCNN_BUILD_BENCHMARK=ON` 并编译 `benchncnn` 目标。在两个构建目录各自的 `benchmark` 子目录中分别运行以下命令。图中两个版本都指定了 GPU 0，上游版使用 Vulkan，ncnn-cuda 使用 CUDA。
+
+```powershell
+.\benchncnn.exe 100 6 0 0 0
+```
+
+![benchncnn 自带的 35 个模型推理耗时对比，左侧为 Vulkan，右侧为 CUDA，单位为毫秒](images/benchncnn-rtx-4080-super.png)
+
+| 参数（按输入顺序） | 取值 | 含义 |
+| --- | ---: | --- |
+| `loop_count` | 100 | 每个模型先在 GPU 上预热 10 次，再正式计时 100 次 |
+| `num_threads` | 6 | 使用 6 个 CPU 工作线程 |
+| `powersave` | 0 | 允许使用全部 CPU 核心 |
+| `gpu_device` | 0 | 选择第 1 块 GPU，两边均为 RTX 4080 SUPER |
+| `cooling_down` | 0 | 跳过每个模型测试前的 10 秒冷却等待 |
+
+`min`、`max` 和 `avg` 分别表示单次推理的最短、最长和平均耗时，单位为毫秒，数值越低越快。计时范围包括创建提取器、提交输入和取回输出。测试使用合成输入和全零权重。
+
+---
+
 ## 许可证
 
 [BSD 三条款许可证](LICENSE.txt)

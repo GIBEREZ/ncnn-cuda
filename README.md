@@ -84,6 +84,32 @@ Each result is the mean of 20 runs after one warm-up. GPU timings include input 
 
 ---
 
+## benchncnn on the GeForce RTX 4080 SUPER
+
+The screenshot compares **upstream ncnn with Vulkan (left)** and **ncnn-cuda with CUDA (right)** on the same GPU. Both runs used Windows x64 Release builds and the 35 model graphs bundled with `benchncnn`. CUDA had lower mean latency on 13 models and Vulkan on 22.
+
+**Precision settings differ.** The Vulkan build enabled FP16 packing, storage and arithmetic where supported. The CUDA build used FP32 for floating-point models. Both enabled INT8 inference for quantized models.
+
+Build the `benchncnn` target with `NCNN_BUILD_BENCHMARK=ON`. Run the same command from each build's `benchmark` directory. For these builds, GPU 0 selects Vulkan in upstream ncnn and CUDA in ncnn-cuda.
+
+```powershell
+.\benchncnn.exe 100 6 0 0 0
+```
+
+![Vulkan on the left and CUDA on the right, showing latency in milliseconds for 35 benchncnn models](images/benchncnn-rtx-4080-super.png)
+
+| Argument in order | Value | Meaning |
+| --- | ---: | --- |
+| `loop_count` | 100 | Timed runs per model after 10 GPU warm-up runs |
+| `num_threads` | 6 | CPU worker threads |
+| `powersave` | 0 | Allow all CPU cores |
+| `gpu_device` | 0 | First GPU, the RTX 4080 SUPER in both runs |
+| `cooling_down` | 0 | Skip the 10-second pause before each model |
+
+`min`, `max` and `avg` give the minimum, maximum and mean latency per inference in milliseconds. Lower is faster. The timer includes extractor creation, input submission and output retrieval. The benchmark uses synthetic inputs and zero-filled weights.
+
+---
+
 ## License
 
 [BSD 3 Clause](LICENSE.txt)
