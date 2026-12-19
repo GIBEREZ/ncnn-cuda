@@ -129,6 +129,75 @@ static __device__ __forceinline__ float deconvolutiondepthwise_cuda_activation(f
     return v;
 }
 
+template<typename T>
+struct alignas(2 * sizeof(T)) OutputPair
+{
+    T x;
+    T y;
+};
+
+// Two adjacent outputs use the even and odd taps of one filter. In ascending
+// tap order, their input indices descend through the same six or seven samples.
+template<typename T, typename W>
+__global__ void deconvolutiondepthwise_12x1s2_kernel(
+    const T* __restrict__ input, const W* __restrict__ weight, Bias<T, W> bias, T* output,
+    size_t in_cstep, size_t out_cstep, size_t weight_cstep, int inw, int inh, int outw,
+    int crop_left, int crop_top, int activation_type, float act_param0, float act_param1, bool half_arithmetic)
+{
+    const int ox = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (ox >= outw)
+        return;
+
+    const int oy = blockIdx.y;
+    const int c = blockIdx.z;
+    const int sy = oy + crop_top;
+    float sum0 = bias(c);
+    float sum1 = sum0;
+    if (sy < inh)
+    {
+        const T* inptr = input + (size_t)c * in_cstep + (size_t)sy * inw;
+        const W* kptr = weight + (size_t)c * weight_cstep;
+        const int sx0 = (ox + crop_left) >> 1;
+        const int phase = crop_left & 1;
+
+        // An odd crop shifts the second output's tap zero one input to the right.
+        if (phase && sx0 + 1 < inw)
+            sum1 += product(inptr[sx0 + 1], kptr[0], half_arithmetic);
+
+#pragma unroll
+        for (int i = 0; i < 6; i++)
+        {
+            const int sx = sx0 - i;
+            if ((unsigned int)sx >= (unsigned int)inw)
+                continue;
+
+            const T v = inptr[sx];
+            const int kx = 2 * i + phase;
+            sum0 += product(v, kptr[kx], half_arithmetic);
+            if (kx + 1 < 12)
+                sum1 += product(v, kptr[kx + 1], half_arithmetic);
+        }
+    }
+
+    T* outptr = output + (size_t)c * out_cstep + oy * outw + ox;
+    const T first = encode<T>(deconvolutiondepthwise_cuda_activation(sum0, activation_type, act_param0, act_param1));
+    if (ox + 1 == outw)
+    {
+        outptr[0] = first;
+        return;
+    }
+
+    const T second = encode<T>(deconvolutiondepthwise_cuda_activation(sum1, activation_type, act_param0, act_param1));
+    // Only even widths guarantee pair alignment on every row.
+    if ((outw & 1) == 0)
+        *reinterpret_cast<OutputPair<T>*>(outptr) = OutputPair<T>{first, second};
+    else
+    {
+        outptr[0] = first;
+        outptr[1] = second;
+    }
+}
+
 template<typename T, typename W>
 __global__ void deconvolutiondepthwise_depthwise_kernel(
     const T* input,
@@ -384,6 +453,19 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
         const W* weights = static_cast<const W*>(weight_blob.gpu_data);
         const Bias<T, W> bias = {static_cast<const W*>(bias_blob.gpu_data), bias_plane, bias_blob.cstep};
         T* output = static_cast<T*>(output_blob.gpu_data);
+
+        if (inch == group && outch == group && kernel_w == 12 && kernel_h == 1
+            && layer.stride_w == 2 && layer.stride_h == 1 && layer.dilation_w == 1
+            && output_blob.h <= 65535 && outch <= 65535)
+        {
+            const int threads_per_block = 128;
+            const dim3 blocks_per_grid((output_blob.w - 1) / (2 * threads_per_block) + 1, output_blob.h, outch);
+            deconvolutiondepthwise_12x1s2_kernel<<<blocks_per_grid, threads_per_block>>>(
+                input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
+                input_blob.w, input_blob.h, output_blob.w, crop_left, crop_top,
+                layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
+            return;
+        }
 
         // Channel pairs must never straddle a group.
         if (kernel_w == 3 && kernel_h == 3 && layer.stride_w == 1 && layer.stride_h == 1
