@@ -132,6 +132,62 @@ __global__ void lrn_across_small_kernel(const T* input, T* output,
     }
 }
 
+// A block owns all channels at its spatial positions, even for in-place LRN.
+// Adjacent lanes read contiguous positions. Each thread keeps four centers in
+// registers and only needs the two nearest squares from each neighboring group.
+template<class T>
+__global__ void lrn_across_five_kernel(const T* input, T* output, int size, size_t cstep, int channels,
+                                       float alpha_div_size, float beta, float bias)
+{
+    extern __shared__ float4 channel_squares[];
+
+    const unsigned int position = blockIdx.x * blockDim.x + threadIdx.x;
+    const int channel = threadIdx.y * 4;
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const size_t offset = channel * cstep + position;
+
+    float values[4];
+    float window[8] = {};
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        const float value = position < (unsigned int)size && channel + i < channels ? (float)input[offset + i * cstep] : 0.f;
+        values[i] = value;
+        window[i + 2] = __fmul_rn(value, value);
+    }
+
+    channel_squares[tid] = make_float4(window[2], window[3], window[4], window[5]);
+    __syncthreads();
+    if (position >= (unsigned int)size)
+        return;
+
+    if (threadIdx.y > 0)
+    {
+        const float4 prev = channel_squares[tid - blockDim.x];
+        window[0] = prev.z;
+        window[1] = prev.w;
+    }
+    if (threadIdx.y + 1 < blockDim.y)
+    {
+        const float4 next = channel_squares[tid + blockDim.x];
+        window[6] = next.x;
+        window[7] = next.y;
+    }
+
+    // Recompute each ordered sum to avoid cancellation when a large term leaves.
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        float sum = window[i];
+        #pragma unroll
+        for (int j = 1; j < 5; j++)
+            sum += window[i + j];
+
+        if (channel + i < channels)
+            output[offset + i * cstep] = values[i] * powf(bias + alpha_div_size * sum, -beta);
+    }
+}
+
 template<int WARPS_PER_BLOCK, class T>
 __global__ void lrn_across_channel_kernel(const T* input, T* output,
                                           int size, size_t cstep, int channels,
@@ -357,6 +413,18 @@ static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int 
         lrn_across_small_kernel<<<((unsigned int)size + block_size - 1) / block_size, block_size, 0, stream>>>(
             input, output, size, cstep, channels, head, tail, alpha_div_size, beta, bias);
         return lrn_check_cuda(cudaGetLastError(), path, "small across-channel kernel launch");
+    }
+
+    if (across && local_size == 5 && channels <= 512)
+    {
+        // Keep at most 512 threads per block while covering an entire channel column.
+        const unsigned int positions = channels <= 64 ? 16 : channels <= 256 ? 8 : 4;
+        const dim3 threads_per_block(positions, (channels + 3) / 4);
+        const unsigned int blocks_per_grid = ((unsigned int)size + positions - 1) / positions;
+        const size_t shared_bytes = threads_per_block.x * threads_per_block.y * sizeof(float4);
+        lrn_across_five_kernel<<<blocks_per_grid, threads_per_block, shared_bytes, stream>>>(
+            input, output, size, cstep, channels, alpha_div_size, beta, bias);
+        return lrn_check_cuda(cudaGetLastError(), path, "five-point across-channel kernel launch");
     }
 
     if (across && channels <= 3072)
