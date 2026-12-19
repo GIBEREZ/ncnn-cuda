@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -150,6 +151,24 @@ __global__ void packing_pack4to1_kernel(const T* __restrict__ bottom,
     }
 }
 
+// A grid row covers two pack4 channels (or matrix rows) and one pack8
+// channel. Adjacent threads handle opposite halves of the same pack8.
+template<typename Vec4>
+__global__ void packing_repack4_kernel(const Vec4* __restrict__ bottom, Vec4* __restrict__ top,
+                                       unsigned int spatial, size_t stride4, size_t stride8, bool to_pack8)
+{
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if ((i >> 1) >= spatial)
+        return;
+
+    const size_t index4 = (blockIdx.y * 2 + (i & 1)) * stride4 + (i >> 1);
+    const size_t index8 = blockIdx.y * (stride8 * 2) + i;
+    if (to_pack8)
+        top[index8] = bottom[index4];
+    else
+        top[index4] = bottom[index8];
+}
+
 template<int DIMS, typename T>
 __global__ void packing_generic_kernel(const T* __restrict__ bottom,
                                        T* __restrict__ top,
@@ -226,7 +245,6 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
                           && ((dims == 1 && input_blob.w % 4 == 0)
                               || (dims == 2 && input_blob.h % 4 == 0)
                               || ((dims == 3 || dims == 4) && input_blob.c % 4 == 0));
-    const bool pack4to1 = in_elempack == 4 && out_elempack == 1;
 
     if (pack1to4)
     {
@@ -248,7 +266,10 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
         if (dims == 4)
             packing_pack1to4_kernel<4, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
     }
-    else if (pack4to1)
+    // The start of a borrowed pack4 view and the pack1 channel stride
+    // must both permit the vector accesses used by the unpack kernel.
+    else if (in_elempack == 4 && out_elempack == 1 && reinterpret_cast<uintptr_t>(bottom) % alignof(Vec4) == 0
+             && (dims < 3 || output_blob.cstep % 4 == 0))
     {
         int total = 0;
         if (dims == 1)
@@ -271,6 +292,28 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
     else
     {
         const int spatial_size = w * h * d;
+        if (dims >= 2 && ((in_elempack == 4 && out_elempack == 8) || (in_elempack == 8 && out_elempack == 4)))
+        {
+            const bool to_pack8 = out_elempack == 8;
+            const CudaMat& pack4 = to_pack8 ? input_blob : output_blob;
+            const CudaMat& pack8 = to_pack8 ? output_blob : input_blob;
+            const int extent4 = dims == 2 ? pack4.h : pack4.c;
+            const int spatial = dims == 2 ? w : spatial_size;
+            // Keep short rows, small jobs and partial pairs on the scalar path.
+            if (spatial >= threads_per_block && extent4 * spatial >= 16 * threads_per_block
+                && extent4 % 2 == 0 && extent4 / 2 <= 65535
+                && reinterpret_cast<uintptr_t>(bottom) % alignof(Vec4) == 0)
+            {
+                const size_t stride4 = dims == 2 ? spatial : pack4.cstep;
+                const size_t stride8 = dims == 2 ? spatial : pack8.cstep;
+                const dim3 blocks_per_grid((spatial * 2 - 1) / threads_per_block + 1, extent4 / 2);
+                packing_repack4_kernel<<<blocks_per_grid, threads_per_block>>>(
+                    reinterpret_cast<const Vec4*>(bottom), reinterpret_cast<Vec4*>(top),
+                    spatial, stride4, stride8, to_pack8);
+                return packing_check_launch();
+            }
+        }
+
         size_t total_units = 0;
         if (dims == 1)
             total_units = (size_t)output_blob.w;

@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <limits.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -40,15 +41,28 @@ namespace ncnn {
     static bool packing_valid_view(const CudaMat& m)
     {
         if (m.w <= 0 || m.h <= 0 || m.d <= 0 || m.c <= 0 || !m.elemsize
-            || (m.dims < 2 && m.h != 1) || (m.dims < 3 && m.c != 1) || (m.dims < 4 && m.d != 1)
-            || m.w > INT_MAX / m.h || m.w * m.h > INT_MAX / m.d)
+            || (m.dims < 2 && m.h != 1) || (m.dims < 3 && m.c != 1) || (m.dims < 4 && m.d != 1))
             return false;
 
-        const size_t plane = (size_t)m.w * m.h * m.d;
+        const uint64_t area = (uint64_t)m.w * m.h;
+        if (area > INT_MAX)
+            return false;
+        const uint64_t plane = area * m.d;
+        if (plane > INT_MAX || plane * m.c > INT_MAX || (m.c > 1 && m.cstep < plane))
+            return false;
+
+        // Normal CudaMat allocations fit an int element count. Validate the
+        // final logical element without divisions or requiring trailing padding.
+        if (m.cstep <= INT_MAX && m.elemsize <= UINT_MAX)
+        {
+            const uint64_t span = (uint64_t)(m.c - 1) * m.cstep + plane;
+            if (span <= INT_MAX)
+                return span * m.elemsize <= m.alloc_bytes;
+        }
+
+        // Avoid overflow for external views with wider strides or elements.
         const size_t capacity = m.alloc_bytes / m.elemsize;
-        // Views may end at the last valid scalar, before the final channel padding.
-        return plane <= capacity && plane <= INT_MAX / m.c
-               && (m.c == 1 || (m.cstep >= plane && m.cstep <= (capacity - plane) / (m.c - 1)));
+        return plane <= capacity && (m.c == 1 || m.cstep <= (capacity - plane) / (m.c - 1));
     }
 
     int Packing_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
@@ -84,7 +98,7 @@ namespace ncnn {
             return -1;
         }
 
-        if (cast && !packing_valid_view(input_blob))
+        if (!packing_valid_view(input_blob))
         {
             NCNN_LOGE("  *  CUDA Packing forward failed  invalid input shape, channel stride or storage size");
             return -1;
@@ -112,7 +126,7 @@ namespace ncnn {
             const bool reuse = output_blob.dims == dims && output_blob.w == outw && output_blob.h == outh
                                && output_blob.d == input_blob.d && output_blob.c == outc && output_blob.elemsize == out_elemsize
                                && output_blob.allocator == opt.blob_cudaallocator && output_blob.gpu_data
-                               && output_blob.gpu_data != input_blob.gpu_data && (!cast || packing_valid_view(output_blob))
+                               && output_blob.gpu_data != input_blob.gpu_data && packing_valid_view(output_blob)
                                && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1;
             CudaMat allocated;
             CudaMat& output = reuse ? output_blob : allocated;
