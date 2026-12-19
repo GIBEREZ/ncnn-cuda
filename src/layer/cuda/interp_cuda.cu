@@ -96,17 +96,8 @@ __device__ __forceinline__ void interp_cubic_weights(float x, float* coeffs)
     coeffs[3] = 1.f - coeffs[0] - coeffs[1] - coeffs[2];
 }
 
-__device__ __forceinline__ void interp_cubic_coeffs(int size, int dst, float scale, int align_corner, int& src, float* coeffs)
+__device__ __forceinline__ void interp_cubic_fold_edges(int size, int& src, float* coeffs)
 {
-    float x = align_corner ? dst * scale : (dst + 0.5f) * scale - 0.5f;
-    src = static_cast<int>(floorf(x));
-    x -= src;
-
-    interp_cubic_weights(x, coeffs);
-
-    if (size < 4)
-        return;
-
     if (src <= -1)
     {
         src = 1;
@@ -141,6 +132,20 @@ __device__ __forceinline__ void interp_cubic_coeffs(int size, int dst, float sca
     }
 }
 
+__device__ __forceinline__ void interp_cubic_coeffs(int size, int dst, float scale, int align_corner, int& src, float* coeffs)
+{
+    float x = align_corner ? dst * scale : (dst + 0.5f) * scale - 0.5f;
+    src = static_cast<int>(floorf(x));
+    x -= src;
+
+    interp_cubic_weights(x, coeffs);
+
+    if (size < 4)
+        return;
+
+    interp_cubic_fold_edges(size, src, coeffs);
+}
+
 // Keep coefficient evaluation and both interpolation passes in FP32.
 struct InterpBFloat
 {
@@ -160,6 +165,42 @@ template<>
 __device__ __forceinline__ float interp_load(const float* src)
 {
     return __ldg(src);
+}
+
+// One thread owns a column of Scale outputs centered on one input row.
+// Half-pixel coordinates give just two horizontal taps and three source rows.
+template<int Scale, typename T>
+__global__ void interp_bilinear_upsample_kernel(const T* bottom, T* top, int w, int h,
+                                               size_t bottom_cstep, size_t top_cstep)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int outw = w * Scale;
+    if (x >= outw || y >= h)
+        return;
+
+    const int center = (x + Scale / 2) / Scale;
+    const int left = max(0, center - 1);
+    const int right = min(w - 1, center);
+    const float fx = left == right ? 0.f : ((x + Scale / 2) % Scale + 0.5f) / Scale;
+    const T* src = bottom + (size_t)blockIdx.z * bottom_cstep;
+    float rows[3];
+    #pragma unroll
+    for (int i = 0; i < 3; ++i)
+    {
+        const T* row = src + (size_t)interp_clamp_index(y + i - 1, h) * w;
+        rows[i] = interp_load(row + left) * (1.f - fx) + interp_load(row + right) * fx;
+    }
+
+    T* dst = top + (size_t)blockIdx.z * top_cstep + (size_t)y * Scale * outw + x;
+    #pragma unroll
+    for (int i = 0; i < Scale; ++i)
+    {
+        const int first = i < Scale / 2 ? 0 : 1;
+        const float fy = ((i + Scale / 2) % Scale + 0.5f) / Scale;
+        const bool border = first == 0 ? y == 0 : y == h - 1;
+        dst[i * outw] = border ? rows[1] : rows[first] * (1.f - fy) + rows[first + 1] * fy;
+    }
 }
 
 template<typename T>
@@ -204,6 +245,75 @@ __global__ void interp_bilinear_kernel(const T* bottom, T* top,
     const float row0 = a0 * (1.f - fx) + a1 * fx;
     const float row1 = b0 * (1.f - fx) + b1 * fx;
     top[(size_t)q * top_cstep + (size_t)oy * outw + ox] = row0 * (1.f - fy) + row1 * fy;
+}
+
+// For exact 2x and 1/2x resizes only three phases are possible. Compute
+// the coefficients at compile time and fold edge taps just as in Interp.
+template<bool Upsample>
+__device__ __forceinline__ void interp_cubic_fixed_coeffs(int size, int dst, int& src, float* coeffs)
+{
+    if constexpr (Upsample)
+    {
+        src = (dst + 1) / 2 - 1;
+        if (dst & 1)
+            interp_cubic_weights(0.25f, coeffs);
+        else
+            interp_cubic_weights(0.75f, coeffs);
+    }
+    else
+    {
+        src = dst * 2;
+        interp_cubic_weights(0.5f, coeffs);
+    }
+    interp_cubic_fold_edges(size, src, coeffs);
+}
+
+template<typename T>
+__device__ __forceinline__ float interp_cubic_dot(const T* p, const float* a)
+{
+    return (float)p[0] * a[0] + (float)p[1] * a[1] + (float)p[2] * a[2] + (float)p[3] * a[3];
+}
+
+template<bool Upsample, typename T>
+__global__ void interp_bicubic_fixed_kernel(const T* __restrict__ bottom, T* __restrict__ top, int w, int h,
+                                            size_t bottom_cstep, size_t top_cstep)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int outw = Upsample ? w * 2 : w / 2;
+    const int rows = Upsample ? h : h / 2;
+    if (x >= outw || y >= rows)
+        return;
+
+    const int oy = Upsample ? y * 2 : y;
+    int sx, sy;
+    float alpha[4], beta[4];
+    interp_cubic_fixed_coeffs<Upsample>(w, x, sx, alpha);
+    interp_cubic_fixed_coeffs<Upsample>(h, oy, sy, beta);
+
+    // With at least four taps per axis, folded offsets always lie inside the plane.
+    const T* src = bottom + (size_t)blockIdx.z * bottom_cstep + sx - 1;
+    float horizontal[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        horizontal[i] = interp_cubic_dot(src + (size_t)(sy + i - 1) * w, alpha);
+
+    T* dst = top + (size_t)blockIdx.z * top_cstep + (size_t)oy * outw + x;
+    dst[0] = interp_cubic_dot(horizontal, beta);
+    if constexpr (Upsample)
+    {
+        // The next output row uses either the same window or one fresh row.
+        int sy1;
+        interp_cubic_fixed_coeffs<true>(h, oy + 1, sy1, beta);
+        if (sy1 != sy)
+        {
+            horizontal[0] = horizontal[1];
+            horizontal[1] = horizontal[2];
+            horizontal[2] = horizontal[3];
+            horizontal[3] = interp_cubic_dot(src + (size_t)(sy1 + 2) * w, alpha);
+        }
+        dst[outw] = interp_cubic_dot(horizontal, beta);
+    }
 }
 
 template<typename T>
@@ -258,6 +368,11 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
     const Copy* bottom = static_cast<const Copy*>(input_blob.gpu_data);
     Copy* top = static_cast<Copy*>(output_blob.gpu_data);
 
+    // Keep half-pixel phases exactly representable in FP32 and the 2D grid within CUDA limits.
+    const bool fixed = dims == 3 && !align_corner && scale_x == scale_y && outw <= (1 << 22) && output_h <= 65535 * 4;
+    const bool up2 = fixed && scale_x == 0.5f && outw == w * 2LL && output_h == h * 2LL;
+    const bool up4 = fixed && scale_x == 0.25f && outw == w * 4LL && output_h == h * 4LL;
+    const bool down2 = fixed && scale_x == 2.f && outw == w / 2 && output_h == h / 2;
     if (dims == 1)
     {
         const dim3 threads_per_block(256);
@@ -281,6 +396,32 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
                 bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
                 scale_x, scale_y, dims);
         }
+    }
+    else if (resize_type == 2 && (up2 || up4))
+    {
+        const dim3 threads_per_block(32, 4);
+        const dim3 blocks_per_grid((outw + 31) / 32, (h + 3) / 4, channels);
+        if (up2)
+            interp_bilinear_upsample_kernel<2><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
+                w, h, input_blob.cstep, output_blob.cstep);
+        else
+            interp_bilinear_upsample_kernel<4><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
+                w, h, input_blob.cstep, output_blob.cstep);
+    }
+    else if (resize_type == 3 && w >= 4 && h >= 4 && (up2 || down2))
+    {
+        const dim3 threads_per_block(32, 4);
+        const dim3 blocks_per_grid((outw + 31) / 32, ((up2 ? h : output_h) + 3) / 4, channels);
+        if (up2)
+            interp_bicubic_fixed_kernel<true><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
+                w, h, input_blob.cstep, output_blob.cstep);
+        else
+            interp_bicubic_fixed_kernel<false><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
+                w, h, input_blob.cstep, output_blob.cstep);
     }
     else if (resize_type == 2)
     {
