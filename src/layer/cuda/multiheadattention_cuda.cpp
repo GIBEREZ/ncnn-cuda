@@ -149,7 +149,17 @@ namespace ncnn {
                 NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  projection %d allocation failed", i);
                 return -100;
             }
-            const int ret = multiheadattention_cuda(src, projected[i], weights[i], biases[i], i ? 1.f : scale, opt.use_bf16_storage, past);
+            if (kv_cache)
+            {
+                const int ret = multiheadattention_cuda(src, projected[i], weights[i], biases[i], i ? 1.f : scale, opt.use_bf16_storage, past);
+                if (ret)
+                    return ret;
+            }
+        }
+        if (!kv_cache)
+        {
+            const CudaMat* inputs[] = {&input_blobs[q], &input_blobs[k], &input_blobs[v]};
+            const int ret = multiheadattention_cuda_qkv(inputs, projected.data(), weights, biases, scale, opt.use_bf16_storage);
             if (ret)
                 return ret;
         }

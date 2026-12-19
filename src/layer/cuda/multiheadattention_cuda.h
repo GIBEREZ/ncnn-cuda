@@ -11,6 +11,8 @@
 
 namespace ncnn {
 
+    int multiheadattention_cuda_qkv(const CudaMat* const inputs[3], CudaMat* projected, const CudaMat* weights,
+                                    const CudaMat* biases, float scale, bool bf16);
     int multiheadattention_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
                                 const CudaMat& bias, float scale, bool bf16, const CudaMat* past);
 

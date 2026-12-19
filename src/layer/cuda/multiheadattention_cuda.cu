@@ -52,11 +52,158 @@ namespace ncnn {
         output[dst] = sum * scale;
     }
 
+    // Contiguous 32-column tiles never straddle a head. Q, K and V may
+    // have different row counts, input widths and allocation addresses.
+    struct MhaProjection
+    {
+        const void* input;
+        void* output;
+        const float* weight;
+        const float* bias;
+        int rows;
+        int depth;
+        int head_width;
+        size_t head_stride;
+        float scale;
+    };
+
+    static MhaProjection projection(const CudaMat& src, CudaMat& dst, const CudaMat& weight, const CudaMat& bias, float scale)
+    {
+        const CudaMat& heads = src.dims == 3 ? src : dst;
+        return {src.gpu_data, dst.gpu_data, static_cast<const float*>(weight.gpu_data), static_cast<const float*>(bias.gpu_data),
+                src.h, src.w * src.c, heads.w, heads.cstep, scale};
+    }
+
+    template<typename T, int N>
+    struct alignas(N * sizeof(T)) MhaPack
+    {
+        T values[N];
+    };
+
+    template<class Input, class Output, bool merge>
+    static __global__ void multiheadattention_tile_kernel(MhaProjection q, MhaProjection k, MhaProjection v,
+                                                          int q_tiles, int kv_tiles)
+    {
+        // Four adjacent lanes read one 16-element segment. The two padding
+        // columns separate their transposed stores into disjoint shared banks.
+        // Alternate two buffers so that the next writes can overlap
+        // the current reads. One block barrier per K tile suffices.
+        __shared__ __align__(8) float a[2][16][34];
+        __shared__ __align__(8) float b[2][16][34];
+        int tile = blockIdx.y;
+        MhaProjection p = q;
+        if (!merge && tile >= q_tiles)
+        {
+            tile -= q_tiles;
+            p = tile < kv_tiles ? k : v;
+            if (tile >= kv_tiles)
+                tile -= kv_tiles;
+        }
+
+        const int row = tile * 32;
+        const int col = blockIdx.x * 32;
+        const int x = (threadIdx.x % 16) * 2;
+        const int y = (threadIdx.x / 16) * 2;
+        const int line = threadIdx.x / 4;
+        const int first = (threadIdx.x % 4) * 4;
+        // Repeat a valid load in the last tile. No unused row is written.
+        const int src_row = row + line < p.rows ? row + line : row;
+        const int pitch = merge ? p.head_width : p.depth;
+        const Input* src = static_cast<const Input*>(p.input) + (size_t)src_row * pitch + first;
+        const float* w = p.weight + (size_t)(col + line) * p.depth + first;
+        MhaPack<Input, 4> data = *reinterpret_cast<const MhaPack<Input, 4>*>(src);
+        float4 weights = *reinterpret_cast<const float4*>(w);
+        const float2 bias = *reinterpret_cast<const float2*>(p.bias + col + x);
+        float2 sums[4] = {bias, bias, bias, bias};
+        int next_head = p.head_width;
+        int stage = 0;
+        for (int base = 0; base < p.depth; base += 16)
+        {
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+                a[stage][first + i][line] = (float)data.values[i];
+            b[stage][first][line] = weights.x;
+            b[stage][first + 1][line] = weights.y;
+            b[stage][first + 2][line] = weights.z;
+            b[stage][first + 3][line] = weights.w;
+
+            // Prefetch during the current tile's FMAs. On merge, advance
+            // to the same token of the next head, skipping channel padding.
+            if (base + 16 < p.depth)
+            {
+                src += 16;
+                if (merge && base + 16 == next_head)
+                {
+                    src += p.head_stride - p.head_width;
+                    next_head += p.head_width;
+                }
+                data = *reinterpret_cast<const MhaPack<Input, 4>*>(src);
+                weights = *reinterpret_cast<const float4*>(w + base + 16);
+            }
+            __syncthreads();
+
+            // A thread owns two consecutive columns and two pairs of
+            // rows. All shared row strides and pair offsets are even.
+            #pragma unroll
+            for (int t = 0; t < 16; t++)
+            {
+                const float2 coeff = *reinterpret_cast<const float2*>(&b[stage][t][x]);
+                #pragma unroll
+                for (int i = 0; i < 2; i++)
+                {
+                    const float2 value = *reinterpret_cast<const float2*>(&a[stage][t][y + 16 * i]);
+                    sums[2 * i].x = fmaf(value.x, coeff.x, sums[2 * i].x);
+                    sums[2 * i].y = fmaf(value.x, coeff.y, sums[2 * i].y);
+                    sums[2 * i + 1].x = fmaf(value.y, coeff.x, sums[2 * i + 1].x);
+                    sums[2 * i + 1].y = fmaf(value.y, coeff.y, sums[2 * i + 1].y);
+                }
+            }
+            stage ^= 1;
+        }
+
+        const int out_pitch = merge ? gridDim.x * 32 : p.head_width;
+        const size_t off = merge ? col : (size_t)(col / p.head_width) * p.head_stride + col % p.head_width;
+        Output* dst = static_cast<Output*>(p.output) + off + x;
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            const int r = row + y + (i & 1) + 16 * (i / 2);
+            if (r < p.rows)
+            {
+                MhaPack<Output, 2> pair;
+                pair.values[0] = sums[i].x * p.scale;
+                pair.values[1] = sums[i].y * p.scale;
+                *reinterpret_cast<MhaPack<Output, 2>*>(dst + (size_t)r * out_pitch) = pair;
+            }
+        }
+    }
+
+    static int check_projection_launch()
+    {
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  projection kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
     template<class Input, class Output>
-    static void launch_projection(const CudaMat& src, CudaMat& dst, const CudaMat& weight, const CudaMat& bias, float scale)
+    static int launch_projection(const CudaMat& src, CudaMat& dst, const CudaMat& weight, const CudaMat& bias, float scale)
     {
         const int depth = src.w * src.c;
         const int cols = dst.w * dst.c;
+        if (src.dims == 3 && src.h >= 16 && src.h <= 65535 * 32 && src.w % 32 == 0 && cols % 32 == 0 && depth >= 64)
+        {
+            const MhaProjection p = projection(src, dst, weight, bias, scale);
+            const int threads_per_block = 128;
+            const dim3 blocks_per_grid(cols / 32, (src.h + 31) / 32);
+            multiheadattention_tile_kernel<Input, Output, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                p, MhaProjection{}, MhaProjection{}, 0, 0);
+            return check_projection_launch();
+        }
+
         const dim3 threads_per_block(16, 16);
         const dim3 blocks_per_grid((cols + 15) / 16, (src.h + 15) / 16);
         const Input* input = static_cast<const Input*>(src.gpu_data);
@@ -69,6 +216,7 @@ namespace ncnn {
         else
             multiheadattention_kernel<Input, Output, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
                 input, output, w, b, src.h, cols, depth, dst.w, dst.cstep, scale);
+        return check_projection_launch();
     }
 
     int multiheadattention_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
@@ -92,33 +240,68 @@ namespace ncnn {
             }
         }
         if (input_blob.elemsize == 4u && output_blob.elemsize == 4u)
-            launch_projection<float, float>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<float, float>(input_blob, output_blob, weight, bias, scale);
         else if (input_blob.elemsize == 4u)
         {
             if (bf16)
-                launch_projection<float, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<float, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
             else
-                launch_projection<float, __half>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<float, __half>(input_blob, output_blob, weight, bias, scale);
         }
         else if (output_blob.elemsize == 4u)
         {
             if (bf16)
-                launch_projection<MhaBFloat, float>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<MhaBFloat, float>(input_blob, output_blob, weight, bias, scale);
             else
-                launch_projection<__half, float>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<__half, float>(input_blob, output_blob, weight, bias, scale);
         }
         else if (bf16)
-            launch_projection<MhaBFloat, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<MhaBFloat, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
         else
-            launch_projection<__half, __half>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<__half, __half>(input_blob, output_blob, weight, bias, scale);
+    }
 
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
+    int multiheadattention_cuda_qkv(const CudaMat* const inputs[3], CudaMat* projected, const CudaMat* weights,
+                                    const CudaMat* biases, float scale, bool bf16)
+    {
+        // Without a cache all three destinations use FP32. A single grid
+        // shares the available SMs across short and long projection matrices.
+        const int q_tiles = 1 + (inputs[0]->h - 1) / 32;
+        const int kv_tiles = 1 + (inputs[1]->h - 1) / 32;
+        bool tiled = projected[0].w % 32 == 0 && q_tiles + 2 * kv_tiles <= 65535 && (q_tiles > 1 || kv_tiles > 1);
+        for (int i = 0; i < 3; i++)
         {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  projection kernel launch failed  %s", cudaGetErrorString(err));
-            return -1;
+            if (!weights[i].gpu_data || !biases[i].gpu_data)
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  missing projection %d weights or bias", i);
+                return -100;
+            }
+            if (!inputs[i]->refcount || inputs[i]->w < 64 || inputs[i]->w % 16 != 0)
+                tiled = false;
         }
-        return 0;
+        if (!tiled)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                const int ret = multiheadattention_cuda(*inputs[i], projected[i], weights[i], biases[i], i ? 1.f : scale, bf16, 0);
+                if (ret)
+                    return ret;
+            }
+            return 0;
+        }
+
+        const MhaProjection q = projection(*inputs[0], projected[0], weights[0], biases[0], scale);
+        const MhaProjection k = projection(*inputs[1], projected[1], weights[1], biases[1], 1.f);
+        const MhaProjection v = projection(*inputs[2], projected[2], weights[2], biases[2], 1.f);
+        const int threads_per_block = 128;
+        const dim3 blocks_per_grid(projected[0].w * projected[0].c / 32, q_tiles + 2 * kv_tiles);
+        if (inputs[0]->elemsize == 4u)
+            multiheadattention_tile_kernel<float, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
+        else if (bf16)
+            multiheadattention_tile_kernel<MhaBFloat, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
+        else
+            multiheadattention_tile_kernel<__half, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
+        return check_projection_launch();
     }
 
 } // namespace ncnn
