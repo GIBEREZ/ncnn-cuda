@@ -10,122 +10,126 @@
 
 namespace ncnn {
 
-    __global__ void mish_kernel(const float* input, float* output, int number)
+    static __device__ __forceinline__ float mish_activation(float x)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 < number)
+        // tanh(log(u)) = (u^2 - 1) / (u^2 + 1). Preserve the rounding of
+        // 1 + exp(x) and the separate negative tail of the CPU softplus.
+        // The gate rounds to 1 in FP32 above 10. Bound the exponential
+        // before squaring so large positive inputs cannot overflow.
+        const float e = __expf(fminf(x, 10.f));
+        const float u = 1.f + e;
+        const float gate = __fdividef(fmaf(u, u, -1.f), fmaf(u, u, 1.f));
+        return x > 10.f ? x : x * (x < -20.f ? e : gate);
+    }
+
+    template<bool bf16, typename T>
+    static __device__ __forceinline__ T mish_value(T value)
+    {
+        if constexpr (sizeof(T) == sizeof(float))
+            return mish_activation(value);
+        else if constexpr (bf16)
         {
-            float4 vec_in = *(const float4*)&input[idxElement];
-            float4 vec_out;
-            vec_out.x = vec_in.x * tanhf(logf(expf(vec_in.x) + 1.f));
-            vec_out.y = vec_in.y * tanhf(logf(expf(vec_in.y) + 1.f));
-            vec_out.z = vec_in.z * tanhf(logf(expf(vec_in.z) + 1.f));
-            vec_out.w = vec_in.w * tanhf(logf(expf(vec_in.w) + 1.f));
-            *(float4*)&output[idxElement] = vec_out;
+            const float x = __uint_as_float((unsigned int)value << 16);
+            return (unsigned short)((__float_as_uint(mish_activation(x)) + 0x8000u) >> 16);
         }
         else
         {
-            for (int i = 0; i < 4; i++)
-            {
-                unsigned int elem_idx = idxElement + i;
-                if (elem_idx < number)
-                {
-                    float x = input[elem_idx];
-                    output[elem_idx] = x * tanhf(logf(expf(x) + 1.f));
-                }
-            }
+            const float x = __half2float(__ushort_as_half(value));
+            return __half_as_ushort(__float2half_rn(mish_activation(x)));
         }
     }
 
-    template<bool bf16>
-    static __global__ void mish_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
-                                          int input_padding, int output_padding)
+    template<typename T>
+    struct __align__(16) MishPack
+    {
+        T values[16 / sizeof(T)];
+    };
+
+    template<typename T, bool bf16>
+    static __global__ void mish_kernel(const MishPack<T>* input, MishPack<T>* output, int count)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count)
             return;
 
-        const int q = input_padding || output_padding ? i / channel_size : 0;
-        const unsigned short bits = input[i + q * input_padding];
-        const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-        const float softplus = x > 20.f ? x : x < -20.f ? expf(x) : logf(expf(x) + 1.f);
-        const float y = x * tanhf(softplus);
-        output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
-                                              : __half_as_ushort(__float2half_rn(y));
+        MishPack<T> v = input[i];
+        #pragma unroll
+        for (int k = 0; k < 16 / sizeof(T); k++)
+            v.values[k] = mish_value<bf16>(v.values[k]);
+        output[i] = v;
+    }
+
+    template<typename T, bool bf16>
+    static __global__ void mish_strided_kernel(const T* input, T* output, int count, int channel_size,
+                                                size_t input_cstep, size_t output_cstep)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / channel_size;
+        const int offset = i - q * channel_size;
+        output[q * output_cstep + offset] = mish_value<bf16>(input[q * input_cstep + offset]);
+    }
+
+    template<typename T, bool bf16>
+    static int mish_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path)
+    {
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+        // Only full CudaMat allocations own their aligned channel padding.
+        // For very short channels, avoid computing more padding than data.
+        if (input_blob.refcount && output_blob.refcount && input_blob.cstep == output_blob.cstep
+            && input_blob.cstep <= 2u * (size_t)channel_size)
+        {
+            const int count = input_blob.total() / (16 / sizeof(T));
+            const int threads_per_block = 128;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            mish_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const MishPack<T>*>(input_blob.gpu_data), static_cast<MishPack<T>*>(output_blob.gpu_data), count);
+        }
+        else
+        {
+            const int count = channel_size * input_blob.c;
+            const int threads_per_block = 256;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            mish_strided_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
+                count, channel_size, input_blob.cstep, output_blob.cstep);
+        }
+
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Mish %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    static int mish_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, const char* path)
+    {
+        if (input_blob.elemsize == 4u && output_blob.elemsize == 4u)
+            return mish_launch<float, false>(input_blob, output_blob, path);
+        if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
+        {
+            if (opt.use_bf16_storage)
+                return mish_launch<unsigned short, true>(input_blob, output_blob, path);
+            if (opt.use_fp16_storage)
+                return mish_launch<unsigned short, false>(input_blob, output_blob, path);
+        }
+
+        NCNN_LOGE("  *  CUDA Mish %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
+        return -1;
     }
 
     int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
-        {
-            const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
-            if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
-            {
-                NCNN_LOGE("  *  CUDA Mish %s failed  expected FP16 or BF16 tensors with matching storage options", path);
-                return -1;
-            }
-            const int channel_size = input_blob.w * input_blob.h * input_blob.d;
-            const int count = channel_size * input_blob.c;
-            const int input_padding = (int)input_blob.cstep - channel_size;
-            const int output_padding = (int)output_blob.cstep - channel_size;
-            const int threads_per_block = 256;
-            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
-            unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
-            if (opt.use_bf16_storage)
-                mish_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
-            else
-                mish_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
-            const cudaError_t err = cudaGetLastError();
-            if (err != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Mish %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
-                return -1;
-            }
-            return 0;
-        }
-
-        int number = input_blob.total();
-
-        int threads_per_block = 256;
-        int total_threads = (number + 3) / 4;
-        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
-
-        mish_kernel<<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const float*>(input_blob.gpu_data),
-            static_cast<float*>(output_blob.gpu_data),
-            number);
-
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Mish forward failed  kernel launch failed  %s", cudaGetErrorString(err));
-            return -1;
-        }
-        return 0;
+        return mish_dispatch(input_blob, output_blob, opt, "forward");
     }
 
     int mish_cuda_inplace(CudaMat& input_blob, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
-            return mish_cuda(input_blob, input_blob, opt);
-
-        int number = input_blob.total();
-        int threads_per_block = 256;
-        int total_threads = (number + 3) / 4;
-        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
-
-        float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-        mish_kernel<<<blocks_per_grid, threads_per_block>>>(gpu_data, gpu_data, number);
-
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Mish inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
-            return -1;
-        }
-        return 0;
+        return mish_dispatch(input_blob, input_blob, opt, "inplace");
     }
 
 } // namespace ncnn
