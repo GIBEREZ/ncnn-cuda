@@ -1508,7 +1508,7 @@ static __global__ void sdpa_update_plan_kernel(const int* refine, int tiles, int
         *sharp_rows = INT_MAX;
 }
 
-template<int Dim, bool BF16, bool Padded, bool Int8 = false, int Threads = 128, bool Masked = false>
+template<int Dim, bool BF16, bool Padded, bool Int8 = false, int Threads = 128, bool Masked = false, int QKDim = Dim>
 static __global__ void sdpa_flash_kernel(const unsigned short* __restrict__ query, const unsigned short* __restrict__ key,
                                           const unsigned short* __restrict__ value, unsigned short* __restrict__ output,
                                           SDPACudaParam p, const float* scales, int* refine)
@@ -1522,8 +1522,9 @@ static __global__ void sdpa_flash_kernel(const unsigned short* __restrict__ quer
             return;
     }
 
+    // QK can reduce a wider head than the V tile and the output accumulators.
     // Packed INT8 Q/K use two values per 16-bit word in the same ldmatrix layout.
-    const int Words = Int8 ? Dim / 2 : Dim;
+    const int Words = Int8 ? QKDim / 2 : QKDim;
     const int Columns = Int8 ? 64 : 32;
     __shared__ uint4 ktile[Columns * (Words / 8)];
     __shared__ uint4 vtile[Columns * (Dim / 8)];
@@ -1721,7 +1722,7 @@ static __global__ void sdpa_flash_kernel(const unsigned short* __restrict__ quer
 #endif // __CUDA_ARCH__ >= 800
 }
 
-template<int Dim, bool BF16, bool Padded, bool Int8>
+template<int Dim, bool BF16, bool Padded, bool Int8, int QKDim = Dim>
 static int sdpa_flash_capability()
 {
     int device;
@@ -1732,7 +1733,7 @@ static int sdpa_flash_capability()
     {
         // A newer GPU may still be using a pre-Ampere PTX image.
         cudaFuncAttributes attr;
-        err = cudaFuncGetAttributes(&attr, sdpa_flash_kernel<Dim, BF16, Padded, Int8>);
+        err = cudaFuncGetAttributes(&attr, sdpa_flash_kernel<Dim, BF16, Padded, Int8, 128, false, QKDim>);
         if (err == cudaSuccess)
         {
             available = attr.ptxVersion >= 80 && attr.binaryVersion >= 80;
@@ -1747,11 +1748,11 @@ static int sdpa_flash_capability()
     return available ? 0 : 1;
 }
 
-template<int Dim, bool BF16, bool Padded = false>
+template<int Dim, bool BF16, bool Padded = false, int QKDim = Dim>
 static int sdpa_cuda_launch_flash(const CudaMat& query, const CudaMat& key, const CudaMat& value,
                                   CudaMat& output, float scale, int heads_per_group, const CudaMat* mask = 0)
 {
-    const int ret = sdpa_flash_capability<Dim, BF16, Padded, false>();
+    const int ret = sdpa_flash_capability<Dim, BF16, Padded, false, QKDim>();
     if (ret != 0)
         return ret;
 
@@ -1778,19 +1779,23 @@ static int sdpa_cuda_launch_flash(const CudaMat& query, const CudaMat& key, cons
     const size_t rows = (size_t)query.h * query.c;
     const bool small = query.h < 64 || rows < 2048 || (mask && rows < 8192);
     const bool medium = Dim == 128 && !Padded && rows < 8192;
-    const int threads_per_block = small ? 32 : medium ? 64 : 128;
+    // A 32 x 192 K tile needs 768 vector copies. Use at least two warps
+    // for that width to keep the asynchronous group at 12 copies per lane.
+    constexpr int small_threads = QKDim > 128 ? 64 : 32;
+    const int threads_per_block = small ? small_threads : medium ? 64 : 128;
     const dim3 blocks_per_grid((query.h - 1) / (threads_per_block / 2) + 1, query.c);
-    auto kernel = small ? sdpa_flash_kernel<Dim, BF16, Padded, false, 32> : sdpa_flash_kernel<Dim, BF16, Padded>;
+    auto kernel = small ? sdpa_flash_kernel<Dim, BF16, Padded, false, small_threads, false, QKDim>
+                        : sdpa_flash_kernel<Dim, BF16, Padded, false, 128, false, QKDim>;
     if constexpr (Dim == 128 && !Padded)
     {
         if (threads_per_block == 64)
-            kernel = sdpa_flash_kernel<Dim, BF16, Padded, false, 64>;
+            kernel = sdpa_flash_kernel<Dim, BF16, Padded, false, 64, false, QKDim>;
     }
     if constexpr (!Padded)
     {
         if (mask)
-            kernel = small ? sdpa_flash_kernel<Dim, BF16, false, false, 32, true>
-                           : sdpa_flash_kernel<Dim, BF16, false, false, 128, true>;
+            kernel = small ? sdpa_flash_kernel<Dim, BF16, false, false, small_threads, true, QKDim>
+                           : sdpa_flash_kernel<Dim, BF16, false, false, 128, true, QKDim>;
     }
     kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
         static_cast<const unsigned short*>(query.gpu_data), static_cast<const unsigned short*>(key.gpu_data),
@@ -2300,9 +2305,12 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
     if (query.elemsize == 2u || (mask && mask->elemsize == 2u))
     {
         const int heads_per_group = query.c / key.c;
-        const bool masked_flash = query.w == value.w && (query.w == 64 || query.w == 128);
-        if (query.elemsize == 2u && (!mask || masked_flash) && query.h >= 16 && key.h >= 16 && key.h <= INT_MAX - 31 && query.c <= 65535
-                && query.w >= 64 && query.w <= 128 && value.w >= 64 && value.w <= 128 && ((query.w | value.w) & 7) == 0
+        // A wider head uses at least two warps. Keep short attention
+        // on the generic path unless there are multiple K tiles to reuse.
+        const bool wide_qk = query.w == 192 && value.w == 128 && (query.h >= 32 || key.h >= 64);
+        const bool exact_flash = wide_qk || (query.w == value.w && (query.w == 64 || query.w == 128));
+        const bool padded_flash = !mask && query.w >= 64 && query.w <= 128 && value.w >= 64 && value.w <= 128 && ((query.w | value.w) & 7) == 0;
+        if (query.elemsize == 2u && (exact_flash || padded_flash) && query.h >= 16 && key.h >= 16 && key.h <= INT_MAX - 31 && query.c <= 65535
                 && ((query.cstep | key.cstep | value.cstep | output_blobs[0].cstep) & 7) == 0
                 && (((uintptr_t)query.gpu_data | (uintptr_t)key.gpu_data | (uintptr_t)value.gpu_data | (uintptr_t)output_blobs[0].gpu_data) & 15) == 0)
         {
@@ -2323,6 +2331,10 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
                     ? sdpa_cuda_launch_flash<128, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group, mask)
                     : sdpa_cuda_launch_flash<128, false>(query, key, value, output_blobs[0], actual_scale, heads_per_group, mask);
             }
+            else if (wide_qk)
+                ret = opt.use_bf16_storage
+                    ? sdpa_cuda_launch_flash<128, true, false, 192>(query, key, value, output_blobs[0], actual_scale, heads_per_group, mask)
+                    : sdpa_cuda_launch_flash<128, false, false, 192>(query, key, value, output_blobs[0], actual_scale, heads_per_group, mask);
             else if (query.w == 64 && value.w == 64)
                 ret = opt.use_bf16_storage
                     ? sdpa_cuda_launch_flash<64, true>(query, key, value, output_blobs[0], actual_scale, heads_per_group, mask)
