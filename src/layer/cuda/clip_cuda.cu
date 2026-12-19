@@ -9,147 +9,119 @@
 
 namespace ncnn {
 
-    __global__ void clip_kernel(const float* input, float* output, int number, float min, float max)
+    static __device__ __forceinline__ float clip_value(float x, float min, float max)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 < number)
-        {
-            float4 vec_in = *(const float4*)&input[idxElement];
-            float4 vec_out;
-            vec_out.x = fminf(fmaxf(vec_in.x, min), max);
-            vec_out.y = fminf(fmaxf(vec_in.y, min), max);
-            vec_out.z = fminf(fmaxf(vec_in.z, min), max);
-            vec_out.w = fminf(fmaxf(vec_in.w, min), max);
-            *(float4*)&output[idxElement] = vec_out;
-        }
-        else
-        {
-            for (int i = 0; i < 4; i++)
-            {
-                int pos = idxElement + i;
-                if (pos < number)
-                {
-                    float val = input[pos];
-                    output[pos] = fminf(fmaxf(val, min), max);
-                }
-            }
-        }
+        return fminf(fmaxf(x, min), max);
     }
 
-    __global__ void clip_inplace_kernel(float* data, int number, float min, float max)
+    // Compare against the original FP32 bounds before rounding to storage.
+    static __device__ __forceinline__ __half clip_value(__half value, float min, float max)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 < number)
-        {
-            float4 vec_in = *(float4*)data;
-            // Manual indexed access
-            float4 vec_out;
-            float* ptr = data + idxElement;
-            vec_out.x = fminf(fmaxf(ptr[0], min), max);
-            vec_out.y = fminf(fmaxf(ptr[1], min), max);
-            vec_out.z = fminf(fmaxf(ptr[2], min), max);
-            vec_out.w = fminf(fmaxf(ptr[3], min), max);
-            *(float4*)(data + idxElement) = vec_out;
-        }
-        else
-        {
-            for (int i = 0; i < 4; i++)
-            {
-                int pos = idxElement + i;
-                if (pos < number)
-                {
-                    data[pos] = fminf(fmaxf(data[pos], min), max);
-                }
-            }
-        }
+        const float x = __half2float(value);
+        const float clipped = x < min ? min : x;
+        return __float2half_rn(clipped > max ? max : clipped);
     }
 
-    template<bool bf16>
-    static __global__ void clip_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
-                                          int input_padding, int output_padding, float min, float max)
+    static __device__ __forceinline__ unsigned short clip_value(unsigned short value, float min, float max)
+    {
+        const float x = __uint_as_float((unsigned int)value << 16);
+        const float clipped = x < min ? min : x;
+        const float y = clipped > max ? max : clipped;
+        return (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16);
+    }
+
+    template<typename T>
+    struct alignas(16) ClipVector
+    {
+        static constexpr int lanes = 16 / sizeof(T);
+        T data[lanes];
+    };
+
+    template<typename T>
+    static __global__ void clip_kernel(const ClipVector<T>* input_blob, ClipVector<T>* output_blob, int count, float min, float max)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count)
             return;
 
-        const int q = input_padding || output_padding ? i / channel_size : 0;
-        const unsigned short bits = input[i + q * input_padding];
-        const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-        const float clipped = x < min ? min : x;
-        const float y = clipped > max ? max : clipped;
-        output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
-                                              : __half_as_ushort(__float2half_rn(y));
+        ClipVector<T> v = input_blob[i];
+        #pragma unroll
+        for (int j = 0; j < ClipVector<T>::lanes; j++)
+            v.data[j] = clip_value(v.data[j], min, max);
+        output_blob[i] = v;
+    }
+
+    template<typename T>
+    static __global__ void clip_view_kernel(const T* input_blob, T* output_blob, int count, int channel_size,
+                                           size_t input_cstep, size_t output_cstep, float min, float max)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / channel_size;
+        const int j = i - q * channel_size;
+        output_blob[q * output_cstep + j] = clip_value(input_blob[q * input_cstep + j], min, max);
+    }
+
+    template<typename T>
+    static int clip_launch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const char* path)
+    {
+        // Full CudaMat allocations own the padding up to each 16-byte boundary.
+        if (input_blob.refcount && output_blob.refcount && input_blob.cstep == output_blob.cstep)
+        {
+            using Vector = ClipVector<T>;
+            const int count = input_blob.total() / Vector::lanes;
+            const int threads_per_block = count < 8192 ? 64 : 128;
+            const int blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
+            clip_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const Vector*>(input_blob.gpu_data),
+                                                                static_cast<Vector*>(output_blob.gpu_data), count, min, max);
+        }
+        else
+        {
+            // Views may be unaligned or share their channel gaps with other data.
+            const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+            const int count = channel_size * input_blob.c;
+            const int threads_per_block = 256;
+            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+            clip_view_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
+                                                                     static_cast<T*>(output_blob.gpu_data), count, channel_size,
+                                                                     input_blob.cstep, output_blob.cstep, min, max);
+        }
+
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Clip %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    static int clip_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt, const char* path)
+    {
+        if (input_blob.elemsize == sizeof(float) && output_blob.elemsize == sizeof(float))
+            return clip_launch<float>(input_blob, output_blob, min, max, path);
+        if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
+        {
+            if (opt.use_bf16_storage)
+                return clip_launch<unsigned short>(input_blob, output_blob, min, max, path);
+            if (opt.use_fp16_storage)
+                return clip_launch<__half>(input_blob, output_blob, min, max, path);
+        }
+
+        NCNN_LOGE("  *  CUDA Clip %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
+        return -1;
     }
 
     int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
-        {
-            const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
-            if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
-            {
-                NCNN_LOGE("  *  CUDA Clip %s failed  expected FP16 or BF16 tensors with matching storage options", path);
-                return -1;
-            }
-            const int channel_size = input_blob.w * input_blob.h * input_blob.d;
-            const int count = channel_size * input_blob.c;
-            const int input_padding = (int)input_blob.cstep - channel_size;
-            const int output_padding = (int)output_blob.cstep - channel_size;
-            const int threads_per_block = 256;
-            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
-            unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
-            if (opt.use_bf16_storage)
-                clip_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, min, max);
-            else
-                clip_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, min, max);
-            const cudaError_t err = cudaGetLastError();
-            if (err != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Clip %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
-                return -1;
-            }
-            return 0;
-        }
-
-        int number = input_blob.total();
-
-        int threads_per_block = 256;
-        int total_threads = (number + 3) / 4;
-        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
-        clip_kernel<<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const float*>(input_blob.gpu_data),
-            static_cast<float*>(output_blob.gpu_data),
-            number, min, max);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Clip forward failed  kernel launch failed  %s", cudaGetErrorString(err));
-            return -1;
-        }
-        return 0;
+        return clip_dispatch(input_blob, output_blob, min, max, opt, "forward");
     }
 
     int clip_cuda_inplace(CudaMat& input_blob, float min, float max, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
-            return clip_cuda(input_blob, input_blob, min, max, opt);
-
-        int number = input_blob.total();
-        int threads_per_block = 256;
-        int total_threads = (number + 3) / 4;
-        int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
-        clip_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(
-            static_cast<float*>(input_blob.gpu_data), number, min, max);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Clip inplace failed  kernel launch failed  %s", cudaGetErrorString(err));
-            return -1;
-        }
-        return 0;
+        return clip_dispatch(input_blob, input_blob, min, max, opt, "inplace");
     }
 
 } // namespace ncnn
