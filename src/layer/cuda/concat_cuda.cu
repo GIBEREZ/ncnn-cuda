@@ -34,7 +34,7 @@ struct CopyRegion
     bool contiguous;
 };
 
-const int max_regions = 4;
+const int max_regions = 8;
 struct CopyRegions
 {
     CopyRegion inputs[max_regions];
@@ -76,12 +76,20 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
     Word* output = static_cast<Word*>(out.gpu_data);
     const int lanes = 16 / sizeof(Word);
     const int plane = out.w * out.h * out.d;
-    if (slot == 3 && inputs.size() == 2 && plane % lanes == 0 && out.cstep == (size_t)plane
-            && inputs[0].cstep == out.cstep && inputs[1].cstep == out.cstep
+    // Channel concatenation preserves padding only between equal-pitch buffers.
+    // A partial view may stop at the last valid element, before the final padding.
+    const auto whole_channels = [&](const CudaMat& in) {
+        return in.cstep == out.cstep && (out.cstep == (size_t)plane
+               || (out.refcount && *out.refcount == 1 && in.refcount
+                   && out.alloc_bytes == out.cstep * out.c * out.elemsize
+                   && in.alloc_bytes >= in.cstep * in.c * in.elemsize));
+    };
+    if (slot == 3 && inputs.size() == 2 && out.cstep % lanes == 0
+            && whole_channels(inputs[0]) && whole_channels(inputs[1])
             && aligned4(inputs[0].gpu_data) && aligned4(inputs[1].gpu_data) && aligned4(output))
     {
-        const int split = (plane / lanes) * inputs[0].c;
-        const int total = (plane / lanes) * out.c;
+        const int split = (int)(out.cstep / lanes) * inputs[0].c;
+        const int total = (int)(out.cstep / lanes) * out.c;
         concat_channel_pair_kernel<<<(total - 1) / threads + 1, threads>>>(
             static_cast<const float4*>(inputs[0].gpu_data), static_cast<const float4*>(inputs[1].gpu_data),
             reinterpret_cast<float4*>(output), split, total);
@@ -102,7 +110,7 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
             CopyRegion& r = regions.inputs[count];
             r.src = in.gpu_data;
             r.dst = output + offset;
-            r.plane = in.w * in.h * in.d;
+            r.plane = slot == 3 && whole_channels(in) ? (int)in.cstep : in.w * in.h * in.d;
             r.run = slot == 0 ? in.w : slot == 1 ? in.w * in.h : r.plane;
             r.out_run = out_run;
             r.count = r.plane * in.c;
