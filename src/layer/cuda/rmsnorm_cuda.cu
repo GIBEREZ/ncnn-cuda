@@ -176,6 +176,131 @@ static void rmsnorm_dispatch(T* data, size_t cstep, int groups, int group_size, 
         rmsnorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
 }
 
+template<typename T, int pack>
+struct alignas(pack * sizeof(T)) RMSNormVector
+{
+    T v[pack];
+};
+
+// Keep the scalar kernel's reduction order, including the trees used by
+// fused RoPE and AdaLN. Each vector covers adjacent lanes of a logical warp.
+template<typename T, int pack, int rounds>
+static __global__ void rmsnorm_inplace_cached_kernel(T* data, int groups, int width, float eps, const float* gamma)
+{
+    constexpr int threads_per_row = rounds == 1 ? 32 : 128;
+    constexpr int lanes = 32 / pack;
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= groups)
+        return;
+
+    typedef RMSNormVector<T, pack> Vec;
+    typedef RMSNormVector<float, pack> Weight;
+    const int tid = threadIdx.x;
+    Vec* ptr = reinterpret_cast<Vec*>(data + (size_t)row * width) + tid;
+    Vec values[rounds];
+    float sums[pack] = {};
+    #pragma unroll
+    for (int i = 0; i < rounds; ++i)
+    {
+        if (i * threads_per_row * pack < width)
+        {
+            values[i] = ptr[i * threads_per_row];
+            #pragma unroll
+            for (int j = 0; j < pack; ++j)
+            {
+                const float x = values[i].v[j];
+                sums[j] = fmaf(x, x, sums[j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int offset = lanes / 2; offset > 0; offset /= 2)
+    {
+        #pragma unroll
+        for (int j = 0; j < pack; ++j)
+            sums[j] += __shfl_down_sync(0xffffffff, sums[j], offset);
+    }
+    if constexpr (pack == 4)
+    {
+        sums[0] += sums[2];
+        sums[1] += sums[3];
+    }
+    float sum = sums[0] + sums[1];
+    if constexpr (rounds == 1)
+    {
+        // Each warp owns a complete short row, including the last partial block.
+        #pragma unroll
+        for (int offset = 16; offset >= lanes; offset /= 2)
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    else
+    {
+        // Eight partial sums per 256 values. Every warp reads the same eight
+        // numbers so a second block barrier is unnecessary.
+        __shared__ float partial[8];
+        if (tid % lanes == 0)
+            partial[tid / lanes] = sum;
+        __syncthreads();
+        sum = partial[tid % 8];
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset /= 2)
+            sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+
+    const float scale = rsqrtf(__shfl_sync(0xffffffff, sum, 0) / width + eps);
+    #pragma unroll
+    for (int i = 0; i < rounds; ++i)
+    {
+        if (i * threads_per_row * pack < width)
+        {
+            Weight g;
+            if (gamma)
+                g = reinterpret_cast<const Weight*>(gamma)[tid + i * threads_per_row];
+            Vec out;
+            #pragma unroll
+            for (int j = 0; j < pack; ++j)
+            {
+                const float x = __fmul_rn((float)values[i].v[j], scale);
+                out.v[j] = gamma ? __fmul_rn(x, g.v[j]) : x;
+            }
+            ptr[i * threads_per_row] = out;
+        }
+    }
+}
+
+template<typename T>
+static void rmsnorm_dispatch16(const CudaMat& input_blob, int groups, int width, int groups_per_channel, float eps, const float* gamma)
+{
+    T* data = static_cast<T*>(input_blob.gpu_data);
+    // A dense sequence of complete vectors needs no per-row channel division.
+    // Non-owning views can start at an offset inside an allocation.
+    const bool dense = input_blob.c == 1 || input_blob.cstep == (size_t)width * groups_per_channel;
+    const bool aligned = input_blob.refcount || (uintptr_t)data % (4 * sizeof(T)) == 0;
+    if (dense && aligned && (width == 64 || width == 128))
+    {
+        const dim3 threads_per_block(32, 4);
+        const int blocks_per_grid = (groups - 1) / 4 + 1;
+        if (width == 64)
+            rmsnorm_inplace_cached_kernel<T, 2, 1><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+        else
+            rmsnorm_inplace_cached_kernel<T, 4, 1><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+    }
+    else if (dense && aligned && groups >= 128 && width % 256 == 0 && width <= 16 * 256)
+    {
+        const int threads_per_block = 128;
+        const int blocks_per_grid = groups;
+        if (width <= 8 * 256)
+            rmsnorm_inplace_cached_kernel<T, 2, 8><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+        else
+            rmsnorm_inplace_cached_kernel<T, 2, 16><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+    }
+    else
+    {
+        rmsnorm_dispatch(data, input_blob.cstep, groups, width, groups_per_channel, eps, gamma);
+    }
+}
+
 // Retain the rounding at each former Gemm, RMSNorm and BinaryOp boundary
 // without materializing the six L x width modulation matrices.
 template<typename T>
@@ -408,9 +533,9 @@ int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, c
     if (input_blob.elemsize == 4u)
         rmsnorm_dispatch(static_cast<float*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
     else if (opt.use_bf16_storage)
-        rmsnorm_dispatch(static_cast<RMSNormBFloat16*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch16<RMSNormBFloat16>(input_blob, groups, group_size, groups_per_channel, eps, gamma);
     else
-        rmsnorm_dispatch(static_cast<__half*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch16<__half>(input_blob, groups, group_size, groups_per_channel, eps, gamma);
 
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)
