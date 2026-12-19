@@ -78,9 +78,18 @@ namespace ncnn {
         T w;
     };
 
+    // Strip channel padding once when the same vector feeds many output filters.
+    template<typename T>
+    static __global__ void innerproduct_compact_kernel(const T* input, T* compact, int k, int spatial, int padding)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < k)
+            compact[i] = input[i + (i / spatial) * padding];
+    }
+
     // Each block owns one output and streams one contiguous row of weights.
     // Pooling's 1x1 channels may have padding even when their weights are dense.
-    template<bool vectorized, typename T>
+    template<bool vectorized, bool stream_weights = false, typename T>
     static __global__ void innerproduct_vector_kernel(const T* input, const float* weights, T* output, int k,
                                                int spatial, int cstep, InnerProductEpilogue epilogue)
     {
@@ -91,11 +100,14 @@ namespace ncnn {
 
         if (vectorized)
         {
+            const float4* row = reinterpret_cast<const float4*>(weights);
+            // Stream long, single-use filters while keeping the input hot.
+            #pragma unroll 4
             for (int i = lane; i < k / 4; i += blockDim.x)
             {
-                const float4 w = ((const float4*)weights)[i];
+                const float4 w = stream_weights ? __ldcs(row + i) : row[i];
                 float4 x;
-                if (cstep == spatial)
+                if (stream_weights || cstep == spatial)
                 {
                     const InnerProductInput4<T> v = reinterpret_cast<const InnerProductInput4<T>*>(input)[i];
                     x = make_float4(v.x, v.y, v.z, v.w);
@@ -148,7 +160,7 @@ namespace ncnn {
         }
     }
 
-    // For 2-4 dense rows, each block reuses one filter across all input rows.
+    // For 2-8 dense rows, each block reuses one filter across all input rows.
     template<int rows, bool vectorized, typename T>
     static __global__ void innerproduct_small_matrix_kernel(const T* __restrict__ input, const float* __restrict__ weights,
                                                             T* output, int n, int k, InnerProductEpilogue epilogue)
@@ -216,7 +228,8 @@ namespace ncnn {
     template<int rows, typename T>
     static int launch_innerproduct_small_matrix(const T* input, const float* weights, T* output, int n, int k, InnerProductEpilogue epilogue)
     {
-        const int threads_per_block = k < 8192 ? 128 : 256;
+        // The final reduction assigns one warp to each input row.
+        const int threads_per_block = rows <= 4 && k < 8192 ? 128 : 256;
         const int blocks_per_grid = n;
         if (k % 4 == 0 && (uintptr_t)input % alignof(InnerProductInput4<T>) == 0 && (uintptr_t)weights % alignof(float4) == 0)
             innerproduct_small_matrix_kernel<rows, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, weights, output, n, k, epilogue);
@@ -350,7 +363,7 @@ namespace ncnn {
 
     template<typename T>
     static int launch_innerproduct(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1)
+                          int num_input, int activation_type, float param0, float param1, const Option& opt)
     {
         const T* x = static_cast<const T*>(input.gpu_data);
         const float* w = static_cast<const float*>(weights.gpu_data);
@@ -360,11 +373,32 @@ namespace ncnn {
         {
             const int spatial = input.w * input.h * input.d;
             const int cstep = input.c == 1 ? spatial : (int)input.cstep;
-            const int threads = num_input <= 512 ? 128 : 256;
-            if (num_input % 4 == 0 && (spatial == cstep || spatial == 1))
-                innerproduct_vector_kernel<true><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+            const int threads_per_block = num_input <= 512 ? 128 : 256;
+            // Amortize the extra launch over large weight matrices. Keep the
+            // direct strided kernel when no stream-ordered pool is available.
+            if (opt.workspace_cudaallocator && spatial > 1 && cstep > spatial && num_input % 4 == 0 &&
+                output.w >= 128 && (size_t)output.w * num_input >= 4 * 1024 * 1024)
+            {
+                CudaMat compact;
+                compact.create(num_input, sizeof(T), opt.workspace_cudaallocator);
+                if (compact.empty())
+                    return cudaErrorMemoryAllocation;
+
+                T* dense = static_cast<T*>(compact.gpu_data);
+                const int blocks_per_grid = (num_input - 1) / threads_per_block + 1;
+                innerproduct_compact_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(x, dense, num_input, spatial, cstep - spatial);
+                const cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess)
+                    return err;
+                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(dense, w, y, num_input, num_input, num_input, epilogue);
+                return cudaGetLastError();
+            }
+            if (num_input % 4 == 0 && spatial == cstep && num_input >= 4096 && (size_t)output.w * num_input >= 4 * 1024 * 1024)
+                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+            else if (num_input % 4 == 0 && (spatial == cstep || spatial == 1))
+                innerproduct_vector_kernel<true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else
-                innerproduct_vector_kernel<false><<<output.w, threads, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<false><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
         }
         else if (output.h == 2)
             return launch_innerproduct_small_matrix<2>(x, w, y, output.w, num_input, epilogue);
@@ -372,6 +406,16 @@ namespace ncnn {
             return launch_innerproduct_small_matrix<3>(x, w, y, output.w, num_input, epilogue);
         else if (output.h == 4)
             return launch_innerproduct_small_matrix<4>(x, w, y, output.w, num_input, epilogue);
+        else if (output.h <= 8 && num_input >= 512)
+        {
+            if (output.h == 5)
+                return launch_innerproduct_small_matrix<5>(x, w, y, output.w, num_input, epilogue);
+            if (output.h == 6)
+                return launch_innerproduct_small_matrix<6>(x, w, y, output.w, num_input, epilogue);
+            if (output.h == 7)
+                return launch_innerproduct_small_matrix<7>(x, w, y, output.w, num_input, epilogue);
+            return launch_innerproduct_small_matrix<8>(x, w, y, output.w, num_input, epilogue);
+        }
         else
         {
             const dim3 block(16, 16);
@@ -386,11 +430,11 @@ namespace ncnn {
                           int num_input, int activation_type, float param0, float param1, const Option& opt)
     {
         if (input.elemsize == 4u)
-            return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1);
+            return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
         if (input.elemsize == 2u && opt.use_bf16_storage)
-            return launch_innerproduct<InnerProductStorage16<true>>(input, output, weights, bias, num_input, activation_type, param0, param1);
+            return launch_innerproduct<InnerProductStorage16<true>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
         if (input.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
-            return launch_innerproduct<InnerProductStorage16<false>>(input, output, weights, bias, num_input, activation_type, param0, param1);
+            return launch_innerproduct<InnerProductStorage16<false>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
         return (int)cudaErrorInvalidValue;
     }
 } // namespace ncnn
