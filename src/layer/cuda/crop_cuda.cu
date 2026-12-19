@@ -10,370 +10,223 @@
 
 namespace ncnn {
 
-namespace {
+    namespace {
 
-template<typename T>
-__global__ void crop_contiguous_kernel(const T* __restrict__ src, T* __restrict__ dst, unsigned int count)
-{
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count)
-        dst[i] = src[i];
-}
+        int check_crop_launch()
+        {
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Crop forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+                return -1;
+            }
+            return 0;
+        }
 
-// For a full-width crop each retained plane is one contiguous run of rows.
-template<typename T>
-__global__ void crop_channel_rows_kernel(const T* __restrict__ src,
-                                         T* __restrict__ dst,
-                                         size_t in_cstep, size_t out_cstep,
-                                         int plane_size, int skipped_rows_size, int channel_size)
-{
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (unsigned int)channel_size)
-        return;
+        // A full-width crop is contiguous per channel unless rows are omitted
+        // between depth planes. Map the two possible gaps to separate grid axes.
+        template<typename T, typename V>
+        __global__ void crop_runs_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                         size_t in_cstep, size_t out_cstep, unsigned in_plane, unsigned count)
+        {
+            const unsigned lanes = sizeof(V) / sizeof(T);
+            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            src += blockIdx.z * in_cstep + blockIdx.y * in_plane;
+            dst += blockIdx.z * out_cstep + blockIdx.y * count;
 
-    const size_t q = blockIdx.y;
-    const size_t z = i / (unsigned int)plane_size;
-    dst[q * out_cstep + i] = src[q * in_cstep + i + z * skipped_rows_size];
-}
+            if (i < count / lanes)
+            {
+                reinterpret_cast<V*>(dst)[i] = reinterpret_cast<const V*>(src)[i];
+            }
+            else if (lanes > 1 && i == count / lanes)
+            {
+                // Never round up a partial vector into another row or past the allocation.
+                for (unsigned j = i * lanes; j < count; ++j)
+                    dst[j] = src[j];
+            }
+        }
 
-template<typename T>
-__global__ void crop_3d_kernel(const T* __restrict__ input_blob,
-                               T* __restrict__ output_blob,
-                               int in_w,
-                               int in_h,
-                               size_t in_cstep,
-                               int out_w,
-                               int out_h,
-                               size_t out_cstep,
-                               int woffset,
-                               int hoffset,
-                               int coffset)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int q = blockIdx.z;
-    if (x >= out_w || y >= out_h)
-        return;
+        template<typename T, typename V>
+        int copy_runs(const T* src, T* dst, size_t in_cstep, size_t out_cstep,
+                      unsigned in_plane, unsigned count, unsigned planes, unsigned channels)
+        {
+            const unsigned threads_per_block = 128;
+            const unsigned lanes = sizeof(V) / sizeof(T);
+            const dim3 blocks_per_grid((count - 1) / (threads_per_block * lanes) + 1, planes, channels);
+            crop_runs_kernel<T, V><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                src, dst, in_cstep, out_cstep, in_plane, count);
+            return check_crop_launch();
+        }
 
-    const size_t src_index = ((size_t)coffset + q) * in_cstep + (size_t)(hoffset + y) * in_w + woffset + x;
-    const size_t dst_index = q * out_cstep + (size_t)y * out_w + x;
-    output_blob[dst_index] = input_blob[src_index];
-}
+        // Widths and strides are in units of Word. Narrow rows share a warp.
+        template<typename Word, bool volume>
+        __global__ void crop_rows_kernel(const Word* __restrict__ src, Word* __restrict__ dst,
+                                         unsigned in_w, unsigned in_h, size_t in_cstep,
+                                         unsigned out_w, unsigned out_h, unsigned out_d, size_t out_cstep)
+        {
+            const unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
+            const unsigned y = blockIdx.y * blockDim.y + threadIdx.y;
+            if (x >= out_w || y >= out_h)
+                return;
 
-template<typename T, typename V>
-__global__ void crop_3d_vec4_kernel(const T* __restrict__ input_blob,
-                                    T* __restrict__ output_blob,
-                                    int in_w,
-                                    int out_h,
-                                    size_t in_cstep,
-                                    int out_w_vectors,
-                                    size_t out_cstep,
-                                    int woffset,
-                                    int hoffset,
-                                    int coffset)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int q = blockIdx.z;
-    if (x >= out_w_vectors || y >= out_h)
-        return;
+            const unsigned q = volume ? blockIdx.z / out_d : blockIdx.z;
+            const unsigned z = volume ? blockIdx.z - q * out_d : 0;
+            const size_t src_index = q * in_cstep + (z * in_h + y) * in_w + x;
+            const size_t dst_index = q * out_cstep + (z * out_h + y) * out_w + x;
+            dst[dst_index] = src[src_index];
+        }
 
-    const size_t src_index = ((size_t)coffset + q) * in_cstep + (size_t)(hoffset + y) * in_w + woffset + (size_t)x * 4;
-    const size_t dst_index = q * out_cstep + (size_t)y * out_w_vectors * 4 + (size_t)x * 4;
-    reinterpret_cast<V*>(output_blob + dst_index)[0] = reinterpret_cast<const V*>(input_blob + src_index)[0];
-}
+        template<typename Word, typename T>
+        int copy_rows(const T* src, T* dst, const CudaMat& input_blob, const CudaMat& output_blob)
+        {
+            const unsigned lanes = sizeof(Word) / sizeof(T);
+            const unsigned in_w = input_blob.w / lanes;
+            const unsigned out_w = output_blob.w / lanes;
+            const unsigned out_h = output_blob.h;
+            const unsigned out_d = output_blob.d;
+            const size_t in_cstep = input_blob.cstep / lanes;
+            const size_t out_cstep = output_blob.cstep / lanes;
+            unsigned columns = 32;
+            while (columns > 1 && out_w <= columns / 2)
+                columns /= 2;
+            const dim3 threads_per_block(columns, columns >= 8 ? 256 / columns : 32);
+            const dim3 blocks_per_grid((out_w - 1) / columns + 1, (out_h - 1) / threads_per_block.y + 1, output_blob.c * out_d);
 
-template<typename T>
-__global__ void crop_4d_kernel(const T* __restrict__ input_blob,
-                               T* __restrict__ output_blob,
-                               int in_w,
-                               int in_h,
-                               size_t in_cstep,
-                               int out_w,
-                               int out_h,
-                               int out_d,
-                               int out_c,
-                               size_t out_cstep,
-                               int woffset,
-                               int hoffset,
-                               int doffset,
-                               int coffset)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int qz = blockIdx.z;
-    if (x >= out_w || y >= out_h || qz >= out_c * out_d)
-        return;
+            if (out_d == 1)
+                crop_rows_kernel<Word, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    (const Word*)src, (Word*)dst, in_w, input_blob.h, in_cstep, out_w, out_h, out_d, out_cstep);
+            else
+                crop_rows_kernel<Word, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    (const Word*)src, (Word*)dst, in_w, input_blob.h, in_cstep, out_w, out_h, out_d, out_cstep);
+            return check_crop_launch();
+        }
 
-    const int q = qz / out_d;
-    const int z = qz - q * out_d;
-    const size_t src_index = ((size_t)coffset + q) * in_cstep
-                             + (size_t)(doffset + z) * in_h * in_w
-                             + (size_t)(hoffset + y) * in_w
-                             + woffset + x;
-    const size_t dst_index = q * out_cstep
-                             + (size_t)z * out_h * out_w
-                             + (size_t)y * out_w
-                             + x;
-    output_blob[dst_index] = input_blob[src_index];
-}
+        // Flatten the launch when the number of planes or row tiles exceeds
+        // a CUDA grid axis. CudaMat bounds the element count by INT_MAX.
+        template<typename T>
+        __global__ void crop_flat_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                         unsigned in_w, unsigned in_h, size_t in_cstep,
+                                         unsigned out_w, unsigned out_h, unsigned out_d, size_t out_cstep,
+                                         unsigned channel_size, unsigned total)
+        {
+            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= total)
+                return;
 
-template<typename T, typename V>
-__global__ void crop_4d_vec4_kernel(const T* __restrict__ input_blob,
-                                    T* __restrict__ output_blob,
-                                    int in_w,
-                                    int in_h,
-                                    size_t in_cstep,
-                                    int out_w_vectors,
-                                    int out_h,
-                                    int out_d,
-                                    size_t out_cstep,
-                                    int woffset,
-                                    int hoffset,
-                                    int doffset,
-                                    int coffset)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int qz = blockIdx.z;
-    const int q = qz / out_d;
-    const int z = qz - q * out_d;
-    if (x >= out_w_vectors || y >= out_h)
-        return;
+            const unsigned q = i / channel_size;
+            const unsigned index = i - q * channel_size;
+            const unsigned row = index / out_w;
+            const unsigned z = out_d > 1 ? row / out_h : 0;
+            const unsigned src_row = row + z * (in_h - out_h);
+            dst[q * out_cstep + index] = src[q * in_cstep + src_row * in_w + (index - row * out_w)];
+        }
 
-    const size_t src_index = ((size_t)coffset + q) * in_cstep
-                             + (size_t)(doffset + z) * in_h * in_w
-                             + (size_t)(hoffset + y) * in_w
-                             + woffset + (size_t)x * 4;
-    const size_t dst_index = q * out_cstep
-                             + (size_t)z * out_h * out_w_vectors * 4
-                             + (size_t)y * out_w_vectors * 4
-                             + (size_t)x * 4;
-    reinterpret_cast<V*>(output_blob + dst_index)[0] = reinterpret_cast<const V*>(input_blob + src_index)[0];
-}
+        template<typename T>
+        int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset)
+        {
+            const int dims = input_blob.dims;
+            const unsigned in_w = input_blob.w;
+            const unsigned in_h = input_blob.h;
+            const unsigned out_w = output_blob.w;
+            const unsigned out_h = output_blob.h;
+            const unsigned out_d = output_blob.d;
+            const unsigned out_c = output_blob.c;
+            const size_t in_cstep = input_blob.cstep;
+            const size_t out_cstep = output_blob.cstep;
+            const T* src = static_cast<const T*>(input_blob.gpu_data);
+            T* dst = static_cast<T*>(output_blob.gpu_data);
+            if (!src || !dst)
+            {
+                NCNN_LOGE("  *  CUDA Crop forward failed  missing device data");
+                return -1;
+            }
 
-template<typename T>
-__global__ void crop_3d_flat_kernel(const T* __restrict__ input_blob,
-                                    T* __restrict__ output_blob,
-                                    int in_w,
-                                    int in_h,
-                                    size_t in_cstep,
-                                    int out_w,
-                                    int out_h,
-                                    size_t out_cstep,
-                                    int woffset,
-                                    int hoffset,
-                                    int coffset,
-                                    size_t total)
-{
-    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= total)
-        return;
+            src += (size_t)coffset * in_cstep + ((size_t)doffset * in_h + hoffset) * in_w + woffset;
+            const unsigned channel_size = out_w * out_h * out_d;
+            if (dims == 1 || (dims == 2 && (out_w == in_w || out_h == 1)))
+            {
+                const cudaError_t err = cudaMemcpyAsync(dst, src, channel_size * sizeof(T), cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                if (err != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpyAsync failed  %s", cudaGetErrorString(err));
+                    return -1;
+                }
+                return 0;
+            }
 
-    size_t remainder = index;
-    const int x = (int)(remainder % out_w);
-    remainder /= out_w;
-    const int y = (int)(remainder % out_h);
-    const int q = (int)(remainder / out_h);
+            // Reserve the pitched copy for wide rows. A warp can copy several narrow rows.
+            if (dims == 2 && out_w > 128)
+            {
+                const size_t pitch = out_w * sizeof(T);
+                const cudaError_t err = cudaMemcpy2DAsync(dst, pitch, src, in_w * sizeof(T), pitch, out_h,
+                                                          cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                if (err != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpy2DAsync failed  %s", cudaGetErrorString(err));
+                    return -1;
+                }
+                return 0;
+            }
 
-    const size_t src_index = ((size_t)coffset + q) * in_cstep + (size_t)(hoffset + y) * in_w + woffset + x;
-    output_blob[index + (size_t)q * (out_cstep - (size_t)out_w * out_h)] = input_blob[src_index];
-}
+            // Include the effective source offset and both channel strides for views.
+            uintptr_t alignment = (uintptr_t)src | (uintptr_t)dst | ((in_cstep | out_cstep) * sizeof(T));
+            if (out_w == in_w)
+            {
+                const bool skip_rows = out_h != in_h && out_d > 1;
+                const unsigned planes = skip_rows ? out_d : 1;
+                const unsigned in_plane = skip_rows ? in_w * in_h : 0;
+                unsigned count = skip_rows ? out_w * out_h : channel_size;
+                unsigned channels = out_c;
 
-template<typename T>
-__global__ void crop_4d_flat_kernel(const T* __restrict__ input_blob,
-                                    T* __restrict__ output_blob,
-                                    int in_w,
-                                    int in_h,
-                                    size_t in_cstep,
-                                    int out_w,
-                                    int out_h,
-                                    int out_d,
-                                    size_t out_cstep,
-                                    int woffset,
-                                    int hoffset,
-                                    int doffset,
-                                    int coffset,
-                                    size_t total)
-{
-    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= total)
-        return;
+                // Merge adjacent runs without copying gaps from a parent view.
+                if (!skip_rows && in_cstep == channel_size && out_cstep == channel_size)
+                {
+                    count = out_c * channel_size;
+                    channels = 1;
+                }
+                if (skip_rows)
+                    alignment |= (in_plane | count) * sizeof(T);
 
-    size_t remainder = index;
-    const int x = (int)(remainder % out_w);
-    remainder /= out_w;
-    const int y = (int)(remainder % out_h);
-    remainder /= out_h;
-    const int z = (int)(remainder % out_d);
-    const int q = (int)(remainder / out_d);
+                if (planes <= 65535 && channels <= 65535)
+                {
+                    if ((alignment & 15) == 0)
+                        return copy_runs<T, uint4>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
+                    if ((alignment & 7) == 0)
+                        return copy_runs<T, uint2>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
+                    return copy_runs<T, T>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
+                }
+            }
 
-    const size_t src_index = ((size_t)coffset + q) * in_cstep
-                             + (size_t)(doffset + z) * in_h * in_w
-                             + (size_t)(hoffset + y) * in_w
-                             + woffset + x;
-    const size_t dst_index = (size_t)q * out_cstep
-                             + (size_t)z * out_h * out_w
-                             + (size_t)y * out_w
-                             + x;
-    output_blob[dst_index] = input_blob[src_index];
-}
+            if ((size_t)out_c * out_d <= 65535 && out_h <= 65535 * 8)
+            {
+                alignment |= (in_w | out_w) * sizeof(T);
+                if ((alignment & 15) == 0)
+                    return copy_rows<uint4>(src, dst, input_blob, output_blob);
+                if ((alignment & 7) == 0)
+                    return copy_rows<uint2>(src, dst, input_blob, output_blob);
+                if (sizeof(T) < 4 && (alignment & 3) == 0)
+                    return copy_rows<unsigned>(src, dst, input_blob, output_blob);
+                return copy_rows<T>(src, dst, input_blob, output_blob);
+            }
 
-template<typename T, typename V>
-int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset)
-{
-    const int dims = input_blob.dims;
-    const int in_w = input_blob.w;
-    const int in_h = input_blob.h;
-    const int out_w = output_blob.w;
-    const int out_h = output_blob.h;
-    const int out_d = output_blob.d;
-    const int out_c = output_blob.c;
+            const unsigned total = channel_size * out_c;
+            const unsigned threads_per_block = 256;
+            const unsigned blocks_per_grid = (total - 1) / threads_per_block + 1;
+            crop_flat_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                src, dst, in_w, in_h, in_cstep, out_w, out_h, out_d, out_cstep, channel_size, total);
+            return check_crop_launch();
+        }
 
-    const T* src = static_cast<const T*>(input_blob.gpu_data);
-    T* dst = static_cast<T*>(output_blob.gpu_data);
-    if (!src || !dst)
+    } // namespace
+
+    int crop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset)
     {
-        NCNN_LOGE("  *  CUDA Crop forward failed  missing device data");
-        return -1;
+        if (input_blob.elemsize == 2u)
+            return copy_crop<unsigned short>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
+        if (input_blob.elemsize == 1u)
+            return copy_crop<unsigned char>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
+        return copy_crop<unsigned>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
     }
-
-    const dim3 block(32, 8);
-    const size_t planes = (size_t)out_c * out_d;
-    const bool tiled = planes <= 65535 && (unsigned int)out_h <= 65535 * block.y;
-    const bool aligned_rows = out_w % 4 == 0 && woffset % 4 == 0 && in_w % 4 == 0;
-
-    if (dims == 1)
-    {
-        const cudaError_t err = cudaMemcpyAsync(dst, src + woffset, (size_t)out_w * sizeof(T), cudaMemcpyDeviceToDevice, 0);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpyAsync failed: %s", cudaGetErrorString(err));
-            return -1;
-        }
-    }
-    else if (dims == 2)
-    {
-        cudaError_t err;
-        if (woffset == 0 && out_w == in_w)
-        {
-            err = cudaMemcpyAsync(dst, src + (size_t)hoffset * in_w, (size_t)out_w * out_h * sizeof(T), cudaMemcpyDeviceToDevice, 0);
-        }
-        else
-        {
-            err = cudaMemcpy2DAsync(dst, (size_t)out_w * sizeof(T),
-                                    src + (size_t)hoffset * in_w + woffset, (size_t)in_w * sizeof(T),
-                                    (size_t)out_w * sizeof(T), out_h,
-                                    cudaMemcpyDeviceToDevice, 0);
-        }
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA Crop forward failed  CUDA 2D copy failed: %s", cudaGetErrorString(err));
-            return -1;
-        }
-    }
-    else if (out_w == in_w && out_h == in_h && out_d == input_blob.d && input_blob.cstep == output_blob.cstep)
-    {
-        // Copy complete channels together, including any padding between them.
-        const unsigned int count = (unsigned int)((size_t)(out_c - 1) * output_blob.cstep + (size_t)out_w * out_h * out_d);
-        const T* first = src + (size_t)coffset * input_blob.cstep;
-        const unsigned int threads = 128;
-        if (count % 4 == 0 && ((uintptr_t)first | (uintptr_t)dst) % sizeof(V) == 0)
-        {
-            const unsigned int vectors = count / 4;
-            crop_contiguous_kernel<<<(vectors + threads - 1) / threads, threads>>>(
-                reinterpret_cast<const V*>(first), reinterpret_cast<V*>(dst), vectors);
-        }
-        else
-        {
-            crop_contiguous_kernel<<<(count + threads - 1) / threads, threads>>>(first, dst, count);
-        }
-    }
-    else if (out_w == in_w && out_c <= 65535)
-    {
-        const int plane_size = out_w * out_h;
-        const int channel_size = plane_size * out_d;
-        const T* first = src + (size_t)coffset * input_blob.cstep
-                             + ((size_t)doffset * in_h + hoffset) * in_w;
-        const unsigned int threads = 128;
-        const dim3 grid(((unsigned int)channel_size + threads - 1) / threads, out_c);
-        crop_channel_rows_kernel<<<grid, threads>>>(first, dst, input_blob.cstep, output_blob.cstep,
-                                                    plane_size, (in_h - out_h) * in_w, channel_size);
-    }
-    else if (dims == 3)
-    {
-        if (tiled && aligned_rows)
-        {
-            const int out_w_vectors = out_w / 4;
-            const dim3 grid((out_w_vectors + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, out_c);
-            crop_3d_vec4_kernel<T, V><<<grid, block>>>(src, dst, in_w, out_h, input_blob.cstep, out_w_vectors,
-                                                  output_blob.cstep, woffset, hoffset, coffset);
-        }
-        else if (tiled)
-        {
-            const dim3 grid((out_w + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, out_c);
-            crop_3d_kernel<<<grid, block>>>(src, dst, in_w, in_h, input_blob.cstep, out_w, out_h, output_blob.cstep,
-                                            woffset, hoffset, coffset);
-        }
-        else
-        {
-            const size_t total = (size_t)out_w * out_h * out_c;
-            const int threads = 256;
-            const int blocks = (int)((total + threads - 1) / threads);
-            crop_3d_flat_kernel<<<blocks, threads>>>(src, dst, in_w, in_h, input_blob.cstep, out_w, out_h,
-                                                      output_blob.cstep, woffset, hoffset, coffset, total);
-        }
-    }
-    else if (dims == 4)
-    {
-        if (tiled && aligned_rows)
-        {
-            const int out_w_vectors = out_w / 4;
-            const dim3 grid((out_w_vectors + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, (int)planes);
-            crop_4d_vec4_kernel<T, V><<<grid, block>>>(src, dst, in_w, in_h, input_blob.cstep, out_w_vectors, out_h, out_d,
-                                                  output_blob.cstep, woffset, hoffset, doffset, coffset);
-        }
-        else if (tiled)
-        {
-            const dim3 grid((out_w + block.x - 1) / block.x, (out_h + block.y - 1) / block.y, (int)planes);
-            crop_4d_kernel<<<grid, block>>>(src, dst, in_w, in_h, input_blob.cstep, out_w, out_h, out_d, out_c, output_blob.cstep,
-                                            woffset, hoffset, doffset, coffset);
-        }
-        else
-        {
-            const size_t total = (size_t)out_w * out_h * out_d * out_c;
-            const int threads = 256;
-            const int blocks = (int)((total + threads - 1) / threads);
-            crop_4d_flat_kernel<<<blocks, threads>>>(src, dst, in_w, in_h, input_blob.cstep, out_w, out_h, out_d,
-                                                      output_blob.cstep, woffset, hoffset, doffset, coffset, total);
-        }
-    }
-    else
-    {
-        NCNN_LOGE("  *  CUDA Crop forward failed  unsupported input dimensions");
-        return -1;
-    }
-
-    const cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess)
-    {
-        NCNN_LOGE("  *  CUDA Crop forward failed  CUDA kernel launch failed: %s", cudaGetErrorString(err));
-        return -1;
-    }
-
-    return 0;
-}
-
-} // namespace
-
-int crop_cuda(const CudaMat& input, CudaMat& output, int left, int top, int front, int channel)
-{
-    if (input.elemsize == 2u)
-        return copy_crop<unsigned short, ushort4>(input, output, left, top, front, channel);
-    if (input.elemsize == 1u)
-        return copy_crop<unsigned char, uchar4>(input, output, left, top, front, channel);
-    return copy_crop<float, float4>(input, output, left, top, front, channel);
-}
 
 } // namespace ncnn
 
