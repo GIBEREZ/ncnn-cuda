@@ -177,6 +177,50 @@ namespace ncnn {
             static_cast<T*>(output)[i * N + j] = alpha * sum;
     }
 
+    // For one query, parallelize the reduction over the contiguous rows of
+    // A and B. This keeps each block working on a single output column.
+    template<typename T>
+    static __global__ void gemm_matvec_bias_kernel(const ushort4* A, const ushort4* B, const float* C,
+                                                   void* output, bool fp32_output, int vectors)
+    {
+        const int j = blockIdx.x;
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const ushort4* row = B + (size_t)j * vectors;
+        float sum = 0.f;
+        for (int k = tid; k < vectors; k += blockDim.x)
+        {
+            const ushort4 a = A[k];
+            const ushort4 b = row[k];
+            sum += (float)T{a.x} * (float)T{b.x};
+            sum += (float)T{a.y} * (float)T{b.y};
+            sum += (float)T{a.z} * (float)T{b.z};
+            sum += (float)T{a.w} * (float)T{b.w};
+        }
+        for (int offset = 16; offset; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+
+        // A single warp covers short rows. For longer rows, combine four
+        // warp sums and apply the column bias once before output rounding.
+        if (blockDim.x == 128)
+        {
+            __shared__ float partial[4];
+            if (lane == 0)
+                partial[tid / 32] = sum;
+            __syncthreads();
+            if (tid == 0)
+                sum = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+        }
+        if (tid == 0)
+        {
+            const float value = sum + C[j];
+            if (fp32_output)
+                static_cast<float*>(output)[j] = value;
+            else
+                static_cast<T*>(output)[j] = value;
+        }
+    }
+
     static __global__ void gemm_small_kernel(const float* A, const float* B, const float* C, float* output,
                                           int total, int width, int N, int K, int a_row, int a_inner,
                                           int b_col, int b_inner, int out_stride, bool trans_output,
@@ -2042,12 +2086,28 @@ namespace ncnn {
         if (broadcast_type_C == 4 && C.elemsize == 4u && alpha == 1.f && beta == 1.f
             && !transA && transB && !trans_output && A.dims == 2 && B.dims == 2 && output.dims == 2
             && A.w == K && B.w == K && output.w == N && A.elemsize == B.elemsize
-            && (A.elemsize == 4u || opt.use_fp16_storage || opt.use_bf16_storage)
-            && M >= 16 && N >= 16 && K >= 8 && (size_t)M * N * K >= 512 * 1024)
+            && (A.elemsize == 4u || opt.use_fp16_storage || opt.use_bf16_storage))
         {
-            const int ret = gemm_column_bias(A, B, C, output, M, N, K, opt);
-            if (ret != 1)
-                return ret;
+            // K preserves ushort4 alignment between rows. A or B may be a view.
+            // Shorter dots leave more than a quarter of the warp idle.
+            if (M == 1 && A.elemsize == 2u && K >= 96 && K % 4 == 0
+                && ((uintptr_t)A.gpu_data | (uintptr_t)B.gpu_data) % 8 == 0)
+            {
+                const int threads_per_block = K <= 128 ? 32 : 128;
+                const int blocks_per_grid = N;
+                auto kernel = opt.use_bf16_storage ? gemm_matvec_bias_kernel<GemmStorage16<true>> : gemm_matvec_bias_kernel<GemmStorage16<false>>;
+                kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                    static_cast<const ushort4*>(A.gpu_data), static_cast<const ushort4*>(B.gpu_data),
+                    static_cast<const float*>(C.gpu_data), output.gpu_data, output.elemsize == 4u, K / 4);
+                gemm_algorithm = "matvec_bias";
+                return gemm_cuda_check(cudaGetLastError(), "launch 16-bit biased matrix-vector product");
+            }
+            if (M >= 16 && N >= 16 && K >= 8 && (size_t)M * N * K >= 512 * 1024)
+            {
+                const int ret = gemm_column_bias(A, B, C, output, M, N, K, opt);
+                if (ret != 1)
+                    return ret;
+            }
         }
 
         if (A.elemsize != 2u && B.elemsize != 2u && C.elemsize != 2u)
