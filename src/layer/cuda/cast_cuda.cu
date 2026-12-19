@@ -6,51 +6,112 @@
 #if NCNN_CUDA
 
 #include <cuda_fp16.h>
+#include <stdint.h>
+#include <type_traits>
 
 namespace ncnn {
 
+    template<int type>
+    using CastScalar = std::conditional_t<type == 1, float, std::conditional_t<type == 3, signed char, unsigned short> >;
+
+    template<int type>
+    using CastVector = std::conditional_t<type == 1, float4, std::conditional_t<type == 3, char4, ushort4> >;
+
     template<int from, int to>
-    __global__ static void cast_kernel(const void* input, void* output, int count, int channel_size, size_t input_cstep, size_t output_cstep)
+    __device__ static __forceinline__ CastScalar<to> cast_value(CastScalar<from> value)
+    {
+        if constexpr (from == 2)
+            return __half2float(__ushort_as_half(value));
+        else if constexpr (from == 3)
+            return (float)value;
+        else if constexpr (from == 4)
+            return __uint_as_float((unsigned int)value << 16);
+        else if constexpr (to == 2)
+        {
+            // NCNN rounds halfway cases away from zero and flushes values
+            // below the smallest normal half to signed zero.
+            const unsigned int bits = __float_as_uint(value);
+            const unsigned int magnitude = bits & 0x7fffffffu;
+            const unsigned int sign = (bits >> 16) & 0x8000u;
+            if (magnitude < 0x38800000u)
+                return (unsigned short)sign;
+            if (magnitude >= 0x47800000u)
+                return (unsigned short)(sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u));
+            return (unsigned short)(sign | ((magnitude - (112u << 23) + 0x1000u) >> 13));
+        }
+        else if constexpr (to == 3)
+            return (signed char)__float2int_rz(value);
+        else
+            return (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16);
+    }
+
+    template<int from, int to>
+    __global__ static void cast_kernel(const CastScalar<from>* __restrict__ input, CastScalar<to>* __restrict__ output,
+                                       int channel_size, size_t input_cstep, size_t output_cstep)
+    {
+        const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+        if (i >= channel_size)
+            return;
+
+        input += blockIdx.y * input_cstep;
+        output += blockIdx.y * output_cstep;
+        if (i <= channel_size - 4)
+        {
+            const CastVector<from> x = *reinterpret_cast<const CastVector<from>*>(input + i);
+            const CastVector<to> y = {cast_value<from, to>(x.x), cast_value<from, to>(x.y),
+                                      cast_value<from, to>(x.z), cast_value<from, to>(x.w)};
+            *reinterpret_cast<CastVector<to>*>(output + i) = y;
+        }
+        else
+        {
+            // Neither tensor's channel padding is part of the conversion.
+            for (int j = i; j < channel_size; ++j)
+                output[j] = cast_value<from, to>(input[j]);
+        }
+    }
+
+    template<int from, int to>
+    __global__ static void cast_scalar_kernel(const CastScalar<from>* input, CastScalar<to>* output,
+                                              int count, int channel_size, size_t input_cstep, size_t output_cstep)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count)
             return;
-
-        // Element size changes can make the two channel strides different.
-        const int q = i / channel_size;
+        const int q = channel_size == 1 ? i : i / channel_size;
         const int offset = i - q * channel_size;
-        const size_t src = q * input_cstep + offset;
-        const size_t dst = q * output_cstep + offset;
-
-        float value;
-        if constexpr (from == 1)
-            value = static_cast<const float*>(input)[src];
-        else if constexpr (from == 2)
-            value = __half2float(static_cast<const half*>(input)[src]);
-        else if constexpr (from == 3)
-            value = (float)static_cast<const signed char*>(input)[src];
-        else
-            value = __uint_as_float((unsigned int)static_cast<const unsigned short*>(input)[src] << 16);
-
-        if constexpr (to == 1)
-            static_cast<float*>(output)[dst] = value;
-        else if constexpr (to == 2)
-            static_cast<half*>(output)[dst] = __float2half(value);
-        else if constexpr (to == 3)
-            static_cast<signed char*>(output)[dst] = (signed char)__float2int_rz(value);
-        else
-            static_cast<unsigned short*>(output)[dst] = (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16);
+        output[q * output_cstep + offset] = cast_value<from, to>(input[q * input_cstep + offset]);
     }
 
     template<int from, int to>
     static void launch_cast(const CudaMat& input_blob, CudaMat& output_blob)
     {
-        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
-        const int count = channel_size * input_blob.c;
-        const int threads_per_block = 256;
-        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-        cast_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
-            input_blob.gpu_data, output_blob.gpu_data, count, channel_size, input_blob.cstep, output_blob.cstep);
+        const CastScalar<from>* input = static_cast<const CastScalar<from>*>(input_blob.gpu_data);
+        CastScalar<to>* output = static_cast<CastScalar<to>*>(output_blob.gpu_data);
+        const int plane = input_blob.w * input_blob.h * input_blob.d;
+        const int count = plane * input_blob.c;
+        const bool dense = input_blob.c == 1 || (input_blob.cstep == (size_t)plane && output_blob.cstep == (size_t)plane);
+        const int channels = dense ? 1 : input_blob.c;
+        const int channel_size = dense ? count : plane;
+        // Owned allocations are aligned. A borrowed view may start at an
+        // arbitrary scalar, and a nonstandard stride can misalign later channels.
+        const bool aligned = (input_blob.refcount || (uintptr_t)input % alignof(CastVector<from>) == 0)
+                             && (output_blob.refcount || (uintptr_t)output % alignof(CastVector<to>) == 0)
+                             && (dense || ((input_blob.cstep | output_blob.cstep) & 3) == 0);
+        const int threads_per_block = 128;
+        if (aligned && channels <= 65535 && (dense || channel_size >= 64))
+        {
+            // Flatten contiguous tensors. Otherwise select the channel with
+            // grid.y so vector threads do not need a variable integer divide.
+            const dim3 blocks_per_grid(1 + (channel_size - 1) / (4 * threads_per_block), channels);
+            cast_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+                input, output, channel_size, input_blob.cstep, output_blob.cstep);
+        }
+        else
+        {
+            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+            cast_scalar_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+                input, output, count, channel_size, input_blob.cstep, output_blob.cstep);
+        }
     }
 
     int cast_cuda(const CudaMat& input_blob, CudaMat& output_blob, int type_from, int type_to)

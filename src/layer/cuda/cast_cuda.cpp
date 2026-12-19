@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include <stdint.h>
+
 namespace ncnn {
 
     Cast_cuda::Cast_cuda()
@@ -25,6 +27,24 @@ namespace ncnn {
         support_int8_storage = support_cuda && (type_from == 3 || type_to == 3);
 
         return 0;
+    }
+
+    static bool cast_reusable_output(const CudaMat& input, const CudaMat& output, size_t elemsize, CudaAllocator* allocator)
+    {
+        // CudaMat::create always releases its old storage. Keep only an
+        // independently owned output with the same layout and allocator.
+        if (!output.gpu_data || output.dims != input.dims || output.w != input.w || output.h != input.h
+            || output.d != input.d || output.c != input.c || output.elemsize != elemsize || output.allocator != allocator
+            || !output.refcount || NCNN_XADD(output.refcount, 0) != 1)
+            return false;
+
+        const size_t stride = alignSize((size_t)input.w * input.h * input.d * elemsize, 16);
+        if (output.cstep != stride / elemsize || output.alloc_bytes < stride * input.c)
+            return false;
+
+        const uintptr_t src = (uintptr_t)input.gpu_data;
+        const uintptr_t dst = (uintptr_t)output.gpu_data;
+        return src <= dst ? dst - src >= input.alloc_bytes : src - dst >= output.alloc_bytes;
     }
 
     int Cast_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
@@ -50,31 +70,39 @@ namespace ncnn {
         else
         {
             const size_t elemsize = element_sizes[type_to];
-            if (input_blob.dims == 1)
-                output_blob.create(input_blob.w, elemsize, opt.blob_cudaallocator);
-            else if (input_blob.dims == 2)
-                output_blob.create(input_blob.w, input_blob.h, elemsize, opt.blob_cudaallocator);
-            else if (input_blob.dims == 3)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.c, elemsize, opt.blob_cudaallocator);
-            else if (input_blob.dims == 4)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, elemsize, opt.blob_cudaallocator);
-            else
+            const bool reuse = cast_reusable_output(input_blob, output_blob, elemsize, opt.blob_cudaallocator);
+            CudaMat allocated;
+            CudaMat& output = reuse ? output_blob : allocated;
+            if (!reuse)
             {
-                NCNN_LOGE("  *  CUDA Cast forward failed  unsupported rank %d", input_blob.dims);
-                return -1;
+                if (input_blob.dims == 1)
+                    output.create(input_blob.w, elemsize, opt.blob_cudaallocator);
+                else if (input_blob.dims == 2)
+                    output.create(input_blob.w, input_blob.h, elemsize, opt.blob_cudaallocator);
+                else if (input_blob.dims == 3)
+                    output.create(input_blob.w, input_blob.h, input_blob.c, elemsize, opt.blob_cudaallocator);
+                else if (input_blob.dims == 4)
+                    output.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, elemsize, opt.blob_cudaallocator);
+                else
+                {
+                    NCNN_LOGE("  *  CUDA Cast forward failed  unsupported rank %d", input_blob.dims);
+                    return -1;
+                }
+                if (output.empty() || !output.gpu_data)
+                {
+                    NCNN_LOGE("  *  CUDA Cast forward failed  output allocation failed");
+                    return -100;
+                }
             }
-        }
-        if (output_blob.empty() || !output_blob.gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA Cast forward failed  output allocation failed");
-            return -100;
-        }
 
-        const int ret = type_from == type_to ? 0 : cast_cuda(input_blob, output_blob, type_from, type_to);
-        if (ret != 0)
-        {
-            NCNN_LOGE("  *  CUDA Cast forward failed  cast_cuda returned %d", ret);
-            return ret;
+            const int ret = cast_cuda(input_blob, output, type_from, type_to);
+            if (ret != 0)
+            {
+                NCNN_LOGE("  *  CUDA Cast forward failed  cast_cuda returned %d", ret);
+                return ret;
+            }
+            if (!reuse)
+                output_blob = output;
         }
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Cast forward done");
