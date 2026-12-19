@@ -124,16 +124,15 @@ namespace ncnn {
             return __half_as_ushort(__float2half_rn(result));
     }
 
-    template<bool bf16, bool half_math, bool broadcast_row = false, typename Vec>
+    template<bool bf16, bool half_math, typename Vec>
     static __global__ void binaryop_vector_kernel(const Vec* a, const Vec* b, Vec* out, float scalar, int op_type, int count)
     {
-        const int col = blockIdx.x * blockDim.x + threadIdx.x;
-        if (col >= count)
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
             return;
 
-        const int i = broadcast_row ? blockIdx.y * count + col : col;
         const Vec x = a[i];
-        const Vec y = b ? b[col] : Vec{};
+        const Vec y = b ? b[i] : Vec{};
         Vec result;
         result.x = binaryop_apply<bf16, half_math, true>(x.x, b ? binaryop_load<bf16>(y.x) : scalar, op_type);
         result.y = binaryop_apply<bf16, half_math, true>(x.y, b ? binaryop_load<bf16>(y.y) : scalar, op_type);
@@ -142,10 +141,65 @@ namespace ncnn {
         out[i] = result;
     }
 
-    struct alignas(16) BinaryOpPack8
+    template<typename T, int lanes>
+    struct alignas(sizeof(T) * lanes) BinaryOpPack
     {
-        unsigned short v[8];
+        T v[lanes];
     };
+
+    using BinaryOpPack8 = BinaryOpPack<unsigned short, 8>;
+
+    // Each tile of the full input shares either one scalar or one vector.
+    // Flatten h and d only when the smaller operand repeats over both axes
+    // or matches both. Keep channel strides independent for expanded views.
+    static int binaryop_broadcast_width(const CudaMat& b, const BinaryOpShape& os)
+    {
+        if (os.c > 65535 || (b.c != 1 && b.c != os.c))
+            return 0;
+
+        const bool same_rows = b.h == os.h && b.d == os.d;
+        const bool one_row = b.h == 1 && b.d == 1;
+        if (b.w == 1)
+        {
+            if (one_row)
+                return os.w * os.h * os.d;
+            return same_rows && os.h * os.d <= 65535 ? os.w : 0;
+        }
+        if (b.w != os.w)
+            return 0;
+        if (same_rows && b.c == 1 && os.c > 1)
+            return os.w * os.h * os.d;
+        return one_row && os.h * os.d <= 65535 ? os.w : 0;
+    }
+
+    template<bool bf16, bool half_math, int lanes, typename T>
+    static __global__ void binaryop_broadcast_kernel(const T* a, const T* b, T* out, int op_type,
+                                                     int width, int cstep, int bstep, bool row_scalar)
+    {
+        const int x = (blockIdx.x * blockDim.x + threadIdx.x) * lanes;
+        if (x >= width)
+            return;
+
+        const int i = blockIdx.z * cstep + blockIdx.y * width + x;
+        const T* rhs = b + blockIdx.z * bstep;
+        using Pack = BinaryOpPack<T, lanes>;
+        Pack value = *reinterpret_cast<const Pack*>(a + i);
+        Pack other;
+        if (row_scalar)
+        {
+            const T v = rhs[blockIdx.y];
+            #pragma unroll
+            for (int k = 0; k < lanes; ++k)
+                other.v[k] = v;
+        }
+        else
+            other = *reinterpret_cast<const Pack*>(rhs + x);
+
+        #pragma unroll
+        for (int k = 0; k < lanes; ++k)
+            value.v[k] = binaryop_apply<bf16, half_math, true>(value.v[k], binaryop_load<bf16>(other.v[k]), op_type);
+        *reinterpret_cast<Pack*>(out + i) = value;
+    }
 
     template<bool bf16, int op_type>
     static __global__ void binaryop_vector8_kernel(const BinaryOpPack8* a, const BinaryOpPack8* b, BinaryOpPack8* out, int count)
@@ -204,7 +258,6 @@ namespace ncnn {
         const bool dense = (os.c == 1 || os.cstep == plane) && binaryop_same_layout(a, output_blob)
                            && (!b || binaryop_same_layout(*b, output_blob));
         const bool basic = op_type == BinaryOp::Operation_ADD || op_type == BinaryOp::Operation_MUL || op_type == BinaryOp::Operation_DIV;
-        const int threads_per_block = 256;
         using Vec = typename std::conditional<std::is_same<T, float>::value, float4, ushort4>::type;
         // Matching, owned channels may include a short alignment gap. Keep
         // the last vector inside the logical extent even for a shortened view.
@@ -212,8 +265,16 @@ namespace ncnn {
                             && os.cstep > plane && os.cstep - plane < 16 / (int)sizeof(T)
                             && binaryop_same_layout(a, output_blob) && binaryop_same_layout(*b, output_blob);
         const size_t extent = padded ? (size_t)(os.c - 1) * os.cstep + plane : count;
+
+        // Only ADD and MUL can swap operands to put the full tensor first.
+        const bool broadcast = basic && b && !dense && !padded;
+        const bool reverse = broadcast && (op_type == BinaryOp::Operation_ADD || op_type == BinaryOp::Operation_MUL)
+                             && binaryop_same_layout(*b, output_blob);
+        const CudaMat* rhs = reverse ? &a : b;
+        const int width = broadcast && (reverse || binaryop_same_layout(a, output_blob)) ? binaryop_broadcast_width(*rhs, os) : 0;
         if (basic && (dense || padded) && extent <= INT_MAX && extent % 4 == 0 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(Vec)) == 0)
         {
+            const int threads_per_block = 256;
             const int blocks_per_grid = ((int)extent / 4 - 1) / threads_per_block + 1;
             // Only use eight lanes for FP16 tensor addition and BF16 tensor multiplication.
             constexpr int wide_op = bf16 ? BinaryOp::Operation_MUL : BinaryOp::Operation_ADD;
@@ -228,20 +289,28 @@ namespace ncnn {
                 binaryop_vector_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
                     reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, (int)extent / 4);
         }
-        else if (op_type == BinaryOp::Operation_MUL && b && a.dims == 2 && b->dims == 2
-                 && b->h == 1 && b->w == a.w && a.h <= 65535 && a.w >= 256 && a.w % 4 == 0
-                 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(Vec)) == 0)
+        else if (width >= 64)
         {
-            // Rows of A share the same vector of per-column multipliers.
-            const int width = a.w / 4;
-            const dim3 blocks_per_grid((width + threads_per_block - 1) / threads_per_block, a.h);
-            binaryop_vector_kernel<bf16, half_math, true><<<blocks_per_grid, threads_per_block>>>(
-                reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, width);
+            const T* x = reverse ? bp : ap;
+            const T* y = reverse ? ap : bp;
+            const bool row_scalar = rhs->w == 1;
+            const int bstep = rhs->c == 1 ? 0 : (int)rhs->cstep;
+            const bool vectorize = width % 4 == 0 && (os.c == 1 || os.cstep % 4 == 0)
+                                   && ((uintptr_t)x | (uintptr_t)out) % alignof(Vec) == 0
+                                   && (row_scalar || (bstep % 4 == 0 && (uintptr_t)y % alignof(Vec) == 0));
+            const int cols = vectorize ? width / 4 : width;
+            const int threads_per_block = cols <= 32 ? 32 : cols <= 64 ? 64 : 128;
+            const dim3 blocks_per_grid((cols - 1) / threads_per_block + 1, plane / width, os.c);
+            if (vectorize)
+                binaryop_broadcast_kernel<bf16, half_math, 4><<<blocks_per_grid, threads_per_block>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
+            else
+                binaryop_broadcast_kernel<bf16, half_math, 1><<<blocks_per_grid, threads_per_block>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
         }
         else
         {
             const BinaryOpShape as = binaryop_shape(a);
             const BinaryOpShape bs = b ? binaryop_shape(*b) : BinaryOpShape{};
+            const int threads_per_block = 256;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
             if (basic)
                 binaryop_kernel<bf16, half_math, true><<<blocks_per_grid, threads_per_block>>>(ap, bp, out, scalar, op_type, as, bs, os, dense, count);
