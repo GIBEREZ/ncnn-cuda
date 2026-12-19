@@ -86,6 +86,97 @@ static __device__ __forceinline__ float convolution_cuda_activation(float v, int
     return v;
 }
 
+// A 64-position by 32-filter tile keeps the complete projection in registers.
+// Each half warp owns four filters, with a float4 of adjacent pixels per lane.
+// Alternate shared tiles so the next load needs no separate reuse barrier.
+static __global__ void convolution_pointwise_tiled_kernel(
+    const float* __restrict__ input, const float* __restrict__ weights, const float* bias, float* output,
+    int spatial, int inch, int outch, int in_cstep, int out_cstep, int activation, float param0, float param1)
+{
+    __shared__ float4 pixels[2][16][16];
+    __shared__ __align__(16) float filters[2][32][16];
+
+    const int x = threadIdx.x;
+    const int y = threadIdx.y;
+    const int tid = y * 16 + x;
+    const int pos = blockIdx.x * 64 + x * 4;
+    const int oc0 = blockIdx.y * 32;
+    const int filter = oc0 + tid / 4;
+    float4 sums[4] = {};
+
+    for (int k = 0; k < inch; k += 16)
+    {
+        const int slot = (k / 16) & 1;
+        float4 w = {};
+        if (filter < outch)
+            w = reinterpret_cast<const float4*>(weights + filter * inch + k)[tid % 4];
+        reinterpret_cast<float4*>(filters[slot][tid / 4])[tid % 4] = w;
+#pragma unroll
+        for (int s = 0; s < 2; s++)
+        {
+            const int i = y + s * 8;
+            float4 v = {};
+            if (pos < spatial)
+            {
+                const float* p = input + (size_t)(k + i) * in_cstep + pos;
+                if (pos + 3 < spatial)
+                    v = *reinterpret_cast<const float4*>(p);
+                else
+                {
+                    v.x = p[0];
+                    if (pos + 1 < spatial) v.y = p[1];
+                    if (pos + 2 < spatial) v.z = p[2];
+                }
+            }
+            pixels[slot][i][x] = v;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+        {
+            const float4 v = pixels[slot][i][x];
+#pragma unroll
+            for (int f = 0; f < 4; f++)
+            {
+                const float a = filters[slot][y + f * 8][i];
+                sums[f].x = fmaf(a, v.x, sums[f].x);
+                sums[f].y = fmaf(a, v.y, sums[f].y);
+                sums[f].z = fmaf(a, v.z, sums[f].z);
+                sums[f].w = fmaf(a, v.w, sums[f].w);
+            }
+        }
+    }
+
+    if (pos >= spatial)
+        return;
+#pragma unroll
+    for (int f = 0; f < 4; f++)
+    {
+        const int oc = oc0 + y + f * 8;
+        if (oc >= outch)
+            continue;
+        const float b = bias ? bias[oc] : 0.f;
+        float4 v = make_float4(sums[f].x + b, sums[f].y + b, sums[f].z + b, sums[f].w + b);
+        if (activation)
+        {
+            v.x = convolution_cuda_activation(v.x, activation, param0, param1);
+            v.y = convolution_cuda_activation(v.y, activation, param0, param1);
+            v.z = convolution_cuda_activation(v.z, activation, param0, param1);
+            v.w = convolution_cuda_activation(v.w, activation, param0, param1);
+        }
+        float* out = output + (size_t)oc * out_cstep + pos;
+        if (pos + 3 < spatial)
+            *reinterpret_cast<float4*>(out) = v;
+        else
+        {
+            out[0] = v.x;
+            if (pos + 1 < spatial) out[1] = v.y;
+            if (pos + 2 < spatial) out[2] = v.z;
+        }
+    }
+}
+
 // Each block computes 16 channels at 32 output positions. Reuse the input
 // and weight tiles across channels and positions, then finish bias and
 // activation before writing the output (including strided projections).
@@ -1766,6 +1857,20 @@ int Convolution_cuda::convolution_cuda(
     }
 
     const bool im2col_bias = use_im2col3x3 && bias_term && activation_type == 0 && batch == 1;
+
+    // Fuse the epilogue on short, dense projections. Whole K tiles align
+    // every filter row for float4 loads. Keep the small and strided paths below.
+    if (input_blob.dims == 3 && input_blob.refcount && is_1x1s1d1 && no_padding && K % 16 == 0 && K <= 128 &&
+        M >= 32 && M <= 512 && (int64_t)M * N >= 64 * 1024)
+    {
+        const dim3 threads_per_block(16, 8);
+        const dim3 blocks_per_grid((N - 1) / 64 + 1, (M - 1) / 32 + 1);
+        convolution_pointwise_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
+            bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
+            N, inch, M, in_cstep, out_cstep, activation_type, param0, param1);
+        return convolution_check_launch();
+    }
 
     // Small pointwise convolutions can finish the projection and activation in one launch.
     if (input_blob.dims == 3 && kernel_w == 1 && kernel_h == 1 && no_padding && M <= 512 && K <= 512 && (int64_t)M * N * K <= 32 * 1024 * 1024)
