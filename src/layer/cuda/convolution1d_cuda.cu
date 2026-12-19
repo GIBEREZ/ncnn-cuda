@@ -139,10 +139,91 @@ __global__ void convolution1d_bias_activation_kernel(
     output[index] = convolution1d_activation(v, activation_type, param0, param1);
 }
 
+struct Convolution1DWindow
+{
+    int inw;
+    int outw;
+    int inch;
+    int outch;
+    int weight_stride;
+    int pad_left;
+    float pad_value;
+    int activation_type;
+    float param0;
+    float param1;
+};
+
+// A warp covers 32 output positions and eight filters. Its lanes reuse
+// overlapping input windows for four neighboring positions and two filters.
+// Divide the input channels among warps so that even short rows expose
+// enough parallelism, then reduce in FP32 before applying the epilogue.
+template<int Kernel, int Stride, typename T>
+static __global__ void convolution1d_window_kernel(
+    const T* __restrict__ input, const float* __restrict__ weights, const float* bias, T* output,
+    Convolution1DWindow g)
+{
+    constexpr int span = 3 * Stride + Kernel;
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int x0 = blockIdx.x * 32;
+    const int oc0 = blockIdx.y * 8;
+    const int start = (x0 + (lane % 8) * 4) * Stride - g.pad_left;
+    const int oc = oc0 + lane / 8;
+    float sum[2][4] = {};
+
+#pragma unroll 2
+    for (int q = warp; q < g.inch; q += 8)
+    {
+        float window[span];
+#pragma unroll
+        for (int i = 0; i < span; i++)
+        {
+            const int x = start + i;
+            window[i] = (unsigned)x < (unsigned)g.inw ? (float)input[q * g.inw + x] : g.pad_value;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+        {
+            const int p = oc + j * 4;
+            if (p < g.outch)
+            {
+#pragma unroll
+                for (int k = 0; k < Kernel; k++)
+                {
+                    const float w = weights[p * g.weight_stride + q * Kernel + k];
+#pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        sum[j][r] = fmaf(window[r * Stride + k], w, sum[j][r]);
+                }
+            }
+        }
+    }
+
+    // Consecutive float4 stores put the partial results in [warp][channel][x] order.
+    __shared__ __align__(16) float partial[8][8][32];
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+    {
+        float* dst = &partial[warp][j * 4 + lane / 8][lane % 8 * 4];
+        *reinterpret_cast<float4*>(dst) = make_float4(sum[j][0], sum[j][1], sum[j][2], sum[j][3]);
+    }
+    __syncthreads();
+
+    const int p = oc0 + warp;
+    const int x = x0 + lane;
+    if (p >= g.outch || x >= g.outw)
+        return;
+    float value = bias ? bias[p] : 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++)
+        value += partial[i][warp][lane];
+    output[p * g.outw + x] = convolution1d_activation(value, g.activation_type, g.param0, g.param1);
+}
+
 // A dynamic 3-D filter has padding between output channels. Accumulate
 // directly from its native storage without flattening the padding.
-template<typename T>
-__global__ void convolution1d_dynamic_kernel(const T* input, const T* weights, const T* bias, T* output,
+template<typename T, typename W>
+__global__ void convolution1d_direct_kernel(const T* input, const W* weights, const W* bias, T* output,
                                              int total, int inw, int outw, int inch, size_t weight_stride,
                                              int kernel_w, int stride_w, int dilation_w, int pad_left, float pad_value,
                                              int activation_type, float param0, float param1)
@@ -152,7 +233,7 @@ __global__ void convolution1d_dynamic_kernel(const T* input, const T* weights, c
         return;
     const int oc = index / outw;
     const int start = (int)(index % outw) * stride_w - pad_left;
-    const T* filter = weights + (size_t)oc * weight_stride;
+    const W* filter = weights + (size_t)oc * weight_stride;
     float sum = bias ? (float)bias[oc] : 0.f;
     for (int q = 0; q < inch; q++)
     {
@@ -260,19 +341,61 @@ int Convolution1D_cuda::convolution1d_typed(
         param1 = activation_params[1];
 
     const int total = outw * output_channels;
-    if (weight_blob.elemsize == 2u)
+    const int weight_ld = weight_blob.dims == 3 ? (int)weight_blob.cstep : K;
+    if (weight_blob.elemsize == 2u || (size_t)total * K <= 131072)
     {
         const int threads_per_block = 256;
         const int blocks_per_grid = (total - 1) / threads_per_block + 1;
-        convolution1d_dynamic_kernel<<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const T*>(input_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
-            bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
-            total, inw, outw, inch, weight_blob.cstep, kernel_size, stride_w, dilation_w, effective_pad_left,
-            pad_value, activation_type, param0, param1);
+        if (weight_blob.elemsize == 2u)
+            convolution1d_direct_kernel<<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
+                bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
+                total, inw, outw, inch, weight_ld, kernel_size, stride_w, dilation_w, effective_pad_left,
+                pad_value, activation_type, param0, param1);
+        else
+            convolution1d_direct_kernel<<<blocks_per_grid, threads_per_block>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
+                bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
+                total, inw, outw, inch, weight_ld, kernel_size, stride_w, dilation_w, effective_pad_left,
+                pad_value, activation_type, param0, param1);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA Convolution1D forward failed  dynamic kernel launch failed  %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA Convolution1D forward failed  direct kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    // For compact convolutions, avoid materializing im2col and a separate
+    // FP32 product. Leave long reductions and large matrices to cuBLAS.
+    const bool unit_stride = stride_w == 1 && (kernel_size == 1 || kernel_size == 3 || kernel_size == 5);
+    const bool downsample = stride_w == 2 && (kernel_size == 3 || kernel_size == 7);
+    if (dilation_w == 1 && (unit_stride || downsample) && inch >= 8 && output_channels >= 8
+        && output_channels <= 65535 * 8 && K <= 2048 && (size_t)total * K <= 64 * 1024 * 1024)
+    {
+        const dim3 threads_per_block(32, 8);
+        const dim3 blocks_per_grid((outw + 31) / 32, (output_channels + 7) / 8);
+        const T* input = static_cast<const T*>(input_blob.gpu_data);
+        const float* weights = static_cast<const float*>(weight_blob.gpu_data);
+        const float* bias = bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0;
+        T* output = static_cast<T*>(output_blob.gpu_data);
+        const Convolution1DWindow g = {inw, outw, inch, output_channels, weight_ld, effective_pad_left, pad_value,
+                                       activation_type, param0, param1};
+        if (kernel_size == 1)
+            convolution1d_window_kernel<1, 1><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, g);
+        else if (kernel_size == 3 && stride_w == 1)
+            convolution1d_window_kernel<3, 1><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, g);
+        else if (kernel_size == 3)
+            convolution1d_window_kernel<3, 2><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, g);
+        else if (kernel_size == 5)
+            convolution1d_window_kernel<5, 1><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, g);
+        else
+            convolution1d_window_kernel<7, 2><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, g);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Convolution1D forward failed  window kernel launch failed  %s", cudaGetErrorString(err));
             return -1;
         }
         return 0;
@@ -334,7 +457,6 @@ int Convolution1D_cuda::convolution1d_typed(
     const float beta = 0.f;
     float* product = product_rows ? static_cast<float*>(workspace_blob.gpu_data) + (size_t)K * outw
                                   : static_cast<float*>(output_blob.gpu_data);
-    const int weight_ld = weight_blob.dims == 3 ? (int)weight_blob.cstep : K;
     const cublasStatus_t status = cublasSgemm(
                                        handle,
                                        CUBLAS_OP_N,
