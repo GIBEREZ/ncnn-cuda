@@ -58,10 +58,18 @@ namespace ncnn {
         }
         else
         {
+            if (&output_blob == &input_blob)
+            {
+                NCNN_LOGE("  *  CUDA Flatten forward failed  removing channel padding requires a distinct output");
+                return -1;
+            }
+
+            // A previous contiguous forward may still share its output with a live input.
             const bool reuse = output_blob.dims == 1 && output_blob.w == (int)total
                                && output_blob.elemsize == elemsize && output_blob.cstep == out_cstep
                                && output_blob.allocator == opt.blob_cudaallocator && output_blob.gpu_data
-                               && output_blob.gpu_data != input_blob.gpu_data;
+                               && output_blob.gpu_data != input_blob.gpu_data
+                               && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1;
             if (!reuse)
                 output_blob.create((int)total, elemsize, opt.blob_cudaallocator);
             if (output_blob.empty() || !output_blob.gpu_data)
