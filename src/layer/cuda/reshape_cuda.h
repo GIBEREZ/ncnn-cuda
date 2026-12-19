@@ -9,6 +9,8 @@
 #if NCNN_CUDA
 namespace ncnn {
 
+    int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob);
+
     class Reshape_cuda : public Reshape
     {
     public:
@@ -19,6 +21,9 @@ namespace ncnn {
         int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
         int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const;
+
+    private:
+        int forward_impl(const CudaMat* input_blobs, size_t input_count, CudaMat& output_blob, const Option& opt) const;
     };
 
 } // namespace ncnn

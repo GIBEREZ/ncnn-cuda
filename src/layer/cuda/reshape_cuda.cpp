@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include <limits.h>
+
 namespace ncnn {
 
     Reshape_cuda::Reshape_cuda()
@@ -37,13 +39,14 @@ namespace ncnn {
 
     int Reshape_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
-        std::vector<CudaMat> input_blobs(1);
-        input_blobs[0] = input_blob;
-        std::vector<CudaMat> output_blobs(1);
+        NCNN_LOGE("  *  Running CUDA Reshape forward  w=%d h=%d d=%d c=%d expr=%s", w, h, d, c, shape_expr.c_str());
+        const int ret = forward_impl(&input_blob, 1, output_blob, opt);
+        if (ret != 0)
+            return ret;
 
-        const int ret = forward(input_blobs, output_blobs, opt);
-        output_blob = output_blobs[0];
-        return ret;
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Reshape forward done");
+        return 0;
     }
 
     int Reshape_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
@@ -55,8 +58,20 @@ namespace ncnn {
             return -1;
         }
 
+        CudaMat& output_blob = output_blobs[0];
+        const int ret = forward_impl(&input_blobs[0], input_blobs.size(), output_blob, opt);
+        if (ret != 0)
+            return ret;
+
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  CUDA Reshape forward done");
+        return 0;
+    }
+
+    int Reshape_cuda::forward_impl(const CudaMat* input_blobs, size_t input_count, CudaMat& output_blob, const Option& opt) const
+    {
         const CudaMat& input_blob = input_blobs[0];
-        if (input_blob.empty() || !input_blob.gpu_data)
+        if (input_blob.empty() || !input_blob.gpu_data || !input_blob.elemsize)
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  empty input");
             return -100;
@@ -74,8 +89,8 @@ namespace ncnn {
 #endif
         )
         {
-            std::vector<Mat> input_shapes(input_blobs.size());
-            for (size_t i = 0; i < input_blobs.size(); i++)
+            std::vector<Mat> input_shapes(input_count);
+            for (size_t i = 0; i < input_count; i++)
                 input_shapes[i] = cuda_mat_shape(input_blobs[i]);
 
 #if NCNN_BATCH
@@ -260,20 +275,87 @@ namespace ncnn {
             return -1;
         }
 
-        CudaMat& output = output_blobs[0];
-        const int ret = reshape_cuda(input_blob, output, rank, outw, outh, outd, outc, opt);
+        const int ret = reshape_cuda(input_blob, output_blob, rank, outw, outh, outd, outc, opt);
         if (ret != 0)
-        {
-            NCNN_LOGE("  *  CUDA Reshape forward failed  %s", ret == -100 ? "output allocation failed" : "CUDA kernel launch failed");
             return ret;
-        }
-        if (output.empty() || !output.gpu_data)
+        if (output_blob.empty() || !output_blob.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  empty output");
             return -100;
         }
-        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output.w, output.h, output.d, output.c, output.dims);
-        NCNN_LOGE("  *  CUDA Reshape forward done");
+
+        return 0;
+    }
+
+    int Reshape_cuda::reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
+    {
+        const size_t elemsize = input_blob.elemsize;
+        const size_t in_plane = (size_t)input_blob.w * input_blob.h * input_blob.d;
+        const size_t in_cstep = input_blob.dims >= 3 ? input_blob.cstep : in_plane;
+        if (rank < 4)
+            outd = 1;
+        if (rank < 3)
+            outc = 1;
+        if (outw <= 0 || outh <= 0 || outd <= 0 || outc <= 0)
+        {
+            NCNN_LOGE("  *  CUDA Reshape forward failed  nonpositive output extent");
+            return -1;
+        }
+
+        const size_t out_plane = (size_t)outw * outh * outd;
+        const size_t out_cstep = alignSize(out_plane * elemsize, 16) / elemsize;
+
+        // Preserve the original aliasing cases, including reshaping within padded channels.
+        const bool contiguous = in_cstep == in_plane && (rank < 3 || out_cstep == out_plane);
+        const bool same_partition = in_plane == out_plane && in_cstep == out_cstep;
+        if (contiguous || same_partition)
+        {
+            output_blob = input_blob;
+            output_blob.dims = rank;
+            output_blob.w = outw;
+            output_blob.h = outh;
+            output_blob.d = outd;
+            output_blob.c = outc;
+            output_blob.cstep = out_cstep;
+            return 0;
+        }
+
+        // A prior result may still be referenced by another layer. Only reuse private storage.
+        const bool reuse_output = output_blob.dims == rank && output_blob.w == outw && output_blob.h == outh
+                                  && output_blob.d == outd && output_blob.c == outc && output_blob.elemsize == elemsize
+                                  && output_blob.allocator == opt.blob_cudaallocator && output_blob.gpu_data
+                                  && output_blob.gpu_data != input_blob.gpu_data
+                                  && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1
+                                  && output_blob.cstep >= out_plane && output_blob.cstep <= (size_t)INT_MAX / outc
+                                  && output_blob.alloc_bytes >= ((outc - 1) * output_blob.cstep + out_plane) * elemsize;
+
+        CudaMat allocated;
+        CudaMat& output = reuse_output ? output_blob : allocated;
+        if (!reuse_output)
+        {
+            if (rank == 1)
+                output.create(outw, elemsize, opt.blob_cudaallocator);
+            else if (rank == 2)
+                output.create(outw, outh, elemsize, opt.blob_cudaallocator);
+            else if (rank == 3)
+                output.create(outw, outh, outc, elemsize, opt.blob_cudaallocator);
+            else
+                output.create(outw, outh, outd, outc, elemsize, opt.blob_cudaallocator);
+            if (output.empty() || !output.gpu_data)
+            {
+                NCNN_LOGE("  *  CUDA Reshape forward failed  output allocation failed");
+                return -100;
+            }
+        }
+
+        const int ret = ncnn::reshape_cuda(input_blob, output);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Reshape forward failed  reshape_cuda returned %d", ret);
+            return ret;
+        }
+        if (!reuse_output)
+            output_blob = output;
         return 0;
     }
 

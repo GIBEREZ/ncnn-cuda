@@ -5,118 +5,114 @@
 
 #if NCNN_CUDA
 #include <cuda_runtime.h>
+#include <limits.h>
 
 namespace ncnn {
 
-__global__ void reshape_cstep_copy_kernel(const unsigned char* src,
-                                          unsigned char* dst,
-                                          size_t total,
-                                          size_t in_channel_size,
-                                          size_t in_cstep,
-                                          size_t out_channel_size,
-                                          size_t out_cstep,
-                                          size_t element_bytes)
+// A single padded side (or equal channel sizes) needs only a strided row copy.
+template<typename T>
+__global__ void reshape_channel_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                       size_t span, size_t in_step, size_t out_step, unsigned int channels)
 {
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t x = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= span)
+        return;
+
+    for (unsigned int q = blockIdx.y; q < channels; q += gridDim.y)
+        dst[q * out_step + x] = src[q * in_step + x];
+}
+
+// Short channels share blocks. When both sides have different channel boundaries,
+// count the gaps crossed by each logical index independently.
+template<typename T, typename Index>
+__global__ void reshape_kernel(const T* __restrict__ src, T* __restrict__ dst, Index total,
+                               Index in_plane, size_t in_gap, Index out_plane, size_t out_gap)
+{
+    const Index i = (Index)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total)
         return;
 
-    const size_t in_channel = i / in_channel_size;
-    const size_t in_offset = in_channel * in_cstep + i % in_channel_size;
-    const size_t out_channel = i / out_channel_size;
-    const size_t out_offset = out_channel * out_cstep + i % out_channel_size;
-
-    const unsigned char* srcptr = src + in_offset * element_bytes;
-    unsigned char* dstptr = dst + out_offset * element_bytes;
-    for (size_t j = 0; j < element_bytes; j++)
-        dstptr[j] = srcptr[j];
+    const size_t from = in_gap ? i + (i / in_plane) * in_gap : i;
+    const size_t to = out_gap ? i + (i / out_plane) * out_gap : i;
+    dst[to] = src[from];
 }
 
-int Reshape_cuda::reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
+template<typename T>
+static void launch_reshape(const CudaMat& input_blob, CudaMat& output_blob,
+                           size_t in_bytes, size_t in_gap_bytes, size_t out_bytes, size_t out_gap_bytes)
 {
-    const size_t total = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c;
+    const T* src = static_cast<const T*>(input_blob.gpu_data);
+    T* dst = static_cast<T*>(output_blob.gpu_data);
+    const size_t in_plane = in_bytes / sizeof(T);
+    const size_t out_plane = out_bytes / sizeof(T);
+    const size_t in_gap = in_gap_bytes / sizeof(T);
+    const size_t out_gap = out_gap_bytes / sizeof(T);
+    const size_t span = in_gap ? in_plane : out_plane;
 
-    size_t in_channel_size = total;
-    size_t in_cstep = total;
-    if (input_blob.dims >= 3)
+    if (span >= 16 && (!in_gap || !out_gap || in_plane == out_plane))
     {
-        in_channel_size = (size_t)input_blob.w * input_blob.h * input_blob.d;
-        in_cstep = input_blob.cstep;
+        const unsigned int channels = in_gap ? input_blob.c : output_blob.c;
+        const unsigned int threads_per_block = span <= 32 ? 32 : span <= 64 ? 64 : 128;
+        const dim3 blocks_per_grid((unsigned int)((span + threads_per_block - 1) / threads_per_block),
+                                   channels < 65535 ? channels : 65535);
+        reshape_channel_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, span, span + in_gap, span + out_gap, channels);
+        return;
     }
 
-    size_t out_channel_size = total;
-    if (rank >= 3)
-        out_channel_size = rank == 3 ? (size_t)outw * outh : (size_t)outw * outh * outd;
-
-    const size_t out_cstep = alignSize(out_channel_size * input_blob.elemsize, 16) / input_blob.elemsize;
-
-    const bool input_contiguous = input_blob.dims < 3 || in_cstep == in_channel_size;
-    const bool output_contiguous = rank < 3 || out_cstep == out_channel_size;
-    const bool same_partition = in_channel_size == out_channel_size && in_cstep == out_cstep;
-
-    if ((input_contiguous && output_contiguous) || same_partition)
-    {
-        output_blob = input_blob;
-        output_blob.dims = rank;
-        output_blob.w = outw;
-        output_blob.h = outh;
-        output_blob.d = rank == 4 ? outd : 1;
-        output_blob.c = rank >= 3 ? outc : 1;
-        output_blob.cstep = out_cstep;
-        return 0;
-    }
-
-    const bool reuse_output = output_blob.dims == rank
-                              && output_blob.w == outw
-                              && output_blob.h == outh
-                              && output_blob.d == (rank == 4 ? outd : 1)
-                              && output_blob.c == (rank >= 3 ? outc : 1)
-                              && output_blob.allocator == opt.blob_cudaallocator
-                              && output_blob.elemsize == input_blob.elemsize
-                              && output_blob.gpu_data != input_blob.gpu_data;
-
-    CudaMat copy_blob;
-    if (reuse_output)
-    {
-        copy_blob = output_blob;
-    }
+    const size_t total = in_plane * input_blob.c;
+    const unsigned int threads_per_block = 128;
+    const unsigned int blocks_per_grid = (unsigned int)((total + threads_per_block - 1) / threads_per_block);
+    if (total <= UINT_MAX)
+        reshape_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, (unsigned int)total, (unsigned int)in_plane, in_gap, (unsigned int)out_plane, out_gap);
     else
+        reshape_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, total, in_plane, in_gap, out_plane, out_gap);
+}
+
+int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob)
+{
+    const size_t in_plane = (size_t)input_blob.w * input_blob.h * input_blob.d;
+    const size_t out_plane = (size_t)output_blob.w * output_blob.h * output_blob.d;
+    const size_t elemsize = input_blob.elemsize;
+    if ((input_blob.c > 1 && input_blob.cstep < in_plane)
+        || input_blob.alloc_bytes < ((input_blob.c - 1) * input_blob.cstep + in_plane) * elemsize)
     {
-        if (rank == 1)
-            copy_blob.create(outw, input_blob.elemsize, opt.blob_cudaallocator);
-        if (rank == 2)
-            copy_blob.create(outw, outh, input_blob.elemsize, opt.blob_cudaallocator);
-        if (rank == 3)
-            copy_blob.create(outw, outh, outc, input_blob.elemsize, opt.blob_cudaallocator);
-        if (rank == 4)
-            copy_blob.create(outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator);
-    }
-
-    if (copy_blob.empty())
-        return -100;
-
-    const int block_size = 256;
-    const int grid_size = (int)((total + block_size - 1) / block_size);
-    reshape_cstep_copy_kernel<<<grid_size, block_size>>>(
-        static_cast<const unsigned char*>(input_blob.gpu_data),
-        static_cast<unsigned char*>(copy_blob.gpu_data),
-        total,
-        in_channel_size,
-        in_cstep,
-        out_channel_size,
-        out_cstep,
-        input_blob.elemsize);
-
-    const cudaError_t launch_error = cudaGetLastError();
-    if (launch_error != cudaSuccess)
-    {
-        NCNN_LOGE("  *  CUDA Reshape forward failed  channel copy launch failed  %s", cudaGetErrorString(launch_error));
+        NCNN_LOGE("  *  CUDA Reshape forward failed  invalid input channel stride or allocation size");
         return -1;
     }
 
-    output_blob = copy_blob;
+    const size_t in_bytes = in_plane * elemsize;
+    const size_t out_bytes = out_plane * elemsize;
+    // A reused destination may have a larger pitch than a freshly allocated tensor.
+    const size_t in_gap = input_blob.c > 1 ? (input_blob.cstep - in_plane) * elemsize : 0;
+    const size_t out_gap = output_blob.c > 1 ? (output_blob.cstep - out_plane) * elemsize : 0;
+
+    // Only group whole chunks that cannot straddle either side's channel boundary.
+    size_t alignment = in_bytes | out_bytes | in_gap | out_gap;
+    if (!input_blob.refcount)
+        alignment |= (size_t)input_blob.gpu_data;
+    if (!output_blob.refcount)
+        alignment |= (size_t)output_blob.gpu_data;
+
+    if ((alignment & 15) == 0)
+        launch_reshape<uint4>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+    else if ((alignment & 7) == 0)
+        launch_reshape<uint2>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+    else if ((alignment & 3) == 0)
+        launch_reshape<unsigned int>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+    else if ((alignment & 1) == 0)
+        launch_reshape<unsigned short>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+    else
+        launch_reshape<unsigned char>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Reshape forward failed  channel copy launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
     return 0;
 }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA
