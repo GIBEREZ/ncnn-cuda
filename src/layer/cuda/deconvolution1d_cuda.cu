@@ -138,6 +138,62 @@ static __device__ __forceinline__ float deconvolution1d_cuda_activation(float v,
     return v;
 }
 
+// Four consecutive input sites per warp. Eight groups split the channels,
+// sharing each input between stride phases before reducing in FP32.
+// Static weights are already laid out as [output channel][tap][input channel].
+template<typename T, int Kernel, int Stride>
+__global__ void deconvolution1d_short_kernel(
+    const T* input, const float* weight, const float* bias, T* output,
+    int w, int outw, int inch, int crop_left, int activation_type, float param0, float param1)
+{
+    const int oc = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int site = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 4 + (lane & 3);
+    const int sx = site + crop_left / Stride;
+    const int ox = site * Stride - crop_left % Stride;
+    const float* filter = weight + (size_t)oc * Kernel * inch;
+    float sums[Stride] = {};
+
+    #pragma unroll 4
+    for (int q = lane / 4; q < inch; q += 8)
+    {
+        const T* row = input + q * w;
+        #pragma unroll
+        for (int j = 0; j < (Kernel + Stride - 1) / Stride; j++)
+        {
+            const int x = sx - j;
+            const float v = (unsigned)x < (unsigned)w ? (float)row[x] : 0.f;
+            #pragma unroll
+            for (int p = 0; p < Stride; p++)
+            {
+                const int k = j * Stride + p;
+                if (k < Kernel)
+                    sums[p] += v * filter[k * inch + q];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int p = 0; p < Stride; p++)
+    {
+        #pragma unroll
+        for (int offset = 16; offset >= 4; offset /= 2)
+            sums[p] += __shfl_down_sync(0xffffffff, sums[p], offset);
+    }
+
+    if (lane >= 4)
+        return;
+
+    const float b = bias ? bias[oc] : 0.f;
+    #pragma unroll
+    for (int p = 0; p < Stride; p++)
+    {
+        const int x = ox + p;
+        if ((unsigned)x < (unsigned)outw)
+            output[oc * outw + x] = deconvolution1d_cuda_activation(sums[p] + b, activation_type, param0, param1);
+    }
+}
+
 template<typename T, typename W>
 __global__ void deconvolution1d_direct_kernel(
     const T* input,
@@ -171,24 +227,21 @@ __global__ void deconvolution1d_direct_kernel(
 
     float sum = bias_term ? bias[oc] : 0.f;
     const W* weight_oc = dynamic_weight ? weight + (size_t)oc * kernel_w : weight + (size_t)oc * kernel_w * inch;
-    for (int q = 0; q < inch; q++)
+    // Visit contributing input sites in CPU order. The divisibility test and
+    // bounds depend only on the tap, not on the channel.
+    for (int k = min(kernel_w - 1, raw_x / dilation_w); k >= 0; k--)
     {
-        const T* input_q = input + (size_t)q * w;
-        const W* weight_q = weight_oc + (size_t)q * weight_qstep;
-        for (int k = 0; k < kernel_w; k++)
-        {
-            const int sx_dilated = raw_x - k * dilation_w;
-            if (sx_dilated < 0)
-                break;
-            if (sx_dilated % stride_w != 0)
-                continue;
+        const int sx_dilated = raw_x - k * dilation_w;
+        if (sx_dilated % stride_w != 0)
+            continue;
+        const int sx = sx_dilated / stride_w;
+        if ((unsigned)sx >= (unsigned)w)
+            break;
 
-            const int sx = sx_dilated / stride_w;
-            if (sx >= w)
-                continue;
-
-            sum += input_q[sx] * weight_q[k * weight_kstep];
-        }
+        const W* filter = weight_oc + k * weight_kstep;
+        #pragma unroll 4
+        for (int q = 0; q < inch; q++)
+            sum += input[q * w + sx] * filter[(size_t)q * weight_qstep];
     }
 
     output[oc * outw + ox] = deconvolution1d_cuda_activation(sum, activation_type, activation_param0, activation_param1);
@@ -229,19 +282,31 @@ __global__ void deconvolution1d_col2im_kernel(
     const int raw_x = ox + crop_left;
 
     float sum = bias_term ? bias[oc] : 0.f;
-    for (int k = 0; k < kernel_w; k++)
+    const float* columns = col + (size_t)oc * kernel_w * w;
+    if (dilation_w == 1)
     {
-        const int sx_dilated = raw_x - k * dilation_w;
-        if (sx_dilated < 0)
-            break;
-        if (sx_dilated % stride_w != 0)
-            continue;
+        // At unit dilation only one residue class of taps can contribute.
+        int sx = raw_x / stride_w;
+        for (unsigned k = raw_x - sx * stride_w; k < (unsigned)kernel_w && sx >= 0; k += stride_w, sx--)
+        {
+            if (sx < w)
+                sum += columns[(size_t)k * w + sx];
+        }
+    }
+    else
+    {
+        for (int k = 0; k < kernel_w; k++)
+        {
+            const int sx_dilated = raw_x - k * dilation_w;
+            if (sx_dilated < 0)
+                break;
+            if (sx_dilated % stride_w != 0)
+                continue;
 
-        const int sx = sx_dilated / stride_w;
-        if (sx >= w)
-            continue;
-
-        sum += col[((size_t)oc * kernel_w + k) * w + sx];
+            const int sx = sx_dilated / stride_w;
+            if (sx < w)
+                sum += columns[(size_t)k * w + sx];
+        }
     }
 
     output[oc * outw + ox] = deconvolution1d_cuda_activation(sum, activation_type, activation_param0, activation_param1);
@@ -335,16 +400,44 @@ static int launch_deconvolution1d(
     T* output_ptr = static_cast<T*>(output_blob.gpu_data);
 
     const long long operations = (long long)shape.out_w * num_output * inch * kernel_w;
-    const bool use_gemm = !dynamic_weight && cublas_handle && operations >= 131072;
+    // Small static filters can fuse widening, channel reduction, overlap,
+    // bias and activation. Retain SGEMM for larger channel and spatial work.
+    if (!dynamic_weight && dilation_w == 1 && inch >= 8 && inch <= 256
+        && shape.crop_left >= 0 && shape.raw_w <= INT_MAX - 32
+        && shape.out_w * num_output <= 32768 && operations <= 8388608
+        && ((kernel_w == 3 && stride_w == 1) || ((kernel_w == 3 || kernel_w == 4) && stride_w == 2)))
+    {
+        const int threads_per_block = 128;
+        const int sites = (shape.out_w + shape.crop_left % stride_w + stride_w - 1) / stride_w;
+        const int sites_per_block = threads_per_block / 32 * 4;
+        const dim3 blocks_per_grid((sites + sites_per_block - 1) / sites_per_block, num_output);
+        const float* weights = static_cast<const float*>(weight_data.gpu_data);
+        const float* bias = bias_data.empty() ? 0 : static_cast<const float*>(bias_data.gpu_data);
 
+        if (stride_w == 1)
+            deconvolution1d_short_kernel<T, 3, 1><<<blocks_per_grid, threads_per_block>>>(
+                input_ptr, weights, bias, output_ptr, input_blob.w, shape.out_w, inch, shape.crop_left,
+                activation_type, activation_param0, activation_param1);
+        else if (kernel_w == 3)
+            deconvolution1d_short_kernel<T, 3, 2><<<blocks_per_grid, threads_per_block>>>(
+                input_ptr, weights, bias, output_ptr, input_blob.w, shape.out_w, inch, shape.crop_left,
+                activation_type, activation_param0, activation_param1);
+        else
+            deconvolution1d_short_kernel<T, 4, 2><<<blocks_per_grid, threads_per_block>>>(
+                input_ptr, weights, bias, output_ptr, input_blob.w, shape.out_w, inch, shape.crop_left,
+                activation_type, activation_param0, activation_param1);
+        return deconvolution1d_check_launch();
+    }
+
+    const bool use_gemm = !dynamic_weight && cublas_handle && operations >= 131072;
+    const int total = shape.out_w * num_output;
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (total - 1) / threads_per_block + 1;
     if (!use_gemm)
     {
-        const int total = shape.out_w * num_output;
-        const int threads = 256;
-        const int blocks = (total - 1) / threads + 1;
         const int weight_qstep = dynamic_weight ? (int)weight_data.cstep : 1;
         const int weight_kstep = dynamic_weight ? 1 : inch;
-        deconvolution1d_direct_kernel<<<blocks, threads>>>(
+        deconvolution1d_direct_kernel<<<blocks_per_grid, threads_per_block>>>(
             input_ptr,
             static_cast<const W*>(weight_data.gpu_data),
             bias_ptr,
@@ -386,9 +479,8 @@ static int launch_deconvolution1d(
     {
         float* expanded = static_cast<float*>(col_blob.gpu_data) + (size_t)input_blob.w * col_channels;
         const int count = input_blob.w * inch;
-        const int threads_per_block = 256;
-        const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-        deconvolution1d_widen_kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, expanded, count);
+        const int input_blocks = (count - 1) / threads_per_block + 1;
+        deconvolution1d_widen_kernel<<<input_blocks, threads_per_block>>>(input_ptr, expanded, count);
         ret = deconvolution1d_check_launch();
         if (ret != 0)
             return ret;
@@ -417,10 +509,7 @@ static int launch_deconvolution1d(
         return -233;
     }
 
-    const int total = shape.out_w * num_output;
-    const int threads = 256;
-    const int blocks = (total - 1) / threads + 1;
-    deconvolution1d_col2im_kernel<<<blocks, threads>>>(
+    deconvolution1d_col2im_kernel<<<blocks_per_grid, threads_per_block>>>(
         static_cast<const float*>(col_blob.gpu_data),
         bias_ptr,
         output_ptr,
