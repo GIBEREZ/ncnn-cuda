@@ -7,101 +7,104 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <stdint.h>
+#include <type_traits>
 
 namespace ncnn {
 
-    /**
-     * CUDA ReLU kernel and its C++ API interface.
-     * @param input_blob input tensor - linear array pointer
-     * @param output_blob output tensor - linear array pointer
-     * @param number number of elements in the linear array
-     * In CUDA kernel, x (const float* x) is just a pointer to a contiguous memory
-     * linear array; it neither knows nor cares about dimensions (shape).
-     */
-    __global__ void relu_kernel(const float* input_blob, float* output_blob, int number, float slope)
+    template<bool leaky, bool bf16, typename T>
+    static __device__ T relu_value(T x, float slope)
     {
-        // calculate global thread index
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement + 3 < number)
+        if constexpr (std::is_same<T, float>::value)
         {
-            float4 vec_in = *(float4*)&input_blob[idxElement];
-            float4 vec_out;
-
-            vec_out.x = vec_in.x > 0.0f ? vec_in.x : vec_in.x * slope;
-            vec_out.y = vec_in.y > 0.0f ? vec_in.y : vec_in.y * slope;
-            vec_out.z = vec_in.z > 0.0f ? vec_in.z : vec_in.z * slope;
-            vec_out.w = vec_in.w > 0.0f ? vec_in.w : vec_in.w * slope;
-
-            *(float4*)&output_blob[idxElement] = vec_out;
+            return x < 0.f ? (leaky ? x * slope : 0.f) : x;
         }
         else
         {
-            for (int i = 0; i < 4; i++)
-            {
-                unsigned int elem_idx = idxElement + i;
-                if (elem_idx < number)
-                {
-                    float val = input_blob[elem_idx];
-                    output_blob[elem_idx] = val > 0.0f ? val : val * slope;
-                }
-            }
+            if constexpr (!leaky)
+                return x > 0x8000u ? 0 : x;
+
+            // Both 16-bit storage formats use FP32 for the leaky product.
+            const float v = bf16 ? __uint_as_float((unsigned int)x << 16) : __half2float(__ushort_as_half(x));
+            const float y = v < 0.f ? v * slope : v;
+            return bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(y));
         }
     }
 
-    template<bool bf16>
-    static __global__ void relu_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
-                                          int input_padding, int output_padding, float slope)
+    template<bool leaky, bool bf16>
+    static __device__ unsigned int relu_pair(unsigned int bits, float slope)
+    {
+        // Each unsigned 16-bit lane above the encoding of -0 is negative.
+        if constexpr (!leaky)
+            return bits & __vcmpleu2(bits, 0x80008000u);
+
+        const unsigned int lo = relu_value<true, bf16>((unsigned short)bits, slope);
+        const unsigned int hi = relu_value<true, bf16>((unsigned short)(bits >> 16), slope);
+        return lo | (hi << 16);
+    }
+
+    template<bool leaky, bool bf16, typename V>
+    static __global__ void relu_kernel(const V* input_blob, V* output_blob, int count, float slope)
     {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
         if (i >= count)
             return;
 
-        const int q = input_padding || output_padding ? i / channel_size : 0;
-        const unsigned short bits = input[i + q * input_padding];
-        const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-        const float y = x < 0.f ? (slope == 0.f ? 0.f : x * slope) : x;
-        output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
-                                              : __half_as_ushort(__float2half_rn(y));
+        const V v = input_blob[i];
+        if constexpr (std::is_same<V, float4>::value)
+        {
+            output_blob[i] = make_float4(relu_value<leaky, bf16>(v.x, slope), relu_value<leaky, bf16>(v.y, slope),
+                                         relu_value<leaky, bf16>(v.z, slope), relu_value<leaky, bf16>(v.w, slope));
+        }
+        else
+        {
+            output_blob[i] = make_uint4(relu_pair<leaky, bf16>(v.x, slope), relu_pair<leaky, bf16>(v.y, slope),
+                                        relu_pair<leaky, bf16>(v.z, slope), relu_pair<leaky, bf16>(v.w, slope));
+        }
     }
 
-    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, const Option& opt)
+    template<bool leaky, bool bf16, typename T>
+    static __global__ void relu_view_kernel(const T* input_blob, T* output_blob, int count, int channel_size,
+                                            size_t input_step, size_t output_step, float slope)
     {
-        if (input_blob.elemsize != sizeof(float))
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / channel_size;
+        const int j = i - q * channel_size;
+        output_blob[q * output_step + j] = relu_value<leaky, bf16>(input_blob[q * input_step + j], slope);
+    }
+
+    template<typename T, bool leaky, bool bf16 = false>
+    static int relu_launch(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope)
+    {
+        using V = typename std::conditional<std::is_same<T, float>::value, float4, uint4>::type;
+        constexpr int lanes = sizeof(V) / sizeof(T);
+        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+
+        // Only matching, owned tensors may include channel padding in a vector.
+        // A dense view can use the same kernel if its entire extent is aligned.
+        const bool owned = input_blob.refcount && output_blob.refcount && input_blob.cstep == output_blob.cstep;
+        if (owned || (input_blob.cstep == channel_size && output_blob.cstep == channel_size && number % lanes == 0
+                      && ((uintptr_t)input_blob.gpu_data | (uintptr_t)output_blob.gpu_data) % alignof(V) == 0))
         {
-            const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
-            if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
-            {
-                NCNN_LOGE("  *  CUDA ReLU %s failed  expected FP16 or BF16 tensors with matching storage options", path);
-                return -1;
-            }
-            const int channel_size = input_blob.w * input_blob.h * input_blob.d;
+            const int count = number / lanes;
+            const int threads_per_block = count <= 8192 ? 64 : 128;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            relu_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block>>>(static_cast<const V*>(input_blob.gpu_data),
+                                                                            static_cast<V*>(output_blob.gpu_data), count, slope);
+        }
+        else
+        {
             const int count = channel_size * input_blob.c;
-            const int input_padding = (int)input_blob.cstep - channel_size;
-            const int output_padding = (int)output_blob.cstep - channel_size;
-            const int threads_per_block = 256;
-            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
-            unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
-            if (opt.use_bf16_storage)
-                relu_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, slope);
-            else
-                relu_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, slope);
-            const cudaError_t err = cudaGetLastError();
-            if (err != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA ReLU %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
-                return -1;
-            }
-            return 0;
+            const int threads_per_block = 128;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            relu_view_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
+                                                                                 static_cast<T*>(output_blob.gpu_data), count, channel_size,
+                                                                                 input_blob.cstep, output_blob.cstep, slope);
         }
 
-        int threads_per_block = 1024;                                                             // threads per block
-        int vec_size = 16 / input_blob.elemsize;                                                  // elements per thread (guarantee 16B alignment)
-        int total_threads_needed = (number + vec_size - 1) / vec_size;                            // total threads needed for the entire array
-        int blocks_per_grid = (total_threads_needed + threads_per_block - 1) / threads_per_block; // number of thread blocks in grid (ceil division)
-
-        relu_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), number, slope);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {
@@ -109,6 +112,28 @@ namespace ncnn {
             return -1;
         }
         return 0;
+    }
+
+    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, const Option& opt)
+    {
+        if (input_blob.elemsize == sizeof(float))
+        {
+            if (slope == 0.f)
+                return relu_launch<float, false>(input_blob, output_blob, number, slope);
+            return relu_launch<float, true>(input_blob, output_blob, number, slope);
+        }
+
+        if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
+        {
+            NCNN_LOGE("  *  CUDA ReLU %s failed  expected FP16 or BF16 tensors with matching storage options", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
+            return -1;
+        }
+
+        if (slope == 0.f)
+            return relu_launch<unsigned short, false>(input_blob, output_blob, number, slope);
+        if (opt.use_bf16_storage)
+            return relu_launch<unsigned short, true, true>(input_blob, output_blob, number, slope);
+        return relu_launch<unsigned short, true>(input_blob, output_blob, number, slope);
     }
 
 } // namespace ncnn
