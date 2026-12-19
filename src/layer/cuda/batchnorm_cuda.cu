@@ -34,18 +34,55 @@ namespace ncnn {
             values[index] = b[index] * values[index] + a[index];
     }
 
+    // Map short planes to rows of a block. Grid x also accommodates more
+    // planes than the CUDA grid y limit, even for wide rows.
     template<typename T>
-    __global__ static void batchnorm_inplace_planes_kernel(T* values, const float* a, const float* b,
-            int size, size_t stride, int tiles_per_plane)
+    __global__ static void batchnorm_inplace_rows_kernel(T* values, const float* a, const float* b,
+            unsigned size, size_t stride, unsigned planes)
     {
-        const int plane = blockIdx.x / tiles_per_plane;
-        const int tile = blockIdx.x - plane * tiles_per_plane;
-        const int index = tile * blockDim.x + threadIdx.x;
-        if (index < size)
+        const unsigned plane = blockIdx.x * blockDim.y + threadIdx.y;
+        if (plane >= planes)
+            return;
+
+        T* row = values + (size_t)plane * stride;
+        const float bias = a[plane];
+        const float scale = b[plane];
+        for (unsigned index = threadIdx.x; index < size; index += blockDim.x)
+            row[index] = scale * row[index] + bias;
+    }
+
+    template<typename T, int lanes>
+    struct alignas(lanes * sizeof(T)) BatchNormVector
+    {
+        T data[lanes];
+    };
+
+    template<typename T, int lanes>
+    __global__ static void batchnorm_inplace_planes_kernel(T* values, const float* a, const float* b,
+            unsigned size, size_t stride)
+    {
+        const unsigned plane = blockIdx.y;
+        const unsigned index = (blockIdx.x * blockDim.x + threadIdx.x) * lanes;
+        if (index >= size)
+            return;
+
+        T* ptr = values + (size_t)plane * stride + index;
+        const float bias = a[plane];
+        const float scale = b[plane];
+        if (lanes > 1 && index + lanes > size)
         {
-            const size_t offset = (size_t)plane * stride + index;
-            values[offset] = b[plane] * values[offset] + a[plane];
+            // The last partial vector must not touch the next row or view padding.
+            for (unsigned i = 0; i < size - index; ++i)
+                ptr[i] = scale * ptr[i] + bias;
+            return;
         }
+
+        typedef BatchNormVector<T, lanes> Vec;
+        Vec v = *reinterpret_cast<const Vec*>(ptr);
+        #pragma unroll
+        for (int i = 0; i < lanes; ++i)
+            v.data[i] = scale * v.data[i] + bias;
+        *reinterpret_cast<Vec*>(ptr) = v;
     }
 
     static int batchnorm_cuda_launch_check()
@@ -68,7 +105,6 @@ namespace ncnn {
                 || a_data.elemsize != sizeof(float) || b_data.elemsize != sizeof(float))
             return -100;
 
-        const int threads_per_block = 256;
         T* values = static_cast<T*>(input_blob.gpu_data);
         const float* a = static_cast<const float*>(a_data.gpu_data);
         const float* b = static_cast<const float*>(b_data.gpu_data);
@@ -77,35 +113,45 @@ namespace ncnn {
         {
             if (input_blob.w <= 0)
                 return 0;
-            const int blocks_per_grid = (input_blob.w + threads_per_block - 1) / threads_per_block;
+            const int threads_per_block = 256;
+            const int blocks_per_grid = 1 + (input_blob.w - 1) / threads_per_block;
             batchnorm_inplace_elements_kernel<<<blocks_per_grid, threads_per_block>>>(values, a, b, input_blob.w);
             return batchnorm_cuda_launch_check();
         }
 
-        if (input_blob.dims == 2)
+        if (input_blob.dims < 2 || input_blob.dims > 4)
+            return -100;
+
+        const bool rows = input_blob.dims == 2;
+        const int size = rows ? input_blob.w : input_blob.w * input_blob.h * input_blob.d;
+        const int planes = rows ? input_blob.h : input_blob.c;
+        const size_t stride = rows ? (size_t)size : input_blob.cstep;
+        if (size <= 0 || planes <= 0)
+            return 0;
+
+        if (size <= 32 || planes > 65535)
         {
-            if (input_blob.w <= 0 || input_blob.h <= 0)
-                return 0;
-            const int tiles_per_plane = (input_blob.w + threads_per_block - 1) / threads_per_block;
-            const int blocks_per_grid = tiles_per_plane * input_blob.h;
-            batchnorm_inplace_planes_kernel<<<blocks_per_grid, threads_per_block>>>(
-                values, a, b, input_blob.w, (size_t)input_blob.w, tiles_per_plane);
+            unsigned width = 1;
+            while (width < (unsigned)size && width < 128)
+                width *= 2;
+            const dim3 threads_per_block(width, 128 / width);
+            const int blocks_per_grid = 1 + (planes - 1) / threads_per_block.y;
+            batchnorm_inplace_rows_kernel<<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride, planes);
             return batchnorm_cuda_launch_check();
         }
 
-        if (input_blob.dims == 3 || input_blob.dims == 4)
-        {
-            const int plane_size = input_blob.w * input_blob.h * input_blob.d;
-            if (plane_size <= 0 || input_blob.c <= 0)
-                return 0;
-            const int tiles_per_plane = (plane_size + threads_per_block - 1) / threads_per_block;
-            const int blocks_per_grid = tiles_per_plane * input_blob.c;
-            batchnorm_inplace_planes_kernel<<<blocks_per_grid, threads_per_block>>>(
-                values, a, b, plane_size, input_blob.cstep, tiles_per_plane);
-            return batchnorm_cuda_launch_check();
-        }
-
-        return -100;
+        // Full CudaMat allocations and channel starts are aligned. Rows in
+        // a matrix and non-owning views can have arbitrary element strides.
+        const bool aligned = input_blob.refcount ? (!rows || size % 4 == 0)
+            : (reinterpret_cast<size_t>(values) % (4 * sizeof(T)) == 0 && stride % 4 == 0);
+        const int threads_per_block = size <= 256 ? 64 : 128;
+        const int tile = threads_per_block * (aligned ? 4 : 1);
+        const dim3 blocks_per_grid(1 + (size - 1) / tile, planes);
+        if (aligned)
+            batchnorm_inplace_planes_kernel<T, 4><<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride);
+        else
+            batchnorm_inplace_planes_kernel<T, 1><<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride);
+        return batchnorm_cuda_launch_check();
     }
 
     int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, const Option& opt)
