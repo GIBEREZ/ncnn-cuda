@@ -5,6 +5,7 @@
 
 #if NCNN_CUDA
 
+#include <algorithm>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -26,139 +27,133 @@ __device__ __forceinline__ float prelu_cuda_apply(float value, float slope)
     return value < 0.f ? value * slope : value;
 }
 
-__global__ void prelu_segment_vector_kernel(const float* input, float* output, const float* slope_data, float slope_value,
-                                                  int segment_size, size_t input_stride, size_t output_stride,
-                                                  int blocks_per_segment)
+// Both 16-bit formats use the original FP32 slopes and FP32 products.
+template<bool bf16>
+struct PReLUStorage16
 {
-    const int segment = blockIdx.x / blocks_per_segment;
-    const int block_in_segment = blockIdx.x - segment * blocks_per_segment;
-    const float slope = slope_data ? slope_data[segment] : slope_value;
-    const float* segment_input = input + segment * input_stride;
-    float* segment_output = output + segment * output_stride;
+    unsigned short bits;
 
-    const int vector_count = (segment_size + 3) / 4;
-    const int vector_stride = blocks_per_segment * blockDim.x;
-    for (int vector_index = block_in_segment * blockDim.x + threadIdx.x; vector_index < vector_count; vector_index += vector_stride)
+    __device__ operator float() const
     {
-        const int index = vector_index * 4;
-        if (index + 3 < segment_size)
+        return bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
+    }
+
+    __device__ void operator=(float x)
+    {
+        bits = bf16 ? (unsigned short)((__float_as_uint(x) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(x));
+    }
+};
+
+template<typename T>
+struct alignas(16) PReLUVector
+{
+    T value[16 / sizeof(T)];
+};
+
+// One segment is a row, a channel, or the entire dense tensor. Several short
+// segments share a block. Neither the data address nor the slope needs division.
+template<typename T, bool per_element, bool vectorized>
+static __global__ void prelu_kernel(const T* input, T* output, const float* slopes, float slope_value,
+                                    unsigned int width, unsigned int segments, size_t input_stride, size_t output_stride)
+{
+    constexpr int lanes = vectorized ? 16 / sizeof(T) : 1;
+    const unsigned int x = (blockIdx.x * blockDim.x + threadIdx.x) * lanes;
+    if (x >= width)
+        return;
+
+    // grid.y is limited to 65535. Keep the segment stride for very tall tensors.
+    const unsigned int first = blockIdx.y * blockDim.y + threadIdx.y;
+    for (unsigned int q = first; q < segments; q += gridDim.y * blockDim.y)
+    {
+        const T* src = input + q * input_stride + x;
+        T* dst = output + q * output_stride + x;
+        const float slope = !per_element && slopes ? slopes[q] : slope_value;
+        if (vectorized && x + lanes <= width)
         {
-            const float4 value = *reinterpret_cast<const float4*>(segment_input + index);
-            float4 result;
-            result.x = prelu_cuda_apply(value.x, slope);
-            result.y = prelu_cuda_apply(value.y, slope);
-            result.z = prelu_cuda_apply(value.z, slope);
-            result.w = prelu_cuda_apply(value.w, slope);
-            *reinterpret_cast<float4*>(segment_output + index) = result;
+            const PReLUVector<T> v = *reinterpret_cast<const PReLUVector<T>*>(src);
+            PReLUVector<T> result;
+            if (per_element)
+            {
+                // 1D slopes remain FP32 even when the activations are 16-bit.
+                #pragma unroll
+                for (int i = 0; i < lanes; i += 4)
+                {
+                    const PReLUVector<float> s = *reinterpret_cast<const PReLUVector<float>*>(slopes + x + i);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        result.value[i + j] = prelu_cuda_apply(v.value[i + j], s.value[j]);
+                }
+            }
+            else
+            {
+                #pragma unroll
+                for (int i = 0; i < lanes; ++i)
+                    result.value[i] = prelu_cuda_apply(v.value[i], slope);
+            }
+            *reinterpret_cast<PReLUVector<T>*>(dst) = result;
         }
         else
         {
-            for (int i = 0; index + i < segment_size; i++)
-                segment_output[index + i] = prelu_cuda_apply(segment_input[index + i], slope);
+            // Scalar views and the last partial vector must leave every gap intact.
+            #pragma unroll
+            for (int i = 0; i < lanes; ++i)
+                if (x + i < width)
+                    dst[i] = prelu_cuda_apply(src[i], per_element ? slopes[x + i] : slope);
         }
     }
 }
 
-__global__ void prelu_segment_scalar_kernel(const float* input, float* output, const float* slope_data, float slope_value,
-                                                  int segment_size, size_t input_stride, size_t output_stride,
-                                                  int blocks_per_segment)
+static bool prelu_vector_aligned(const CudaMat& m)
 {
-    const int segment = blockIdx.x / blocks_per_segment;
-    const int block_in_segment = blockIdx.x - segment * blocks_per_segment;
-    const float slope = slope_data ? slope_data[segment] : slope_value;
-    const float* segment_input = input + segment * input_stride;
-    float* segment_output = output + segment * output_stride;
-
-    const int index_stride = blocks_per_segment * blockDim.x;
-    for (int index = block_in_segment * blockDim.x + threadIdx.x; index < segment_size; index += index_stride)
-        segment_output[index] = prelu_cuda_apply(segment_input[index], slope);
+    return m.refcount || (reinterpret_cast<size_t>(m.gpu_data) & 15) == 0;
 }
 
-__global__ void prelu_element_vector_kernel(const float* input, float* output, const float* slope_data, int size)
+template<typename T>
+static int prelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, const float* slopes, float slope_value)
 {
-    const int vector_count = (size + 3) / 4;
-    const int vector_stride = blockDim.x * gridDim.x;
-    for (int vector_index = blockIdx.x * blockDim.x + threadIdx.x; vector_index < vector_count; vector_index += vector_stride)
+    const T* input = static_cast<const T*>(input_blob.gpu_data);
+    T* output = static_cast<T*>(output_blob.gpu_data);
+    const bool per_element = slopes && input_blob.dims == 1;
+    const bool per_row = slopes && input_blob.dims == 2;
+    unsigned int width = per_row ? input_blob.w : input_blob.w * input_blob.h * input_blob.d;
+    unsigned int segments = per_row ? input_blob.h : input_blob.c;
+    const size_t input_stride = per_row ? width : input_blob.cstep;
+    const size_t output_stride = per_row ? width : output_blob.cstep;
+    if (!slopes && input_stride == width && output_stride == width)
     {
-        const int index = vector_index * 4;
-        if (index + 3 < size)
-        {
-            const float4 value = *reinterpret_cast<const float4*>(input + index);
-            float4 result;
-            result.x = prelu_cuda_apply(value.x, slope_data[index]);
-            result.y = prelu_cuda_apply(value.y, slope_data[index + 1]);
-            result.z = prelu_cuda_apply(value.z, slope_data[index + 2]);
-            result.w = prelu_cuda_apply(value.w, slope_data[index + 3]);
-            *reinterpret_cast<float4*>(output + index) = result;
-        }
+        width *= segments;
+        segments = 1;
+    }
+
+    constexpr unsigned int lanes = 16 / sizeof(T);
+    const bool stride_aligned = segments == 1 || (!per_row && input_blob.refcount && output_blob.refcount)
+                                || (input_stride % lanes == 0 && output_stride % lanes == 0);
+    const bool vectorized = width >= lanes && stride_aligned && prelu_vector_aligned(input_blob)
+                            && prelu_vector_aligned(output_blob) && (!per_element || prelu_vector_aligned(slope_data));
+
+    const unsigned int work = vectorized ? (width + lanes - 1) / lanes : width;
+    unsigned int tx = 128;
+    while (tx > 1 && work <= tx / 2)
+        tx /= 2;
+    // Compact scalar rows have no gap. Let a warp span row boundaries instead
+    // of leaving its upper lanes idle, and group short segments into one CTA.
+    if (per_row && !vectorized && work <= 64)
+        tx = work;
+    const unsigned int ty = (std::min)(segments, 128 / tx);
+    const dim3 threads_per_block(tx, ty);
+    const dim3 blocks_per_grid((work + tx - 1) / tx, (std::min)(65535u, (segments + ty - 1) / ty));
+
+    if (vectorized)
+    {
+        if (per_element)
+            prelu_kernel<T, true, true><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
         else
-        {
-            for (int i = 0; index + i < size; i++)
-                output[index + i] = prelu_cuda_apply(input[index + i], slope_data[index + i]);
-        }
+            prelu_kernel<T, false, true><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
     }
-}
-
-__global__ void prelu_element_scalar_kernel(const float* input, float* output, const float* slope_data, int size)
-{
-    const int index_stride = blockDim.x * gridDim.x;
-    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < size; index += index_stride)
-        output[index] = prelu_cuda_apply(input[index], slope_data[index]);
-}
-
-static bool prelu_cuda_pointer_aligned(const void* ptr)
-{
-    return (reinterpret_cast<size_t>(ptr) & 15) == 0;
-}
-
-static int prelu_cuda_launch_segment_kernel(const float* input, float* output, const float* slope_data, float slope_value,
-                                             int segment_count, int segment_size, size_t input_stride, size_t output_stride)
-{
-    if (segment_count <= 0 || segment_size <= 0)
-        return 0;
-
-    const int block_size = 256;
-    const bool vector_safe = prelu_cuda_pointer_aligned(input) && prelu_cuda_pointer_aligned(output)
-                             && (segment_count == 1 || (input_stride % 4 == 0 && output_stride % 4 == 0));
-    const int work_size = vector_safe ? (segment_size + 3) / 4 : segment_size;
-    int blocks_per_segment = (work_size + block_size - 1) / block_size;
-    if (blocks_per_segment <= 0)
-        blocks_per_segment = 1;
-    if (blocks_per_segment > 1024)
-        blocks_per_segment = 1024;
-
-    const long long grid_size = (long long)blocks_per_segment * segment_count;
-    if (grid_size > 2147483647LL)
-        return -1;
-
-    if (vector_safe)
-    {
-        prelu_segment_vector_kernel<<<(int)grid_size, block_size>>>(
-            input, output, slope_data, slope_value, segment_size, input_stride, output_stride, blocks_per_segment);
-    }
+    else if (per_element)
+        prelu_kernel<T, true, false><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
     else
-    {
-        prelu_segment_scalar_kernel<<<(int)grid_size, block_size>>>(
-            input, output, slope_data, slope_value, segment_size, input_stride, output_stride, blocks_per_segment);
-    }
-
-    return prelu_check_launch(input == output ? "inplace" : "forward");
-}
-
-static int prelu_cuda_launch_element_kernel(const float* input, float* output, const float* slope_data, int size)
-{
-    if (size <= 0)
-        return 0;
-
-    const int block_size = 256;
-    const bool vector_safe = prelu_cuda_pointer_aligned(input) && prelu_cuda_pointer_aligned(output);
-    const int work_size = vector_safe ? (size + 3) / 4 : size;
-    const int grid_size = (work_size + block_size - 1) / block_size;
-
-    if (vector_safe)
-        prelu_element_vector_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
-    else
-        prelu_element_scalar_kernel<<<grid_size, block_size>>>(input, output, slope_data, size);
+        prelu_kernel<T, false, false><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
 
     return prelu_check_launch(input == output ? "inplace" : "forward");
 }
@@ -185,23 +180,6 @@ static bool prelu_cuda_output_shape_matches(const CudaMat& input_blob, const Cud
     }
 
     return false;
-}
-
-template<bool bf16>
-static __global__ void prelu_16_kernel(const unsigned short* input, unsigned short* output, const float* slopes, float slope_value,
-                                      int count, int channel_size, int input_padding, int output_padding, int slope_span)
-{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count)
-        return;
-
-    const int q = input_padding || output_padding ? i / channel_size : 0;
-    const unsigned short bits = input[i + q * input_padding];
-    const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-    const float slope = slopes ? slopes[i / slope_span] : slope_value;
-    const float y = prelu_cuda_apply(x, slope);
-    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
-                                         : __half_as_ushort(__float2half_rn(y));
 }
 
 int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value, const Option& opt)
@@ -235,54 +213,11 @@ int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& s
         slope_ptr = static_cast<const float*>(slope_data.gpu_data);
     }
 
-    if (input_blob.elemsize == 2u)
-    {
-        const int channel_size = input_blob.w * input_blob.h * input_blob.d;
-        const int count = channel_size * input_blob.c;
-        const int input_padding = (int)input_blob.cstep - channel_size;
-        const int output_padding = (int)output_blob.cstep - channel_size;
-        // Per-element in 1D, per-row in 2D and per-channel in 3D/4D, excluding padding.
-        const int slope_span = input_blob.dims == 1 ? 1 : input_blob.dims == 2 ? input_blob.w : channel_size;
-        const int threads_per_block = 256;
-        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-        const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
-        unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
-        if (opt.use_bf16_storage)
-            prelu_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, slope_ptr, slope_value, count, channel_size,
-                                                                        input_padding, output_padding, slope_span);
-        else
-            prelu_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, slope_ptr, slope_value, count, channel_size,
-                                                                         input_padding, output_padding, slope_span);
-        return prelu_check_launch(src == dst ? "inplace" : "forward");
-    }
-
-    const float* input = static_cast<const float*>(input_blob.gpu_data);
-    float* output = static_cast<float*>(output_blob.gpu_data);
-
-    if (input_blob.dims == 1)
-    {
-        if (num_slope > 1)
-            return prelu_cuda_launch_element_kernel(input, output, slope_ptr, input_blob.w);
-
-        return prelu_cuda_launch_segment_kernel(input, output, 0, slope_value, 1, input_blob.w, input_blob.w, output_blob.w);
-    }
-
-    if (input_blob.dims == 2)
-    {
-        if (num_slope > 1)
-            return prelu_cuda_launch_segment_kernel(input, output, slope_ptr, slope_value, input_blob.h, input_blob.w, input_blob.w, output_blob.w);
-
-        const int size = input_blob.w * input_blob.h;
-        return prelu_cuda_launch_segment_kernel(input, output, 0, slope_value, 1, size, size, size);
-    }
-
-    if (input_blob.dims == 3 || input_blob.dims == 4)
-    {
-        const int size = input_blob.w * input_blob.h * input_blob.d;
-        return prelu_cuda_launch_segment_kernel(input, output, slope_ptr, slope_value, input_blob.c, size, input_blob.cstep, output_blob.cstep);
-    }
-
-    return -100;
+    if (input_blob.elemsize == sizeof(float))
+        return prelu_launch<float>(input_blob, output_blob, slope_data, slope_ptr, slope_value);
+    if (opt.use_bf16_storage)
+        return prelu_launch<PReLUStorage16<true> >(input_blob, output_blob, slope_data, slope_ptr, slope_value);
+    return prelu_launch<PReLUStorage16<false> >(input_blob, output_blob, slope_data, slope_ptr, slope_value);
 }
 
 } // namespace ncnn
