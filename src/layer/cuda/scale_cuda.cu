@@ -6,7 +6,6 @@
 #if NCNN_CUDA
 
 #include <cuda_fp16.h>
-
 #include <cuda_runtime.h>
 
 namespace ncnn {
@@ -41,234 +40,148 @@ static int scale_check_launch()
 
 namespace {
 
-__device__ __forceinline__ float scale_cuda_apply(float value, float scale)
+template<typename T, int Width>
+struct alignas(Width * sizeof(T)) ScalePack
 {
-    return __fmul_rn(value, scale);
-}
+    T v[Width];
+};
 
-__device__ __forceinline__ float scale_cuda_apply_bias(float value, float scale, float bias)
-{
-    return __fadd_rn(__fmul_rn(value, scale), bias);
-}
-
+// Retain the separate FP32 multiply and add of the original Scale path.
 template<bool HasBias>
-__global__ void scale_element_vector_kernel(float* data, const float* scale, const float* bias, int size)
+__device__ __forceinline__ float scale_apply(float x, float factor, float offset)
 {
-    const int vector_count = (size + 3) / 4;
-    const int vector_stride = blockDim.x * gridDim.x;
-    for (int vector_index = blockIdx.x * blockDim.x + threadIdx.x; vector_index < vector_count; vector_index += vector_stride)
-    {
-        const int index = vector_index * 4;
-        if (index + 3 < size)
-        {
-            float4 value = *reinterpret_cast<const float4*>(data + index);
-            const float4 scale_value = *reinterpret_cast<const float4*>(scale + index);
-            if (HasBias)
-            {
-                const float4 bias_value = *reinterpret_cast<const float4*>(bias + index);
-                value.x = scale_cuda_apply_bias(value.x, scale_value.x, bias_value.x);
-                value.y = scale_cuda_apply_bias(value.y, scale_value.y, bias_value.y);
-                value.z = scale_cuda_apply_bias(value.z, scale_value.z, bias_value.z);
-                value.w = scale_cuda_apply_bias(value.w, scale_value.w, bias_value.w);
-            }
-            else
-            {
-                value.x = scale_cuda_apply(value.x, scale_value.x);
-                value.y = scale_cuda_apply(value.y, scale_value.y);
-                value.z = scale_cuda_apply(value.z, scale_value.z);
-                value.w = scale_cuda_apply(value.w, scale_value.w);
-            }
-            *reinterpret_cast<float4*>(data + index) = value;
-        }
-        else
-        {
-            for (int i = 0; index + i < size; i++)
-            {
-                const int element = index + i;
-                if (HasBias)
-                    data[element] = scale_cuda_apply_bias(data[element], scale[element], bias[element]);
-                else
-                    data[element] = scale_cuda_apply(data[element], scale[element]);
-            }
-        }
-    }
+    const float product = __fmul_rn(x, factor);
+    return HasBias ? __fadd_rn(product, offset) : product;
 }
 
-template<bool HasBias>
-__global__ void scale_element_scalar_kernel(float* data, const float* scale, const float* bias, int size)
+// A 1D input has a different coefficient for every element. Limit vectors
+// to four lanes since the model weights (including bias) are FP32.
+template<int Width, bool HasBias, typename T, typename S>
+__global__ void scale_inplace_elements_kernel(T* data, const S* scale, const float* bias, unsigned int size)
 {
-    const int index_stride = blockDim.x * gridDim.x;
-    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < size; index += index_stride)
+    const unsigned int i = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
+    if (i >= size)
+        return;
+
+    if (i + Width <= size)
     {
+        ScalePack<T, Width> x = *reinterpret_cast<const ScalePack<T, Width>*>(data + i);
+        const ScalePack<S, Width> factor = *reinterpret_cast<const ScalePack<S, Width>*>(scale + i);
+        ScalePack<float, Width> offset = {};
         if (HasBias)
-            data[index] = scale_cuda_apply_bias(data[index], scale[index], bias[index]);
-        else
-            data[index] = scale_cuda_apply(data[index], scale[index]);
+            offset = *reinterpret_cast<const ScalePack<float, Width>*>(bias + i);
+
+        #pragma unroll
+        for (int k = 0; k < Width; ++k)
+            x.v[k] = scale_apply<HasBias>(x.v[k], factor.v[k], offset.v[k]);
+
+        *reinterpret_cast<ScalePack<T, Width>*>(data + i) = x;
     }
-}
-
-template<bool HasBias>
-__global__ void scale_segment_vector_kernel(float* data, const float* scale, const float* bias,
-                                                  int segment_size, size_t segment_stride, int blocks_per_segment)
-{
-    const int segment = blockIdx.x / blocks_per_segment;
-    const int block_in_segment = blockIdx.x - segment * blocks_per_segment;
-    const float scale_value = scale[segment];
-    const float bias_value = HasBias ? bias[segment] : 0.f;
-    float* segment_data = data + segment * segment_stride;
-
-    const int vector_count = (segment_size + 3) / 4;
-    const int vector_stride = blocks_per_segment * blockDim.x;
-    for (int vector_index = block_in_segment * blockDim.x + threadIdx.x; vector_index < vector_count; vector_index += vector_stride)
-    {
-        const int index = vector_index * 4;
-        if (index + 3 < segment_size)
-        {
-            float4 value = *reinterpret_cast<const float4*>(segment_data + index);
-            if (HasBias)
-            {
-                value.x = scale_cuda_apply_bias(value.x, scale_value, bias_value);
-                value.y = scale_cuda_apply_bias(value.y, scale_value, bias_value);
-                value.z = scale_cuda_apply_bias(value.z, scale_value, bias_value);
-                value.w = scale_cuda_apply_bias(value.w, scale_value, bias_value);
-            }
-            else
-            {
-                value.x = scale_cuda_apply(value.x, scale_value);
-                value.y = scale_cuda_apply(value.y, scale_value);
-                value.z = scale_cuda_apply(value.z, scale_value);
-                value.w = scale_cuda_apply(value.w, scale_value);
-            }
-            *reinterpret_cast<float4*>(segment_data + index) = value;
-        }
-        else
-        {
-            for (int i = 0; index + i < segment_size; i++)
-            {
-                const int element = index + i;
-                if (HasBias)
-                    segment_data[element] = scale_cuda_apply_bias(segment_data[element], scale_value, bias_value);
-                else
-                    segment_data[element] = scale_cuda_apply(segment_data[element], scale_value);
-            }
-        }
-    }
-}
-
-template<bool HasBias>
-__global__ void scale_segment_scalar_kernel(float* data, const float* scale, const float* bias,
-                                                  int segment_size, size_t segment_stride, int blocks_per_segment)
-{
-    const int segment = blockIdx.x / blocks_per_segment;
-    const int block_in_segment = blockIdx.x - segment * blocks_per_segment;
-    const float scale_value = scale[segment];
-    const float bias_value = HasBias ? bias[segment] : 0.f;
-    float* segment_data = data + segment * segment_stride;
-
-    const int index_stride = blocks_per_segment * blockDim.x;
-    for (int index = block_in_segment * blockDim.x + threadIdx.x; index < segment_size; index += index_stride)
-    {
-        if (HasBias)
-            segment_data[index] = scale_cuda_apply_bias(segment_data[index], scale_value, bias_value);
-        else
-            segment_data[index] = scale_cuda_apply(segment_data[index], scale_value);
-    }
-}
-
-template<bool HasBias>
-int scale_cuda_launch_element(float* data, const float* scale, const float* bias, int size, bool vector_safe)
-{
-    if (size <= 0)
-        return 0;
-
-    const int block_size = 256;
-    const int work_size = vector_safe ? (size + 3) / 4 : size;
-    const int grid_size = (work_size + block_size - 1) / block_size;
-
-    if (vector_safe)
-        scale_element_vector_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
     else
-        scale_element_scalar_kernel<HasBias><<<grid_size, block_size>>>(data, scale, bias, size);
+    {
+        for (unsigned int j = i; j < size; ++j)
+            data[j] = scale_apply<HasBias>(data[j], scale[j], HasBias ? bias[j] : 0.f);
+    }
+}
 
+// A segment is a row in 2D or one channel in 3D/4D. Index tiles and
+// segments independently so no thread needs integer division.
+template<int Width, bool HasBias, typename T, typename S>
+__global__ void scale_inplace_segments_kernel(T* data, const S* scale, const float* bias,
+                                             unsigned int segments, unsigned int size, size_t stride)
+{
+    const unsigned int i = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
+    if (i >= size)
+        return;
+
+    for (unsigned int q = blockIdx.y * blockDim.y + threadIdx.y; q < segments; q += gridDim.y * blockDim.y)
+    {
+        T* ptr = data + q * stride + i;
+        const float factor = scale[q];
+        const float offset = HasBias ? bias[q] : 0.f;
+        if (i + Width <= size)
+        {
+            ScalePack<T, Width> x = *reinterpret_cast<const ScalePack<T, Width>*>(ptr);
+            #pragma unroll
+            for (int k = 0; k < Width; ++k)
+                x.v[k] = scale_apply<HasBias>(x.v[k], factor, offset);
+            *reinterpret_cast<ScalePack<T, Width>*>(ptr) = x;
+        }
+        else
+        {
+            for (unsigned int k = 0; k < size - i; ++k)
+                ptr[k] = scale_apply<HasBias>(ptr[k], factor, offset);
+        }
+    }
+}
+
+static bool scale_aligned(const CudaMat& blob, size_t alignment)
+{
+    return blob.refcount || (reinterpret_cast<size_t>(blob.gpu_data) % alignment == 0);
+}
+
+template<int Width, bool HasBias, typename T, typename S>
+static int scale_launch_segments(T* data, const S* scale, const float* bias, int segments, int size, size_t stride)
+{
+    const int vectors = 1 + (size - 1) / Width;
+    // Let short rows share a block. The grid-stride loop handles >65535 groups.
+    unsigned int lanes = 128;
+    while (lanes > 1 && lanes / 2 >= (unsigned int)vectors)
+        lanes /= 2;
+
+    const dim3 threads_per_block(lanes, 128 / lanes);
+    const unsigned int groups = 1 + (segments - 1) / threads_per_block.y;
+    const dim3 blocks_per_grid(1 + (vectors - 1) / lanes, groups < 65535 ? groups : 65535);
+    scale_inplace_segments_kernel<Width, HasBias><<<blocks_per_grid, threads_per_block>>>(
+        data, scale, bias, segments, size, stride);
     return scale_check_launch();
 }
 
-template<bool HasBias>
-int scale_cuda_launch_segment(float* data, const float* scale, const float* bias,
-                              int segment_count, int segment_size, size_t segment_stride, bool vector_safe)
+template<bool HasBias, typename T, typename S>
+static int scale_launch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments)
 {
-    if (segment_count <= 0 || segment_size <= 0)
-        return 0;
+    T* data = static_cast<T*>(input.gpu_data);
+    const S* scale = static_cast<const S*>(scales.gpu_data);
+    const float* bias = HasBias ? static_cast<const float*>(biases.gpu_data) : nullptr;
+    if (input.dims == 1 || (input.dims == 2 && input.w == 1))
+    {
+        const int threads_per_block = 128;
+        const bool aligned = scale_aligned(input, 4 * sizeof(T)) && scale_aligned(scales, 4 * sizeof(S))
+                             && (!HasBias || scale_aligned(biases, 4 * sizeof(float)));
+        const int blocks_per_grid = 1 + (segments - 1) / (threads_per_block * (aligned ? 4 : 1));
+        if (aligned)
+            scale_inplace_elements_kernel<4, HasBias><<<blocks_per_grid, threads_per_block>>>(data, scale, bias, segments);
+        else
+            scale_inplace_elements_kernel<1, HasBias><<<blocks_per_grid, threads_per_block>>>(data, scale, bias, segments);
+        return scale_check_launch();
+    }
 
-    const int block_size = 256;
-    const int work_size = vector_safe ? (segment_size + 3) / 4 : segment_size;
-    int blocks_per_segment = (work_size + block_size - 1) / block_size;
-    if (blocks_per_segment <= 0)
-        blocks_per_segment = 1;
-    if (blocks_per_segment > 1024)
-        blocks_per_segment = 1024;
-
-    const long long grid_size = (long long)blocks_per_segment * segment_count;
-    if (grid_size > 2147483647LL)
-        return -1;
-
-    if (vector_safe)
-        scale_segment_vector_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
-    else
-        scale_segment_scalar_kernel<HasBias><<<(int)grid_size, block_size>>>(data, scale, bias, segment_size, segment_stride, blocks_per_segment);
-
-    return scale_check_launch();
+    const int size = input.dims == 2 ? input.w : input.w * input.h * input.d;
+    const size_t stride = input.dims == 2 ? (size_t)input.w : input.cstep;
+    // Owned channels are 16-byte aligned, whereas rows and views can have
+    // arbitrary strides. Never let a vector cross a segment boundary.
+    const bool aligned_channels = input.dims >= 3 && input.refcount;
+    if constexpr (sizeof(T) == 2)
+    {
+        if (size >= 512 && (aligned_channels || (stride % 8 == 0 && scale_aligned(input, 16))))
+            return scale_launch_segments<8, HasBias>(data, scale, bias, segments, size, stride);
+    }
+    if (size >= 4 && (aligned_channels || (stride % 4 == 0 && scale_aligned(input, 4 * sizeof(T)))))
+        return scale_launch_segments<4, HasBias>(data, scale, bias, segments, size, stride);
+    return scale_launch_segments<1, HasBias>(data, scale, bias, segments, size, stride);
 }
 
-template<bool HasBias>
-int scale_cuda_launch(float* data, const float* scale, const float* bias, int dims,
-                      int w, int h, int d, int c, size_t cstep)
+template<typename T>
+static int scale_dispatch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments, bool has_bias)
 {
-    const bool pointer_aligned = (reinterpret_cast<size_t>(data) & 15) == 0;
-
-    if (dims == 1)
-        return scale_cuda_launch_element<HasBias>(data, scale, bias, w, pointer_aligned);
-
-    if (dims == 2)
-        return scale_cuda_launch_segment<HasBias>(data, scale, bias, h, w, (size_t)w,
-                                                  pointer_aligned && w % 4 == 0);
-
-    if (dims == 3 || dims == 4)
-        return scale_cuda_launch_segment<HasBias>(data, scale, bias, c, w * h * d, cstep,
-                                                  pointer_aligned && cstep % 4 == 0);
-
-    return -1;
+    if (scales.elemsize == sizeof(float))
+        return has_bias ? scale_launch<true, T, float>(input, scales, biases, segments)
+                        : scale_launch<false, T, float>(input, scales, biases, segments);
+    return has_bias ? scale_launch<true, T, T>(input, scales, biases, segments)
+                    : scale_launch<false, T, T>(input, scales, biases, segments);
 }
 
 } // namespace
-
-template<typename T>
-__global__ static void scale_inplace_storage_kernel(T* data, const float* scale, const T* dynamic_scale, const float* bias,
-                                                    int count, int size, size_t stride)
-{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count)
-        return;
-    const int q = i / size;
-    const size_t offset = q * stride + (i - q * size);
-    const float factor = dynamic_scale ? (float)dynamic_scale[q] : scale[q];
-    const float x = data[offset];
-    data[offset] = bias ? scale_cuda_apply_bias(x, factor, bias[q]) : scale_cuda_apply(x, factor);
-}
-
-template<typename T>
-static int scale_launch_storage(CudaMat& input, const CudaMat& scales, const float* bias, int channels)
-{
-    const int size = input.dims == 1 ? 1 : input.dims == 2 ? input.w : input.w * input.h * input.d;
-    const size_t stride = input.dims <= 2 ? size : input.cstep;
-    const int count = size * channels;
-    const float* scale = scales.elemsize == 4u ? static_cast<const float*>(scales.gpu_data) : nullptr;
-    const T* dynamic_scale = scale ? nullptr : static_cast<const T*>(scales.gpu_data);
-    const int threads_per_block = 256;
-    const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-    scale_inplace_storage_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<T*>(input.gpu_data), scale, dynamic_scale, bias, count, size, stride);
-    return scale_check_launch();
-}
 
 int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, const Option& opt)
 {
@@ -297,27 +210,11 @@ int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const Cud
         return -100;
     }
 
-    float* data = static_cast<float*>(input_blob.gpu_data);
-    const float* scale = static_cast<const float*>(scale_data.gpu_data);
-    const float* bias = has_bias ? static_cast<const float*>(bias_data.gpu_data) : 0;
-
-    if (input_blob.elemsize == 2u)
-    {
-        if (opt.use_bf16_storage)
-            return scale_launch_storage<ScaleStorage16<true>>(input_blob, scale_data, bias, required_scale_count);
-        return scale_launch_storage<ScaleStorage16<false>>(input_blob, scale_data, bias, required_scale_count);
-    }
-
-    if (has_bias)
-    {
-        return scale_cuda_launch<true>(data, scale, bias, input_blob.dims,
-                                       input_blob.w, input_blob.h, input_blob.d, input_blob.c,
-                                       input_blob.cstep);
-    }
-
-    return scale_cuda_launch<false>(data, scale, bias, input_blob.dims,
-                                    input_blob.w, input_blob.h, input_blob.d, input_blob.c,
-                                    input_blob.cstep);
+    if (input_blob.elemsize == sizeof(float))
+        return scale_dispatch<float>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
+    if (opt.use_bf16_storage)
+        return scale_dispatch<ScaleStorage16<true>>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
+    return scale_dispatch<ScaleStorage16<false>>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
 }
 
 } // namespace ncnn
