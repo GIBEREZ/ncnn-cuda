@@ -131,6 +131,52 @@ static __device__ void rotary_store(void* data, size_t offset, bool narrow, floa
         static_cast<float*>(data)[offset] = value;
 }
 
+template<bool bf16>
+static __device__ float2 rotary_unpack2(ushort2 v)
+{
+    return make_float2(rotary_load<bf16>(&v, 0, true), rotary_load<bf16>(&v, 1, true));
+}
+
+// Each thread rotates two neighbouring pairs in each of two heads. The heads
+// share the table lookups and conversions, including both halves of a 2D cache.
+template<bool bf16, bool separate_halves>
+static __global__ void rotaryembed_two_heads_kernel(const ushort2* input, const ushort2* cosine, const ushort2* sine,
+                                                    ushort2* output, int tokens, int heads, int input_step, int output_step)
+{
+    const int token = blockIdx.x * blockDim.y + threadIdx.y;
+    if (token >= tokens)
+        return;
+
+    // Offsets and channel strides are in ushort2 units.
+    const int half_vectors = blockDim.x;
+    const int offset = token * (2 * half_vectors) + threadIdx.x;
+    const int index = separate_halves ? offset : token * half_vectors + threadIdx.x;
+    const float2 c0 = rotary_unpack2<bf16>(cosine[index]);
+    const float2 s0 = rotary_unpack2<bf16>(sine[index]);
+    const float2 c1 = separate_halves ? rotary_unpack2<bf16>(cosine[index + half_vectors]) : c0;
+    const float2 s1 = separate_halves ? rotary_unpack2<bf16>(sine[index + half_vectors]) : s0;
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+    {
+        const int head = blockIdx.y * 2 + i;
+        if (i == 1 && head >= heads)
+            return;
+
+        const int src = head * input_step + offset;
+        const float2 a = rotary_unpack2<bf16>(input[src]);
+        const float2 b = rotary_unpack2<bf16>(input[src + half_vectors]);
+        ushort2 y0, y1;
+        rotary_store<bf16>(&y0, 0, true, __fmul_rn(a.x, c0.x) - __fmul_rn(b.x, s0.x));
+        rotary_store<bf16>(&y0, 1, true, __fmul_rn(a.y, c0.y) - __fmul_rn(b.y, s0.y));
+        rotary_store<bf16>(&y1, 0, true, __fmul_rn(a.x, s1.x) + __fmul_rn(b.x, c1.x));
+        rotary_store<bf16>(&y1, 1, true, __fmul_rn(a.y, s1.y) + __fmul_rn(b.y, c1.y));
+        const int dst = head * output_step + offset;
+        output[dst] = y0;
+        output[dst + half_vectors] = y1;
+    }
+}
+
 template<bool bf16, bool half_arithmetic>
 static __global__ void rotaryembed_storage_kernel(const void* input, const void* cosine, const void* sine, void* output,
                                                    int width, int height, int heads, size_t cstep, size_t output_cstep, int cos_w, int sin_w,
@@ -305,7 +351,29 @@ int rotaryembed_cuda(const CudaMat& input_blob, const CudaMat& cos_cache, const 
     float* output = static_cast<float*>(output_blob.gpu_data);
     const int cache_w = cos_cache.w;
 
-    if (input_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w
+    // Eight tokens per block. Multiples of 16 fill whole warps, and 2048
+    // token/head rows provide at least 128 blocks after grouping heads.
+    if (!interleaved && rows >= 2048 && seqlen >= 64 && num_heads >= 2 && num_heads <= 2 * 65535
+        && embed_dim >= 32 && embed_dim <= 128 && embed_dim % 16 == 0
+        && input_blob.elemsize == 2u && cos_cache.elemsize == 2u && sin_cache.elemsize == 2u
+        && (opt.use_bf16_storage || !opt.use_fp16_arithmetic)
+        && (cache_w == half || cache_w == embed_dim) && sin_cache.w == cache_w
+        && (input_blob.cstep | output_blob.cstep) % 2 == 0
+        && (((uintptr_t)input | (uintptr_t)cos_ptr | (uintptr_t)sin_ptr | (uintptr_t)output) % alignof(ushort2)) == 0)
+    {
+        const dim3 threads_per_block(embed_dim / 4, 8);
+        const dim3 blocks_per_grid((seqlen + 7) / 8, (num_heads + 1) / 2);
+        const bool full = cache_w == embed_dim;
+        auto kernel = opt.use_bf16_storage
+                          ? (full ? rotaryembed_two_heads_kernel<true, true> : rotaryembed_two_heads_kernel<true, false>)
+                          : (full ? rotaryembed_two_heads_kernel<false, true> : rotaryembed_two_heads_kernel<false, false>);
+        kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const ushort2*>(input_blob.gpu_data),
+                                                       static_cast<const ushort2*>(cos_cache.gpu_data),
+                                                       static_cast<const ushort2*>(sin_cache.gpu_data),
+                                                       static_cast<ushort2*>(output_blob.gpu_data),
+                                                       seqlen, num_heads, (int)(input_blob.cstep / 2), (int)(output_blob.cstep / 2));
+    }
+    else if (input_blob.elemsize == 2u || cos_cache.elemsize == 2u || sin_cache.elemsize == 2u || sin_cache.w != cache_w
         || input_blob.cstep != output_blob.cstep)
     {
         const dim3 block = rotaryembed_block(half);
