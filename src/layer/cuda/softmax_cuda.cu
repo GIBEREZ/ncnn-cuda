@@ -155,11 +155,13 @@ __device__ __forceinline__ float block_reduce_max(float value, float* shared)
         shared[warp] = value;
     __syncthreads();
 
-    value = lane < BLOCK_SIZE / 32 ? shared[lane] : -FLT_MAX;
     if (warp == 0)
+    {
+        value = lane < BLOCK_SIZE / 32 ? shared[lane] : -FLT_MAX;
         value = warp_reduce_max(value);
-    if (threadIdx.x == 0)
-        shared[0] = value;
+        if (lane == 0)
+            shared[0] = value;
+    }
     __syncthreads();
 
     const float result = shared[0];
@@ -178,11 +180,13 @@ __device__ __forceinline__ float block_reduce_sum(float value, float* shared)
         shared[warp] = value;
     __syncthreads();
 
-    value = lane < BLOCK_SIZE / 32 ? shared[lane] : 0.f;
     if (warp == 0)
+    {
+        value = lane < BLOCK_SIZE / 32 ? shared[lane] : 0.f;
         value = warp_reduce_sum(value);
-    if (threadIdx.x == 0)
-        shared[0] = value;
+        if (lane == 0)
+            shared[0] = value;
+    }
     __syncthreads();
 
     const float result = shared[0];
@@ -228,49 +232,82 @@ __global__ void softmax_thread_kernel(const T* input, T* output, SoftmaxParams p
     }
 }
 
-// A warp owns a contiguous row. Keep both the input and its exponential
-// in the same FP32 register until the final storage conversion.
-template<int ITEMS, typename T>
-__global__ void softmax_row_kernel(const T* input, T* output, int width, int rows, int rows_per_channel, size_t channel_padding)
+// Cache a complete reduction in FP32, including the exponentials. For
+// strided axes, interleave eight independent columns within each warp.
+template<int LANES, int ITEMS, typename T>
+__global__ __launch_bounds__(LANES < 128 ? 128 : LANES) void softmax_row_kernel(const T* input, T* output, SoftmaxParams p, int rows_per_channel, size_t channel_padding)
 {
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (row >= rows)
+    const int width = p.axis_size;
+    int lane = threadIdx.x & (LANES - 1);
+    int row = blockIdx.x * (blockDim.x / LANES);
+    if constexpr (LANES < 32)
+    {
+        const int columns = 32 / LANES;
+        lane = (threadIdx.x & 31) / columns;
+        row += (threadIdx.x / 32) * columns + threadIdx.x % columns;
+    }
+    else
+        row += threadIdx.x / LANES;
+    [[maybe_unused]] unsigned mask = 0xffffffff;
+    if constexpr (LANES < 32)
+        mask = __ballot_sync(mask, row < p.num_groups);
+    if (row >= p.num_groups)
         return;
 
     size_t base = (size_t)row * width;
-    if (channel_padding)
+    if constexpr (LANES < 32)
+        base = softmax_group_base(p, row);
+    else if (channel_padding)
         base += (row / rows_per_channel) * channel_padding;
+    const size_t stride = LANES < 32 ? p.stride : 1;
 
+    [[maybe_unused]] __shared__ float shared[LANES > 32 ? LANES / 32 : 1];
     float values[ITEMS];
     float max_value = -FLT_MAX;
     #pragma unroll
     for (int i = 0; i < ITEMS; i++)
     {
-        const int x = lane + i * 32;
-        const float value = x < width ? (float)input[base + x] : -FLT_MAX;
+        const int x = lane + i * LANES;
+        const float value = x < width ? (float)input[base + x * stride] : -FLT_MAX;
         values[i] = value;
         if (value > max_value)
             max_value = value;
     }
-    max_value = warp_reduce_max(max_value);
+    if constexpr (LANES < 32)
+    {
+        for (int offset = 16; offset >= 32 / LANES; offset /= 2)
+            max_value = fmaxf(max_value, __shfl_xor_sync(mask, max_value, offset));
+    }
+    else if constexpr (LANES == 32)
+        max_value = warp_reduce_max(max_value);
+    else
+        max_value = block_reduce_max<LANES>(max_value, shared);
 
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < ITEMS; i++)
     {
         // Exclude tail lanes even when a valid row contains only -FLT_MAX.
-        values[i] = lane + i * 32 < width ? __expf(values[i] - max_value) : 0.f;
+        values[i] = lane + i * LANES < width ? __expf(values[i] - max_value) : 0.f;
         sum += values[i];
     }
-    const float inv_sum = 1.f / warp_reduce_sum(sum);
+    if constexpr (LANES < 32)
+    {
+        for (int offset = 16; offset >= 32 / LANES; offset /= 2)
+            sum += __shfl_xor_sync(mask, sum, offset);
+    }
+    else if constexpr (LANES == 32)
+        sum = warp_reduce_sum(sum);
+    else
+        sum = block_reduce_sum<LANES>(sum, shared);
+    const float inv_sum = 1.f / sum;
 
     #pragma unroll
     for (int i = 0; i < ITEMS; i++)
     {
-        const int x = lane + i * 32;
+        const int x = lane + i * LANES;
         if (x < width)
-            output[base + x] = values[i] * inv_sum;
+            output[base + x * stride] = values[i] * inv_sum;
     }
 }
 
@@ -447,17 +484,30 @@ static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
 template<typename T>
 static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
 {
-    if (p.stride == 1 && (p.axis_size == 56 || (p.axis_size > 128 && p.axis_size <= 256)))
+    if (p.stride == 1 && (p.axis_size == 56 || (p.axis_size > 128 && p.axis_size <= 4096)))
     {
-        const int threads_per_block = 128;
-        const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 32) + 1;
         const int rows_per_channel = p.axis == 0 ? p.num_groups : p.num_groups / p.c;
         const size_t channel_padding = p.c > 1 && p.axis != 0 ? p.cstep - (size_t)rows_per_channel * p.axis_size : 0;
 
-        if (p.axis_size == 56)
-            softmax_row_kernel<2><<<blocks_per_grid, threads_per_block>>>(input, output, p.axis_size, p.num_groups, rows_per_channel, channel_padding);
+        if (p.axis_size <= 256)
+        {
+            const int threads_per_block = 128;
+            const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 32) + 1;
+            if (p.axis_size == 56)
+                softmax_row_kernel<32, 2><<<blocks_per_grid, threads_per_block>>>(input, output, p, rows_per_channel, channel_padding);
+            else
+                softmax_row_kernel<32, 8><<<blocks_per_grid, threads_per_block>>>(input, output, p, rows_per_channel, channel_padding);
+        }
+        else if (p.axis_size <= 1024)
+            softmax_row_kernel<256, 4><<<p.num_groups, 256>>>(input, output, p, rows_per_channel, channel_padding);
         else
-            softmax_row_kernel<8><<<blocks_per_grid, threads_per_block>>>(input, output, p.axis_size, p.num_groups, rows_per_channel, channel_padding);
+            softmax_row_kernel<512, 8><<<p.num_groups, 512>>>(input, output, p, rows_per_channel, channel_padding);
+    }
+    else if (p.stride != 1 && p.num_groups >= 128 && p.axis_size > 16 && p.axis_size <= 64)
+    {
+        const int threads_per_block = 128;
+        const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 4) + 1;
+        softmax_row_kernel<4, 16><<<blocks_per_grid, threads_per_block>>>(input, output, p, 0, 0);
     }
     else if (p.stride != 1 && p.num_groups >= 128)
     {
