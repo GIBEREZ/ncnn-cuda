@@ -21,149 +21,123 @@ static int unaryop_check_launch(const char* path)
     return 0;
 }
 
-template<int OpType>
-__device__ __forceinline__ float unaryop_apply(float x)
+static __device__ __forceinline__ float unaryop_apply(float x, int op_type)
 {
-    if (OpType == UnaryOp::Operation_ABS)
-        return fabsf(x);
-    if (OpType == UnaryOp::Operation_NEG)
-        return -x;
-    if (OpType == UnaryOp::Operation_FLOOR)
-        return floorf(x);
-    if (OpType == UnaryOp::Operation_CEIL)
-        return ceilf(x);
-    if (OpType == UnaryOp::Operation_SQUARE)
-        return x * x;
-    if (OpType == UnaryOp::Operation_SQRT)
-        return sqrtf(x);
-    if (OpType == UnaryOp::Operation_RSQRT)
-        return 1.0f / sqrtf(x);
-    if (OpType == UnaryOp::Operation_EXP)
-        return expf(x);
-    if (OpType == UnaryOp::Operation_LOG)
-        return logf(x);
-    if (OpType == UnaryOp::Operation_SIN)
-        return sinf(x);
-    if (OpType == UnaryOp::Operation_COS)
-        return cosf(x);
-    if (OpType == UnaryOp::Operation_TAN)
-        return tanf(x);
-    if (OpType == UnaryOp::Operation_ASIN)
-        return asinf(x);
-    if (OpType == UnaryOp::Operation_ACOS)
-        return acosf(x);
-    if (OpType == UnaryOp::Operation_ATAN)
-        return atanf(x);
-    if (OpType == UnaryOp::Operation_RECIPROCAL)
-        return 1.0f / x;
-    if (OpType == UnaryOp::Operation_TANH)
-        return tanhf(x);
-    if (OpType == UnaryOp::Operation_LOG10)
-        return log10f(x);
-    if (OpType == UnaryOp::Operation_ROUND)
-        return rintf(x);
-    if (OpType == UnaryOp::Operation_TRUNC)
-        return truncf(x);
-    if (OpType == UnaryOp::Operation_SIGN)
-        return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f;
-    if (OpType == UnaryOp::Operation_EXPM1)
-        return expm1f(x);
-    if (OpType == UnaryOp::Operation_SINH)
-        return sinhf(x);
-    if (OpType == UnaryOp::Operation_ASINH)
-        return asinhf(x);
-    if (OpType == UnaryOp::Operation_COSH)
-        return coshf(x);
-    if (OpType == UnaryOp::Operation_ACOSH)
-        return acoshf(x);
-    if (OpType == UnaryOp::Operation_ATANH)
-        return atanhf(x);
-    if (OpType == UnaryOp::Operation_LOG1P)
-        return log1pf(x);
-
-    return x;
-}
-
-template<int OpType>
-__global__ void unaryop_fp32_kernel(const float* input, float* output, int size)
-{
-    const int index = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    if (index + 7 < size)
+    switch (op_type)
     {
-        const float4 v0 = *reinterpret_cast<const float4*>(input + index);
-        const float4 v1 = *reinterpret_cast<const float4*>(input + index + 4);
-        float4 result0;
-        float4 result1;
-        result0.x = unaryop_apply<OpType>(v0.x);
-        result0.y = unaryop_apply<OpType>(v0.y);
-        result0.z = unaryop_apply<OpType>(v0.z);
-        result0.w = unaryop_apply<OpType>(v0.w);
-        result1.x = unaryop_apply<OpType>(v1.x);
-        result1.y = unaryop_apply<OpType>(v1.y);
-        result1.z = unaryop_apply<OpType>(v1.z);
-        result1.w = unaryop_apply<OpType>(v1.w);
-        *reinterpret_cast<float4*>(output + index) = result0;
-        *reinterpret_cast<float4*>(output + index + 4) = result1;
-    }
-    else if (index + 3 < size)
-    {
-        const float4 v = *reinterpret_cast<const float4*>(input + index);
-        float4 result;
-        result.x = unaryop_apply<OpType>(v.x);
-        result.y = unaryop_apply<OpType>(v.y);
-        result.z = unaryop_apply<OpType>(v.z);
-        result.w = unaryop_apply<OpType>(v.w);
-        *reinterpret_cast<float4*>(output + index) = result;
-    }
-    else
-    {
-        for (int i = index; i < size; i++)
-        {
-            output[i] = unaryop_apply<OpType>(input[i]);
-        }
+    case UnaryOp::Operation_ABS: return fabsf(x);
+    case UnaryOp::Operation_NEG: return -x;
+    case UnaryOp::Operation_FLOOR: return floorf(x);
+    case UnaryOp::Operation_CEIL: return ceilf(x);
+    case UnaryOp::Operation_SQUARE: return x * x;
+    case UnaryOp::Operation_SQRT: return sqrtf(x);
+    case UnaryOp::Operation_RSQRT: return 1.0f / sqrtf(x);
+    case UnaryOp::Operation_EXP: return expf(x);
+    case UnaryOp::Operation_LOG: return logf(x);
+    case UnaryOp::Operation_SIN: return sinf(x);
+    case UnaryOp::Operation_COS: return cosf(x);
+    case UnaryOp::Operation_TAN: return tanf(x);
+    case UnaryOp::Operation_ASIN: return asinf(x);
+    case UnaryOp::Operation_ACOS: return acosf(x);
+    case UnaryOp::Operation_ATAN: return atanf(x);
+    case UnaryOp::Operation_RECIPROCAL: return 1.0f / x;
+    case UnaryOp::Operation_TANH: return tanhf(x);
+    case UnaryOp::Operation_LOG10: return log10f(x);
+    case UnaryOp::Operation_ROUND: return rintf(x);
+    case UnaryOp::Operation_TRUNC: return truncf(x);
+    case UnaryOp::Operation_SIGN: return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f;
+    case UnaryOp::Operation_EXPM1: return expm1f(x);
+    case UnaryOp::Operation_SINH: return sinhf(x);
+    case UnaryOp::Operation_ASINH: return asinhf(x);
+    case UnaryOp::Operation_COSH: return coshf(x);
+    case UnaryOp::Operation_ACOSH: return acoshf(x);
+    case UnaryOp::Operation_ATANH: return atanhf(x);
+    case UnaryOp::Operation_LOG1P: return log1pf(x);
+    default: return x;
     }
 }
 
-template<int OpType, bool bf16>
-static __global__ void unaryop_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
-                                        int input_padding, int output_padding)
+static __device__ __forceinline__ __half unaryop_apply(__half x, int op_type)
+{
+    return __float2half_rn(unaryop_apply(__half2float(x), op_type));
+}
+
+static __device__ __forceinline__ unsigned short unaryop_apply(unsigned short x, int op_type)
+{
+    const float y = unaryop_apply(__uint_as_float((unsigned int)x << 16), op_type);
+    // Match ncnn::float32_to_bfloat16, including halfway values.
+    return (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16);
+}
+
+template<typename T, int Lanes>
+struct alignas(sizeof(T) * Lanes) UnaryOpPack
+{
+    T values[Lanes];
+};
+
+template<int OpType, typename T, int Lanes>
+static __global__ void unaryop_kernel(const UnaryOpPack<T, Lanes>* input, UnaryOpPack<T, Lanes>* output, int count)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count)
         return;
 
-    const int q = input_padding || output_padding ? i / channel_size : 0;
-    const unsigned short bits = input[i + q * input_padding];
-    const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-    const float y = unaryop_apply<OpType>(x);
-    output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
-                                         : __half_as_ushort(__float2half_rn(y));
+    UnaryOpPack<T, Lanes> v = input[i];
+    #pragma unroll
+    for (int j = 0; j < Lanes; ++j)
+        v.values[j] = unaryop_apply(v.values[j], OpType);
+    output[i] = v;
+}
+
+// Share one fallback per storage type. Views need not start at a vector
+// boundary and the gaps on either side may belong to another tensor.
+template<typename T>
+static __global__ void unaryop_strided_kernel(const T* input, T* output, int count, int channel_size,
+                                             size_t input_padding, size_t output_padding, int op_type)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = channel_size == 1 ? i : i / channel_size;
+    output[i + q * output_padding] = unaryop_apply(input[i + q * input_padding], op_type);
+}
+
+template<int OpType, typename T>
+static void unaryop_launch_typed(const CudaMat& input, CudaMat& output)
+{
+    const int threads_per_block = 128;
+    const int channel_size = input.w * input.h * input.d;
+    // Full CudaMats own their aligned channel padding. Skip even owned
+    // padding when a tiny plane would spend most of its work on gaps.
+    if (input.refcount && output.refcount && input.cstep == output.cstep && input.cstep <= (size_t)channel_size * 2)
+    {
+        // Keep expensive math to four independent values per thread.
+        constexpr bool simple = OpType <= UnaryOp::Operation_SQUARE || (OpType >= UnaryOp::Operation_ROUND && OpType <= UnaryOp::Operation_SIGN);
+        constexpr int lanes = simple ? 16 / sizeof(T) : 4;
+        using Pack = UnaryOpPack<T, lanes>;
+        const int count = input.total() / lanes;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        unaryop_kernel<OpType><<<blocks_per_grid, threads_per_block>>>(static_cast<const Pack*>(input.gpu_data), static_cast<Pack*>(output.gpu_data), count);
+    }
+    else
+    {
+        const int count = channel_size * input.c;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        unaryop_strided_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input.gpu_data), static_cast<T*>(output.gpu_data),
+                                                                      count, channel_size, input.cstep - channel_size, output.cstep - channel_size, OpType);
+    }
 }
 
 template<int OpType>
 static void unaryop_launch(const CudaMat& input, CudaMat& output, bool bf16)
 {
-    const int threads_per_block = 256;
     if (input.elemsize == sizeof(float))
-    {
-        const int size = input.total();
-        const int blocks_per_grid = 1 + (size - 1) / (threads_per_block * 8);
-        unaryop_fp32_kernel<OpType><<<blocks_per_grid, threads_per_block>>>(
-            static_cast<const float*>(input.gpu_data), static_cast<float*>(output.gpu_data), size);
-        return;
-    }
-
-    const int channel_size = input.w * input.h * input.d;
-    const int count = channel_size * input.c;
-    const int input_padding = (int)input.cstep - channel_size;
-    const int output_padding = (int)output.cstep - channel_size;
-    const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-    const unsigned short* src = static_cast<const unsigned short*>(input.gpu_data);
-    unsigned short* dst = static_cast<unsigned short*>(output.gpu_data);
-    if (bf16)
-        unaryop_16_kernel<OpType, true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
+        unaryop_launch_typed<OpType, float>(input, output);
+    else if (bf16)
+        unaryop_launch_typed<OpType, unsigned short>(input, output);
     else
-        unaryop_16_kernel<OpType, false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding);
+        unaryop_launch_typed<OpType, __half>(input, output);
 }
 
 int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, const Option& opt)
