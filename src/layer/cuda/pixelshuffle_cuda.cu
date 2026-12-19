@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -22,75 +23,56 @@ static int pixelshuffle_check_launch()
 
 namespace {
 
-template<int UPSCALE_FACTOR, int MODE>
-__device__ __forceinline__ int source_channel(int output_channel, int sh, int sw, int output_channels)
-{
-    if constexpr (MODE == 0)
-        return output_channel * UPSCALE_FACTOR * UPSCALE_FACTOR + sh * UPSCALE_FACTOR + sw;
-
-    return (sh * UPSCALE_FACTOR + sw) * output_channels + output_channel;
-}
-
-template<int UPSCALE_FACTOR, int MODE, typename Vec2, typename T>
-__global__ void pixelshuffle_vec2_kernel(const T* __restrict__ bottom,
-                                         T* __restrict__ top,
-                                         int w,
-                                         int outh,
-                                         int outc,
-                                         size_t in_cstep,
-                                         size_t out_cstep)
+// Each thread interleaves adjacent horizontal phases for a group of source
+// pixels. The two layouts differ only in the phase and channel strides.
+template<int FACTOR, int GROUP, typename Input, typename Output>
+__global__ void pixelshuffle_interleave_kernel(const Input* __restrict__ bottom,
+                                               Output* __restrict__ top,
+                                               int groups,
+                                               int outh,
+                                               size_t phase_step,
+                                               size_t channel_step,
+                                               size_t out_cstep)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int output_y = blockIdx.y;
-    const int output_channel = blockIdx.z;
-    if (x >= w)
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= groups || y >= outh)
         return;
 
-    const int input_y = output_y / UPSCALE_FACTOR;
-    const int sh = output_y - input_y * UPSCALE_FACTOR;
-    const int q0 = source_channel<UPSCALE_FACTOR, MODE>(output_channel, sh, 0, outc);
-    const int q1 = source_channel<UPSCALE_FACTOR, MODE>(output_channel, sh, 1, outc);
+    const int row = y / FACTOR;
+    const int phase = (y - row * FACTOR) * FACTOR;
+    const Input* src = bottom + blockIdx.z * channel_step + phase * phase_step + (size_t)row * groups + x;
+    Output* dst = top + blockIdx.z * out_cstep + ((size_t)y * groups + x) * (FACTOR == 3 ? 3 : 1);
 
-    const size_t input_offset = (size_t)input_y * w + x;
-    const int outw = w * UPSCALE_FACTOR;
-    const size_t output_offset = (size_t)output_channel * out_cstep + (size_t)output_y * outw + (size_t)x * UPSCALE_FACTOR;
-
-    const T v0 = bottom[(size_t)q0 * in_cstep + input_offset];
-    const T v1 = bottom[(size_t)q1 * in_cstep + input_offset];
-    *reinterpret_cast<Vec2*>(top + output_offset) = Vec2{v0, v1};
-}
-
-template<int MODE, typename Vec4, typename T>
-__global__ void pixelshuffle_vec4_kernel(const T* __restrict__ bottom,
-                                         T* __restrict__ top,
-                                         int w,
-                                         int outh,
-                                         int outc,
-                                         size_t in_cstep,
-                                         size_t out_cstep)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int output_y = blockIdx.y;
-    const int output_channel = blockIdx.z;
-    if (x >= w)
-        return;
-
-    const int input_y = output_y / 4;
-    const int sh = output_y - input_y * 4;
-    const int q0 = source_channel<4, MODE>(output_channel, sh, 0, outc);
-    const int q1 = source_channel<4, MODE>(output_channel, sh, 1, outc);
-    const int q2 = source_channel<4, MODE>(output_channel, sh, 2, outc);
-    const int q3 = source_channel<4, MODE>(output_channel, sh, 3, outc);
-
-    const size_t input_offset = (size_t)input_y * w + x;
-    const int outw = w * 4;
-    const size_t output_offset = (size_t)output_channel * out_cstep + (size_t)output_y * outw + (size_t)x * 4;
-
-    const T v0 = bottom[(size_t)q0 * in_cstep + input_offset];
-    const T v1 = bottom[(size_t)q1 * in_cstep + input_offset];
-    const T v2 = bottom[(size_t)q2 * in_cstep + input_offset];
-    const T v3 = bottom[(size_t)q3 * in_cstep + input_offset];
-    *reinterpret_cast<Vec4*>(top + output_offset) = Vec4{v0, v1, v2, v3};
+    const Input a = src[0];
+    const Input b = src[phase_step];
+    if constexpr (FACTOR == 2)
+    {
+        if constexpr (GROUP == 2)
+            *dst = Output{a.x, b.x, a.y, b.y};
+        else
+            *dst = Output{a, b};
+    }
+    else if constexpr (FACTOR == 3)
+    {
+        const Input c = src[2 * phase_step];
+        if constexpr (GROUP == 4)
+        {
+            dst[0] = Output{a.x, b.x, c.x, a.y};
+            dst[1] = Output{b.y, c.y, a.z, b.z};
+            dst[2] = Output{c.z, a.w, b.w, c.w};
+        }
+        else
+        {
+            dst[0] = a;
+            dst[1] = b;
+            dst[2] = c;
+        }
+    }
+    else
+    {
+        *dst = Output{a, b, src[2 * phase_step], src[3 * phase_step]};
+    }
 }
 
 template<typename T>
@@ -127,27 +109,27 @@ __global__ void pixelshuffle_scalar_kernel(const T* __restrict__ bottom,
     }
 }
 
-template<int MODE, typename T, typename Vec2, typename Vec4>
-static int launch_vec_kernel(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor)
+// A preallocated tensor can be a view with an offset or a custom cstep.
+template<typename Vector>
+static bool pixelshuffle_aligned(const CudaMat& blob)
 {
-    const dim3 threads_per_block(128);
-    const dim3 blocks_per_grid((input_blob.w + threads_per_block.x - 1) / threads_per_block.x, output_blob.h, output_blob.c);
-    const T* bottom = static_cast<const T*>(input_blob.gpu_data);
-    T* top = static_cast<T*>(output_blob.gpu_data);
+    return (reinterpret_cast<uintptr_t>(blob.gpu_data) | (blob.cstep * blob.elemsize)) % alignof(Vector) == 0;
+}
 
-    if (upscale_factor == 2)
-    {
-        pixelshuffle_vec2_kernel<2, MODE, Vec2><<<blocks_per_grid, threads_per_block>>>(
-            bottom, top, input_blob.w, output_blob.h, output_blob.c,
-            input_blob.cstep, output_blob.cstep);
-    }
-    else
-    {
-        pixelshuffle_vec4_kernel<MODE, Vec4><<<blocks_per_grid, threads_per_block>>>(
-            bottom, top, input_blob.w, output_blob.h, output_blob.c,
-            input_blob.cstep, output_blob.cstep);
-    }
-
+template<int FACTOR, int GROUP, typename Input, typename Output>
+static int launch_interleave(const CudaMat& input_blob, CudaMat& output_blob, int mode)
+{
+    const int groups = input_blob.w / GROUP;
+    const size_t in_cstep = input_blob.cstep / GROUP;
+    const size_t phase_step = mode == 0 ? in_cstep : in_cstep * output_blob.c;
+    const size_t channel_step = mode == 0 ? in_cstep * FACTOR * FACTOR : in_cstep;
+    const size_t out_cstep = output_blob.cstep * output_blob.elemsize / sizeof(Output);
+    const dim3 threads_per_block = groups <= 16 ? dim3(16, 8) : dim3(32, 4);
+    const dim3 blocks_per_grid((groups + threads_per_block.x - 1) / threads_per_block.x,
+                               (output_blob.h + threads_per_block.y - 1) / threads_per_block.y, output_blob.c);
+    pixelshuffle_interleave_kernel<FACTOR, GROUP><<<blocks_per_grid, threads_per_block>>>(
+        static_cast<const Input*>(input_blob.gpu_data), static_cast<Output*>(output_blob.gpu_data),
+        groups, output_blob.h, phase_step, channel_step, out_cstep);
     return pixelshuffle_check_launch();
 }
 
@@ -164,31 +146,40 @@ int launch_pixelshuffle(const CudaMat& input_blob, CudaMat& output_blob, int ups
                                                   width, input_blob.c, cudaMemcpyDeviceToDevice, 0);
         if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  CUDA device copy failed: %s", cudaGetErrorString(err));
+            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  CUDA device copy failed  %s", cudaGetErrorString(err));
             return -1;
         }
         return 0;
     }
 
-    int ret;
-    if ((upscale_factor == 2 || upscale_factor == 4)
-        && output_blob.h <= 65535 && output_blob.c <= 65535)
-        ret = mode == 0 ? launch_vec_kernel<0, T, Vec2, Vec4>(input_blob, output_blob, upscale_factor)
-                        : launch_vec_kernel<1, T, Vec2, Vec4>(input_blob, output_blob, upscale_factor);
-    else
+    if (output_blob.h <= 65535 * 4 && output_blob.c <= 65535)
     {
-        const dim3 threads_per_block(32, 8);
-        const unsigned int blocks_y = (output_blob.h + threads_per_block.y - 1) / threads_per_block.y;
-        const dim3 blocks_per_grid((output_blob.w + threads_per_block.x - 1) / threads_per_block.x,
-                                   blocks_y < 65535 ? blocks_y : 65535, output_blob.c < 65535 ? output_blob.c : 65535);
-        pixelshuffle_scalar_kernel<<<blocks_per_grid, threads_per_block>>>(
-            bottom, top, input_blob.w, upscale_factor,
-            output_blob.w, output_blob.h, output_blob.c,
-            input_blob.cstep, output_blob.cstep, mode);
-        ret = pixelshuffle_check_launch();
+        if (upscale_factor == 2)
+        {
+            if (input_blob.w % 2 == 0 && pixelshuffle_aligned<Vec2>(input_blob) && pixelshuffle_aligned<Vec4>(output_blob))
+                return launch_interleave<2, 2, Vec2, Vec4>(input_blob, output_blob, mode);
+            if (pixelshuffle_aligned<Vec2>(output_blob))
+                return launch_interleave<2, 1, T, Vec2>(input_blob, output_blob, mode);
+        }
+        if (upscale_factor == 3)
+        {
+            if (input_blob.w % 4 == 0 && pixelshuffle_aligned<Vec4>(input_blob) && pixelshuffle_aligned<Vec4>(output_blob))
+                return launch_interleave<3, 4, Vec4, Vec4>(input_blob, output_blob, mode);
+            return launch_interleave<3, 1, T, T>(input_blob, output_blob, mode);
+        }
+        if (upscale_factor == 4 && pixelshuffle_aligned<Vec4>(output_blob))
+            return launch_interleave<4, 1, T, Vec4>(input_blob, output_blob, mode);
     }
 
-    return ret;
+    const dim3 threads_per_block(32, 8);
+    const unsigned int blocks_y = (output_blob.h + threads_per_block.y - 1) / threads_per_block.y;
+    const dim3 blocks_per_grid((output_blob.w + threads_per_block.x - 1) / threads_per_block.x,
+                               blocks_y < 65535 ? blocks_y : 65535, output_blob.c < 65535 ? output_blob.c : 65535);
+    pixelshuffle_scalar_kernel<<<blocks_per_grid, threads_per_block>>>(
+        bottom, top, input_blob.w, upscale_factor,
+        output_blob.w, output_blob.h, output_blob.c,
+        input_blob.cstep, output_blob.cstep, mode);
+    return pixelshuffle_check_launch();
 }
 
 } // namespace
