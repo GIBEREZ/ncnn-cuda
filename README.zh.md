@@ -39,7 +39,7 @@ int main()
 }
 ```
 
-使用 [pnnx](tools/pnnx) 可将 PyTorch 或 ONNX 模型转换为 ncnn 格式。实际可用的存储、运算和累加精度取决于算子实现与 GPU 能力。
+使用 [pnnx](tools/pnnx) 可将 PyTorch、ONNX 或 Caffe 模型转换为 ncnn 格式。实际可用的存储、运算和累加精度取决于算子实现与 GPU 能力。
 
 ---
 

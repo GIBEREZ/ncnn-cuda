@@ -43,7 +43,7 @@ int main()
 }
 ```
 
-Use [pnnx](tools/pnnx) to convert PyTorch or ONNX models to ncnn. Available storage, arithmetic and accumulation precisions depend on the operator and GPU.
+Use [pnnx](tools/pnnx) to convert PyTorch, ONNX or Caffe models to ncnn. Available storage, arithmetic and accumulation precisions depend on the operator and GPU.
 
 ---
 
