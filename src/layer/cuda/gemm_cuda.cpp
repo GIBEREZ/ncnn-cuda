@@ -16,6 +16,7 @@ namespace ncnn {
     Gemm_cuda::Gemm_cuda()
     {
         weight_storage = Unprepared;
+        zipserv_base = -1;
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
@@ -57,6 +58,15 @@ namespace ncnn {
 
     int Gemm_cuda::load_param(const ParamDict& pd)
     {
+        // Packed tiles have no matrix dimensions of their own.
+        if (weight_storage == WeightZipServ)
+        {
+            weight_storage = Unprepared;
+            zipserv_base = -1;
+            model_B.release();
+            model_C.release();
+            B_data.release();
+        }
 #if NCNN_WEIGHT_QUANT
         // A new K or format invalidates both the packed stride and scale count.
         if (weight_storage == WeightQuantized)
@@ -88,7 +98,7 @@ namespace ncnn {
         // a different layout and must never be read as this format.
         if ((quantize_term && quantize_term < 400 && quantize_term != 2) || (output_elemtype != 0 && output_elemtype != 1))
         {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed: quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  quantize_term=%d output_elemtype=%d require unsupported precision", quantize_term, output_elemtype);
             return -1;
         }
 
@@ -106,7 +116,7 @@ namespace ncnn {
             || (constantC && constant_broadcast_type_C == 3 && (constantM <= 0 || constantN <= 0 || constantM > INT_MAX / constantN))
             || (constantC && constant_broadcast_type_C == 4 && constantN <= 0))
         {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed: invalid constant shapes or C broadcast type");
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid constant shapes or C broadcast type");
             return -1;
         }
         support_int8_storage = quantize_term == 2 || quantize_term >= 800;
@@ -350,6 +360,7 @@ namespace ncnn {
         model_B.release();
         model_C.release();
         weight_storage = Unprepared;
+        zipserv_base = -1;
         A_data.release();
         B_data.release();
         C_data.release();
@@ -380,10 +391,179 @@ namespace ncnn {
         return ret;
     }
 
-    Gemm_cuda::Storage Gemm_cuda::pipeline_storage(const Option& opt)
+    // ZipServ encodes the same BF16 bits used by the dense upload.
+    static unsigned short gemm_bf16_weight(const Mat& host, int i)
+    {
+        return host.elemsize == 2u ? ((const unsigned short*)host.data)[i] : float32_to_bfloat16(host[i]);
+    }
+
+    // An 8x16 tile follows the B fragment of mma.m16n8k16. When all nonzero
+    // magnitudes fit in 11 bits after rebasing, each lane can read four BF16
+    // weights with one word and one halfword, without an exception stream.
+    static int gemm_pack_compact(const Mat& host, Mat& packed, unsigned origin, int rows, int pitch)
+    {
+        const int count = pitch * rows;
+        packed.create(count + count / 2, (size_t)1u);
+        if (packed.empty())
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  compact ZipServ staging allocation failed");
+            return -100;
+        }
+
+        unsigned* words = (unsigned*)packed.data;
+        unsigned short* low = (unsigned short*)(words + count / 4);
+        for (int n = 0; n < rows; n += 8)
+        {
+            for (int k = 0; k < pitch; k += 16)
+            {
+                if (n >= host.h || k >= host.w)
+                {
+                    memset(words, 0, 128);
+                    memset(low, 0, 64);
+                    words += 32;
+                    low += 32;
+                    continue;
+                }
+                for (int lane = 0; lane < 32; lane++)
+                {
+                    const int start = (n + lane / 4) * host.w + k + (lane % 4) * 2;
+                    unsigned pair[2] = {};
+                    for (int j = 0; j < 4; j++)
+                    {
+                        const int offset = (j / 2) * 8 + j % 2;
+                        const unsigned bits = k + offset < host.w ? gemm_bf16_weight(host, start + offset) : 0;
+                        const unsigned mag = bits & 0x7fff;
+                        // Code zero preserves both signed zeros.
+                        const unsigned code = (bits & 0x8000) | (mag ? mag - origin : 0);
+                        pair[j / 2] |= code << (16 * (j % 2));
+                    }
+                    // Fill the four spare bits per halfword with the second
+                    // pair's sign and upper three magnitude bits.
+                    *words++ = pair[0] | ((pair[1] & 0x07000700u) << 3) | ((pair[1] & 0x80008000u) >> 1);
+                    *low++ = (unsigned short)((pair[1] & 255) | ((pair[1] >> 8) & 0xff00));
+                }
+            }
+        }
+        return 0;
+    }
+
+    static int gemm_pack_zipserv(const Mat& host, Mat& packed, int& base)
+    {
+        const int count = host.w * host.h;
+        int histogram[256] = {};
+        unsigned first_mag = 0x8000;
+        unsigned last_mag = 0;
+        for (int i = 0; i < count; i++)
+        {
+            const unsigned mag = gemm_bf16_weight(host, i) & 0x7fff;
+            histogram[mag >> 7]++;
+            if (mag && mag < first_mag)
+                first_mag = mag;
+            if (mag > last_mag)
+                last_mag = mag;
+        }
+        // Padded columns and reduction tails must still save device memory.
+        const int rows = (host.h + 63) / 64 * 64;
+        const int pitch = (host.w + 31) / 32 * 32;
+        const size_t bytes_compact = (size_t)rows * pitch / 2 * 3;
+        if (last_mag && last_mag - first_mag < 2047 && bytes_compact <= INT_MAX && bytes_compact < (size_t)count * 2)
+        {
+            base = GemmZipCompact | (int)(first_mag - 1);
+            return gemm_pack_compact(host, packed, first_mag - 1, rows, pitch);
+        }
+        if (host.w % 16 != 0)
+            return 0;
+
+        // Codes 0..6 cover the most frequent consecutive exponent range.
+        // Code 7 escapes to a full exponent, including zeros outside the range.
+        int hits = 0;
+        int first = 0;
+        int sum = 0;
+        for (int e = 0; e < 256; e++)
+        {
+            if (e >= 7)
+                sum -= histogram[e - 7];
+            sum += histogram[e];
+            if (e >= 6 && sum > hits)
+            {
+                hits = sum;
+                first = e - 6;
+            }
+        }
+
+        const size_t bytes = count + (size_t)(count / 128) * 56 + (count - hits);
+        if (bytes >= (size_t)count * 2 || bytes > INT_MAX)
+            return 0;
+
+        packed.create((int)bytes, (size_t)1u);
+        if (packed.empty())
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  ZipServ staging allocation failed");
+            return -100;
+        }
+
+        unsigned char* mantissa = packed;
+        unsigned* maps = (unsigned*)(mantissa + count);
+        unsigned* offsets = maps + 12 * (count / 128);
+        unsigned char* exceptions = (unsigned char*)(offsets + 2 * (count / 128));
+        unsigned cursor = 0;
+        for (int n = 0; n < host.h; n += 8)
+        {
+            for (int k = 0; k < host.w; k += 16)
+            {
+                const unsigned start = cursor;
+                unsigned relative = 0;
+                for (int g = 0; g < 4; g++)
+                {
+                    // One group covers two rows. A bit in each byte belongs
+                    // to the same lane, so four codes unpack in parallel.
+                    relative |= (cursor - start) << (g * 8);
+                    unsigned p0 = 0;
+                    unsigned p1 = 0;
+                    unsigned p2 = 0;
+                    for (int j = 0; j < 4; j++)
+                    {
+                        for (int lane = 0; lane < 8; lane++)
+                        {
+                            const int row = n + g * 2 + lane / 4;
+                            const int col = k + (lane % 4) * 2 + (j / 2) * 8 + j % 2;
+                            const unsigned bits = gemm_bf16_weight(host, row * host.w + col);
+                            mantissa[lane * 4 + j] = (unsigned char)((bits & 127) | ((bits >> 8) & 128));
+                            const unsigned exponent = (bits >> 7) & 255;
+                            unsigned code = exponent - first;
+                            if (code >= 7)
+                            {
+                                code = 7;
+                                exceptions[cursor++] = (unsigned char)exponent;
+                            }
+                            const int shift = j * 8 + lane;
+                            p0 |= (code & 1) << shift;
+                            p1 |= ((code >> 1) & 1) << shift;
+                            p2 |= (code >> 2) << shift;
+                        }
+                    }
+                    *maps++ = p0;
+                    *maps++ = p1;
+                    *maps++ = p2;
+                    mantissa += 32;
+                }
+                *offsets++ = start;
+                *offsets++ = relative;
+            }
+        }
+        base = first;
+        return 0;
+    }
+
+    Gemm_cuda::Storage Gemm_cuda::pipeline_storage(const Option& opt) const
     {
         if (opt.use_bf16_storage)
+        {
+            if (opt.use_weight_zipserv && !constantA && constantB && !transA && transB && !output_transpose
+                && constantN % 8 == 0 && constantK % 8 == 0 && (size_t)constantN * constantK >= 32768)
+                return WeightZipServ;
             return WeightBF16;
+        }
 
         // Option enables FP16 storage by default and Net clears fp16_packed.
         // Only opt into FP16 matrix storage for an explicit pack1 pipeline.
@@ -396,20 +576,35 @@ namespace ncnn {
     {
         if (storage == weight_storage)
             return 0;
-        if (weight_storage != Unprepared && ((A_data.empty() && B_data.empty()) || A_data.elemsize == 2u || B_data.elemsize == 2u))
+        const bool bf16 = storage == WeightBF16 || storage == WeightZipServ;
+        const bool same_format = bf16 && (weight_storage == WeightBF16 || weight_storage == WeightZipServ);
+        if (weight_storage != Unprepared && ((A_data.empty() && B_data.empty()) || (!same_format && (A_data.elemsize == 2u || B_data.elemsize == 2u))))
         {
             NCNN_LOGE("  *  CUDA Gemm forward failed  weight storage changed, reload the model");
             return -1;
         }
 
         const bool narrow = storage != WeightFP32;
-        const bool bf16 = storage == WeightBF16;
+        int base = -1;
         CudaMat A;
         CudaMat B;
         int ret = 0;
         if (constantA)
             ret = gemm_cuda_upload(A_data, A, "A", narrow, bf16);
-        if (ret == 0 && constantB)
+        if (storage == WeightZipServ)
+        {
+            if (B_data.empty() || B_data.w != constantK || B_data.h != constantN)
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  incompatible ZipServ weight dimensions");
+                return -1;
+            }
+            Mat packed;
+            ret = gemm_pack_zipserv(B_data, packed, base);
+            if (ret == 0 && !packed.empty())
+                ret = gemm_cuda_upload(packed, B, "ZipServ B", false, false, 1u);
+        }
+        // A non-beneficial pack leaves base negative and uploads ordinary BF16.
+        if (ret == 0 && constantB && base < 0)
             ret = gemm_cuda_upload(B_data, B, "B", narrow, bf16);
         if (ret != 0)
             return ret;
@@ -417,6 +612,7 @@ namespace ncnn {
         model_A = A;
         model_B = B;
         weight_storage = storage;
+        zipserv_base = base;
         return 0;
     }
 
@@ -494,6 +690,27 @@ namespace ncnn {
         return 0;
     }
 
+    int Gemm_cuda::multiply(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                            int M, int N, int K, int broadcast, int base, const Option& opt) const
+    {
+        // Model quantization takes precedence over the activation storage type.
+#if NCNN_WEIGHT_QUANT
+        if (quantize_term >= 400)
+            return gemm_cuda_weight_quantized(A, B, C, output, model_scales, model_input_scales, quant,
+                                              M, N, K, transA, output_transpose, broadcast, alpha, beta, quantize_term, opt);
+#endif // NCNN_WEIGHT_QUANT
+#if NCNN_INT8
+        if (quantize_term == 2)
+            return gemm_cuda_int8(A, B, C, output, M, N, K, transA, transB, output_transpose,
+                                  broadcast, alpha, beta, B_data_int8_scale, opt);
+#endif // NCNN_INT8
+
+        if (base >= 0)
+            return gemm_cuda_zipserv(A, B, C, output, M, N, K, base, broadcast, alpha, beta, opt);
+
+        return gemm_cuda(A, B, C, output, M, N, K, transA, transB, output_transpose, broadcast, alpha, beta, opt);
+    }
+
     int Gemm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
     {
         return run(&input_blob, 1, output_blob, opt);
@@ -536,6 +753,7 @@ namespace ncnn {
         CudaMat direct_B;
         const bool direct = !A_data.empty() || !B_data.empty();
         Storage storage;
+        int base;
         if (direct)
         {
             MutexLockGuard guard(weight_mutex);
@@ -548,20 +766,27 @@ namespace ncnn {
             }
             direct_A = model_A;
             direct_B = model_B;
+            base = zipserv_base;
         }
         else
         {
             storage = weight_storage;
+            base = zipserv_base;
         }
 
         const CudaMat& A = constantA ? (direct ? direct_A : model_A) : inputs[0];
         const CudaMat& B = constantB ? (direct ? direct_B : model_B) : inputs[!constantA];
-        const bool narrow_weights = storage == WeightBF16 || storage == WeightFP16;
+        // Use the encoding of this snapshot. The request alone cannot tell
+        // whether B was compressed, especially for direct forward calls.
+        const bool compressed = base >= 0;
+        const bool bf16 = storage == WeightBF16 || storage == WeightZipServ;
+        const bool narrow_weights = bf16 || storage == WeightFP16;
         const size_t weight_size = storage == WeightINT8 || storage == WeightQuantized ? 1u : narrow_weights ? 2u : 4u;
         const size_t elemsize = has_dynamic ? input_size : weight_size;
-        if ((narrow_weights && input_size == 2u && opt.use_bf16_storage != (storage == WeightBF16))
+        if ((narrow_weights && input_size == 2u && opt.use_bf16_storage != bf16)
             || !gemm_cuda_valid_matrix(A, constantA ? weight_size : elemsize)
-            || !gemm_cuda_valid_matrix(B, constantB ? weight_size : elemsize))
+            || (compressed && !gemm_cuda_valid_rows(A))
+            || !gemm_cuda_valid_matrix(B, compressed ? 1u : constantB ? weight_size : elemsize))
         {
             NCNN_LOGE("  *  CUDA Gemm forward failed  empty matrices or incompatible input storage");
             return -1;
@@ -570,9 +795,9 @@ namespace ncnn {
         const int a_rows = A.dims == 3 ? A.c : A.h;
         const int b_rows = B.dims == 3 ? B.c : B.h;
         const int M = transA ? A.w : a_rows;
-        const int N = transB ? b_rows : B.w;
         const int K = transA ? a_rows : A.w;
-        const int bK = storage == WeightQuantized ? constantK : transB ? B.w : b_rows;
+        const int N = compressed ? constantN : (transB ? b_rows : B.w);
+        const int bK = compressed || storage == WeightQuantized ? constantK : (transB ? B.w : b_rows);
 #if NCNN_WEIGHT_QUANT
         if (quantize_term >= 400 && (storage != WeightQuantized || input_count > (constantC ? 1u : 2u)
                                     || !gemm_cuda_valid_rows(A) || M > INT_MAX / N || M > INT_MAX / constantK))
@@ -603,13 +828,12 @@ namespace ncnn {
         }
 
         const CudaMat empty;
-        const CudaMat& C = constantC ? model_C : input_count == required_inputs + 1 ? inputs[required_inputs]
-                                                                                    : empty;
-        const int broadcast = constantC ? constant_broadcast_type_C : C.empty() ? -1
-                                                                                : gemm_cuda_dynamic_broadcast(C, M, N);
+        const bool dynamic_bias = !constantC && input_count == required_inputs + 1;
+        const CudaMat& C = constantC ? model_C : (dynamic_bias ? inputs[required_inputs] : empty);
+        const int broadcast = constantC ? constant_broadcast_type_C : (C.empty() ? -1 : gemm_cuda_dynamic_broadcast(C, M, N));
         // A dynamic bias may stay FP32 even when the product uses 16-bit inputs.
         const bool valid_bias = gemm_cuda_valid_matrix(C, 4u) || (!constantC && gemm_cuda_valid_matrix(C, elemsize));
-        if (broadcast >= 0 && (!valid_bias || (quantize_term && !gemm_cuda_valid_rows(C))
+        if (broadcast >= 0 && (!valid_bias || ((quantize_term || compressed) && !gemm_cuda_valid_rows(C))
                                || (broadcast == 1 && C.w < M) || (broadcast == 2 && C.h < M)
                                || (broadcast == 3 && (C.w != N || C.h < M)) || (broadcast == 4 && C.w < N)))
         {
@@ -622,22 +846,22 @@ namespace ncnn {
         const int height = output_N1M ? 1 : rows;
         const int channels = output_N1M ? rows : 1;
         const size_t out_elemsize = output_elemtype == 1 ? 4u : elemsize;
-        CudaMat result;
-        if (gemm_cuda_valid_matrix(output, out_elemsize) && output.allocator == opt.blob_cudaallocator && output.w == width && output.h == height && output.d == 1
-            && output.c == channels && output.dims == (output_N1M ? 3 : 2)
-            && (!quantize_term || gemm_cuda_valid_rows(output))
-            && output.refcount && NCNN_XADD(output.refcount, 0) == 1
-            && output.gpu_data != A.gpu_data && output.gpu_data != B.gpu_data && output.gpu_data != C.gpu_data)
+        // A private, compatible output can be written directly. Keep a new
+        // allocation separate until the launch succeeds, including for aliases.
+        const bool reuse = gemm_cuda_valid_matrix(output, out_elemsize) && output.allocator == opt.blob_cudaallocator
+                           && output.w == width && output.h == height && output.d == 1 && output.c == channels
+                           && output.dims == (output_N1M ? 3 : 2)
+                           && ((!quantize_term && !compressed) || gemm_cuda_valid_rows(output))
+                           && output.refcount && NCNN_XADD(output.refcount, 0) == 1
+                           && output.gpu_data != A.gpu_data && output.gpu_data != B.gpu_data && output.gpu_data != C.gpu_data;
+        CudaMat allocated;
+        CudaMat& result = reuse ? output : allocated;
+        if (!reuse)
         {
-            result = output;
-        }
-        else if (output_N1M)
-        {
-            result.create(width, 1, rows, out_elemsize, opt.blob_cudaallocator);
-        }
-        else
-        {
-            result.create(width, rows, out_elemsize, opt.blob_cudaallocator);
+            if (output_N1M)
+                result.create(width, 1, rows, out_elemsize, opt.blob_cudaallocator);
+            else
+                result.create(width, rows, out_elemsize, opt.blob_cudaallocator);
         }
         if (result.empty())
         {
@@ -645,36 +869,28 @@ namespace ncnn {
             return -100;
         }
 
-        // Net passes the global options to forward, even for masked layers.
-        // Never reinterpret a prepared matrix using a different 16-bit type.
-        Option execution = opt;
-        if (narrow_weights)
-        {
-            execution.use_bf16_storage = storage == WeightBF16;
-            execution.use_fp16_storage = storage == WeightFP16;
-        }
+        // Net may pass global options after masking the precision of this layer.
+        // Use the prepared weight type without copying Option on the common path.
         int ret;
-#if NCNN_WEIGHT_QUANT
-        if (quantize_term >= 400)
-            ret = gemm_cuda_weight_quantized(A, B, C, result, model_scales, model_input_scales, quant,
-                                             M, N, K, transA, output_transpose, broadcast, alpha, beta, quantize_term, execution);
+        if (narrow_weights && (opt.use_bf16_storage != bf16 || opt.use_fp16_storage != (storage == WeightFP16)))
+        {
+            Option execution = opt;
+            execution.use_bf16_storage = bf16;
+            execution.use_fp16_storage = storage == WeightFP16;
+            ret = multiply(A, B, C, result, M, N, K, broadcast, base, execution);
+        }
         else
-#endif // NCNN_WEIGHT_QUANT
-#if NCNN_INT8
-        if (quantize_term == 2)
-            ret = gemm_cuda_int8(A, B, C, result, M, N, K, transA, transB, output_transpose,
-                                 broadcast, alpha, beta, B_data_int8_scale, execution);
-        else
-#endif // NCNN_INT8
-            ret = gemm_cuda(A, B, C, result, M, N, K, transA, transB, output_transpose,
-                            broadcast, alpha, beta, execution);
+        {
+            ret = multiply(A, B, C, result, M, N, K, broadcast, base, opt);
+        }
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Gemm forward failed  gemm_cuda returned %d", ret);
+            NCNN_LOGE("  *  CUDA Gemm forward failed  matrix product returned %d", ret);
             return ret;
         }
 
-        output = result;
+        if (!reuse)
+            output = result;
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
                   output.w, output.h, output.d, output.c, output.dims);
         NCNN_LOGE("  *  CUDA Gemm forward done");

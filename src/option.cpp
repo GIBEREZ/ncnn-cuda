@@ -22,6 +22,8 @@ Option::Option()
 
 #if NCNN_CUDA
     use_cuda = false;
+    use_weight_zipserv = false;
+
     blob_cudaallocator = 0;
     workspace_cudaallocator = 0;
     kvcache_cudaallocator = 0;

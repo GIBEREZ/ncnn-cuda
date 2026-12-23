@@ -13,10 +13,18 @@ namespace ncnn {
     // Selected path of the last Gemm submission on this host thread.
     const char* gemm_cuda_last_algorithm();
 
+    // Dense FP32, FP16 and BF16.
     int gemm_cuda(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                   int M, int N, int K, bool transA, bool transB, bool trans_output,
                   int broadcast_type_C, float alpha, float beta, const Option& opt);
 
+    // ZipServ BF16. The low bits hold the magnitude origin or the exponent window.
+    enum { GemmZipCompact = 1 << 16 };
+
+    int gemm_cuda_zipserv(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                          int M, int N, int K, int base, int broadcast_type_C, float alpha, float beta, const Option& opt);
+
+    // NCNN quantized weights. The model format determines the scale layout.
 #if NCNN_INT8
     int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                        int M, int N, int K, bool transA, bool transB, bool trans_output,
@@ -52,7 +60,18 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
 
     private:
-        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8, WeightQuantized };
+        // Cache the requested storage even if compression would not save space.
+        enum Storage
+        {
+            Unprepared,
+            WeightFP32,
+            WeightFP16,
+            WeightBF16,
+            WeightZipServ,
+            WeightINT8,
+            WeightQuantized
+        };
+
 #if NCNN_INT8
         int load_model_int8(const ModelBin& mb);
 #endif // NCNN_INT8
@@ -63,12 +82,15 @@ namespace ncnn {
         CudaMat model_scales;
         CudaMat model_input_scales;
 #endif // NCNN_WEIGHT_QUANT
-        static Storage pipeline_storage(const Option& opt);
+        Storage pipeline_storage(const Option& opt) const;
         int prepare_weights(Storage storage) const;
+        int multiply(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                     int M, int N, int K, int broadcast, int base, const Option& opt) const;
         int run(const CudaMat* inputs, size_t input_count, CudaMat& output, const Option& opt) const;
 
         mutable Mutex weight_mutex;
         mutable Storage weight_storage;
+        mutable int zipserv_base; // Negative for dense or quantized weights.
         mutable CudaMat model_A;
         mutable CudaMat model_B;
         CudaMat model_C;
