@@ -1,28 +1,43 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Compile a private copy of the original entry point with the comparison runner's measurements.
-#define main perf_main_@suite_id@
-#define perf_layer measure_perf_layer
-#include "@case_source@"
-#undef perf_layer
-#undef main
+#include "testutil_cuda.h"
 
-namespace {
-inline int invoke_perf(int (*entry)(), char*)
+#if NCNN_CUDA
+// Import the original headers at global scope before isolating the original
+// entry point. Unqualified perf_layer calls bind to the CUDA runner.
+#include "perfutil.h"
+#include "benchmark.h"
+#include "layer_type.h"
+#include "cpu.h"
+#include "net.h"
+#include "datareader.h"
+#include <float.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace @ns@ {
+using cuda_test::perf_layer;
+
+#include "@upstream_perf_dir@/perf_@name@.cpp"
+
+inline int invoke(int (*entry)())
 {
     return entry();
 }
 
-inline int invoke_perf(int (*entry)(int, char**), char* name)
+inline int invoke(int (*entry)(int, char**))
 {
-    char* args[] = {name, nullptr};
-    return entry(1, args);
+    char name[] = "perf_@name@";
+    char* argv[] = {name, nullptr};
+    return entry(1, argv);
 }
-} // namespace
 
-int run_suite_@suite_id@()
+int run()
 {
-    char name[] = "perf_@suite_name@";
-    return invoke_perf(perf_main_@suite_id@, name);
+    return invoke(main);
 }
+
+} // namespace @ns@
+#endif // NCNN_CUDA

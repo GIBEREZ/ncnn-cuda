@@ -1,0 +1,29 @@
+// Copyright 2026 GIBEREZ
+// SPDX-License-Identifier: BSD-3-Clause
+
+#include "testutil_cuda.h"
+
+#if NCNN_CUDA
+namespace perf_cuda_concat {
+
+using namespace cuda_test;
+
+extern const char layer[] = "Concat";
+
+static void perf_concat(const ncnn::Mat& a, const ncnn::Mat& b, int axis)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, axis);
+    perf_layer(layer, pd, {}, {a, b}, 1, "axis=%d", axis);
+}
+
+int run()
+{
+    perf_concat(RandomMat(57, 55, 32), RandomMat(57, 55, 64), 0);
+    perf_concat(RandomMat(128, 1024), RandomMat(64, 1024), 1);
+
+    return 0;
+}
+
+} // namespace perf_cuda_concat
+#endif // NCNN_CUDA
