@@ -32,6 +32,10 @@ Layer::Layer()
 
     featmask = 0;
 
+#if NCNN_CUDA
+    cudadev = 0;
+#endif // NCNN_CUDA
+
 #if NCNN_VULKAN
     vkdev = 0;
 #endif // NCNN_VULKAN
@@ -103,37 +107,49 @@ int Layer::forward_inplace(Mat& /*bottom_top_blob*/, const Option& /*opt*/) cons
 }
 
 #if NCNN_CUDA
-int Layer::upload_model(const Option& _opt)
+int Layer::upload_model(CudaTransfer& /*cmd*/, const Option& /*opt*/)
 {
     return 0;
 }
 
-int Layer::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+int Layer::forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, CudaCompute& cmd, const Option& opt) const
 {
     if (!support_inplace)
         return -1;
 
-    return 0;
+    top_blobs.resize(bottom_blobs.size());
+    for (int i = 0; i < (int)top_blobs.size(); i++)
+    {
+        cmd.record_clone(bottom_blobs[i], top_blobs[i], opt);
+        if (top_blobs[i].empty())
+            return -100;
+    }
+
+    return forward_inplace(top_blobs, cmd, opt);
 }
 
-int Layer::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+int Layer::forward(const CudaMat& bottom_blob, CudaMat& top_blob, CudaCompute& cmd, const Option& opt) const
 {
-    return 0;
+    if (!support_inplace)
+        return -1;
+
+    cmd.record_clone(bottom_blob, top_blob, opt);
+    if (top_blob.empty())
+        return -100;
+
+    return forward_inplace(top_blob, cmd, opt);
 }
 
-int Layer::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+int Layer::forward_inplace(std::vector<CudaMat>& /*bottom_top_blobs*/, CudaCompute& /*cmd*/, const Option& /*opt*/) const
 {
     return -1;
 }
 
-
-int Layer::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& /*opt*/) const
+int Layer::forward_inplace(CudaMat& /*bottom_top_blob*/, CudaCompute& /*cmd*/, const Option& /*opt*/) const
 {
     return -1;
 }
-
-
-#endif
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 int Layer::upload_model(VkTransfer& /*cmd*/, const Option& /*opt*/)
@@ -577,6 +593,9 @@ Layer* create_layer_cpu(int index)
 #if NCNN_CUDA
 Layer* create_layer_cuda(int index)
 {
+    if (index < 0 || index >= layer_registry_entry_count)
+        return nullptr;
+
     layer_creator_func layer_creator = layer_registry_cuda[index].creator;
     if (!layer_creator)
         return nullptr;

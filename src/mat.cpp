@@ -7,8 +7,11 @@
 #include "layer_type.h"
 
 #if NCNN_CUDA
+#include "command.h"
+#include "gpu.h"
 #include <limits.h>
 #include <new>
+#include <utility>
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -942,640 +945,368 @@ void Mat::create_like(const VkImageMat& im, Allocator* _allocator)
 
 #if NCNN_CUDA
 
-CudaMat::CudaMat() :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-
-}
-
-CudaMat::CudaMat(int w, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, elemsize);
-}
-
-CudaMat::CudaMat(int w, int h, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, h, elemsize);
-}
-
-CudaMat::CudaMat(int w, int h, int c, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, h, c, elemsize);
-}
-
-CudaMat::CudaMat(int w, int h, int d, int c, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, h, d, c, elemsize);
-}
-
-CudaMat::CudaMat(int w, void* data, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, elemsize);
-    cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-}
-
-CudaMat::CudaMat(int w, int h, void* data, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, h, elemsize);
-    cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-    float* host_back = (float*)malloc(w * h * sizeof(float));
-    cudaError error = cudaMemcpy(host_back, gpu_data, w * h * sizeof(float), cudaMemcpyDeviceToHost);
-    if (error != cudaSuccess) {
-        printf("Memcpy D->H failed: %s\n", cudaGetErrorString(error));
-    }
-    printf("Host data (after copy back):\n");
-    for (int i = 0; i < w; i++)
-        printf("%.1f ", host_back[i]);
-}
-
-CudaMat::CudaMat(int w, int h, int c, void* data, size_t elemsize) :
-    elemsize(0), gpu_data(nullptr), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(nullptr), allocator(nullptr)
-{
-    create(w, h, c, elemsize);
-    cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
-}
-
-CudaMat::CudaMat(int w, int h, int d, int c, void* data, size_t elemsize)
-    : CudaMat(w, h, d, c, elemsize)
-{
-    if (empty())
-        return;
-
-    cudaError_t ret = cudaMemcpy(gpu_data, data, total() * elemsize, cudaMemcpyHostToDevice);
-    if (ret == cudaSuccess)
-        ret = cudaDeviceSynchronize();
-    if (ret != cudaSuccess)
-    {
-        NCNN_LOGE("CUDA 4D CudaMat upload failed: %s", cudaGetErrorString(ret));
-        release();
-    }
-}
-
-CudaMat::CudaMat(const Mat& mat)
-    : CudaMat(mat, 0)
+CudaMat::CudaMat()
+    : elemsize(0), gpu_data(0), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(0), allocator(0)
 {
 }
 
-CudaMat::CudaMat(const Mat& mat, CudaAllocator* _allocator)
+CudaMat::CudaMat(int _w, size_t _elemsize, CudaAllocator* _allocator)
     : CudaMat()
 {
-    if (mat.empty())
+    create(_w, _elemsize, _allocator);
+}
+
+CudaMat::CudaMat(int _w, int _h, size_t _elemsize, CudaAllocator* _allocator)
+    : CudaMat()
+{
+    create(_w, _h, _elemsize, _allocator);
+}
+
+CudaMat::CudaMat(int _w, int _h, int _c, size_t _elemsize, CudaAllocator* _allocator)
+    : CudaMat()
+{
+    create(_w, _h, _c, _elemsize, _allocator);
+}
+
+CudaMat::CudaMat(int _w, int _h, int _d, int _c, size_t _elemsize, CudaAllocator* _allocator)
+    : CudaMat()
+{
+    create(_w, _h, _d, _c, _elemsize, _allocator);
+}
+
+CudaMat::CudaMat(const Mat& m)
+    : CudaMat()
+{
+    if (m.empty())
         return;
 
-    create_like(mat, _allocator);
-    if (empty())
+    // Preserve the original precision for legacy callers.
+    int device = -1;
+    const cudaError_t err = cudaGetDevice(&device);
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("CudaMat upload failed to query device: %s", cudaGetErrorString(err));
+        return;
+    }
+
+    const CudaDevice* owner = get_gpu_device_cuda(device);
+    if (!owner)
         return;
 
-    // Copy the common channel padding too; aliases expose the same storage.
-    cudaError_t ret;
-    if (mat.cstep == cstep)
-    {
-        ret = cudaMemcpy(gpu_data, mat.data, cstep * c * elemsize, cudaMemcpyHostToDevice);
-    }
-    else
-    {
-        const size_t copy_bytes = (mat.cstep < cstep ? mat.cstep : cstep) * elemsize;
-        ret = cudaMemcpy2D(gpu_data, cstep * elemsize, mat.data, mat.cstep * elemsize,
-                           copy_bytes, c, cudaMemcpyHostToDevice);
-    }
-    // The caller can release or overwrite the host tensor when the upload returns.
-    if (ret == cudaSuccess)
-        ret = cudaStreamSynchronize(cudaStreamLegacy);
-    if (ret != cudaSuccess)
-    {
-        NCNN_LOGE("CUDA CudaMat upload failed: %s", cudaGetErrorString(ret));
+    Option opt;
+    opt.use_fp16_storage = false;
+    opt.use_bf16_storage = false;
+    CudaTransfer transfer(owner);
+    transfer.record_upload(m, *this, opt, false);
+    if (transfer.submit_and_wait() != 0)
         release();
-    }
 }
 
-CudaMat::CudaMat(const CudaMat& other) :
-    elemsize(other.elemsize), gpu_data(other.gpu_data), w(other.w), h(other.h), d(other.d), c(other.c), dims(other.dims), cstep(other.cstep), alloc_bytes(other.alloc_bytes), refcount(other.refcount), allocator(other.allocator)
+CudaMat::CudaMat(const CudaMat& m)
+    : elemsize(m.elemsize), gpu_data(m.gpu_data), w(m.w), h(m.h), d(m.d), c(m.c), dims(m.dims),
+      cstep(m.cstep), alloc_bytes(m.alloc_bytes), refcount(m.refcount), allocator(m.allocator)
 {
-    if (refcount) NCNN_XADD(refcount, 1);
+    addref();
 }
 
-CudaMat& CudaMat::operator=(const CudaMat& other)
+CudaMat::CudaMat(CudaMat&& m) noexcept
+    : CudaMat()
 {
-    if (this != &other)
-    {
-        release();
-
-        elemsize = other.elemsize;
-        gpu_data = other.gpu_data;
-        w = other.w; h = other.h; d = other.d; c = other.c; dims = other.dims;
-        cstep = other.cstep;
-        alloc_bytes = other.alloc_bytes;
-        refcount = other.refcount;
-        allocator = other.allocator;
-
-        if (refcount) NCNN_XADD(refcount, 1);
-    }
-    return *this;
+    *this = std::move(m);
 }
-
-CudaMat::CudaMat(CudaMat&& other) noexcept:
-    elemsize(other.elemsize), gpu_data(other.gpu_data), w(other.w), h(other.h), d(other.d), c(other.c), dims(other.dims), cstep(other.cstep), alloc_bytes(other.alloc_bytes), refcount(other.refcount), allocator(other.allocator)
-{
-    other.refcount = nullptr;
-    other.release();
-}
-
 
 CudaMat::~CudaMat()
 {
     release();
 }
 
+CudaMat& CudaMat::operator=(const CudaMat& m)
+{
+    if (this != &m)
+        *this = CudaMat(m);
+
+    return *this;
+}
+
+CudaMat& CudaMat::operator=(CudaMat&& m) noexcept
+{
+    if (this == &m)
+        return *this;
+
+    release();
+    elemsize = m.elemsize;
+    gpu_data = m.gpu_data;
+    w = m.w;
+    h = m.h;
+    d = m.d;
+    c = m.c;
+    dims = m.dims;
+    cstep = m.cstep;
+    alloc_bytes = m.alloc_bytes;
+    refcount = m.refcount;
+    allocator = m.allocator;
+
+    m.refcount = 0;
+    m.release();
+    return *this;
+}
+
+void CudaMat::addref()
+{
+    if (refcount)
+        NCNN_XADD(refcount, 1);
+}
+
 void CudaMat::release()
 {
     if (refcount && NCNN_XADD(refcount, -1) == 1)
     {
-        if (allocator)
-        {
+        if (gpu_data && allocator)
             allocator->fastFree(gpu_data);
-        }
-        else if (gpu_data != nullptr)
+        else if (gpu_data)
         {
-            cudaError_t err = cudaFree(gpu_data);
+            const cudaError_t err = cudaFree(gpu_data);
             if (err != cudaSuccess)
-            {
-                NCNN_LOGE("===CudaMat::release()=== cudaFree failed: %s", cudaGetErrorString(err));
-            }
+                NCNN_LOGE("CudaMat free failed: %s", cudaGetErrorString(err));
         }
         delete refcount;
     }
-    gpu_data = nullptr;
-    refcount = nullptr;
-    allocator = nullptr;
+
     elemsize = 0;
-    w = h = d = c = 0;
-    dims = 0;
-    cstep = 0;
-    alloc_bytes = 0;
-}
-
-void CudaMat::create(int w, size_t elemsize, CudaAllocator* _allocator)
-{
-    release();
-
-    if (w <= 0 || !elemsize)
-        return;
-
-    const size_t channel_elements = (size_t)w;
-    const size_t max_unaligned_size = (size_t)-1 - 15;
-    if (elemsize > max_unaligned_size / channel_elements)
-        return;
-
-    this->elemsize = elemsize;
-    allocator = _allocator;
-    this->w = w;
-    this->h = 1;
-    this->d = 1;
-    this->c = 1;
-    this->dims = 1;
-    cstep = alignSize(channel_elements * elemsize, 16) / elemsize;
-    if (cstep > (size_t)INT_MAX / this->c || elemsize > max_unaligned_size / (cstep * this->c))
-    {
-        release();
-        return;
-    }
-
-    alloc_bytes = alignSize(total() * elemsize, 16);
-    refcount = new (std::nothrow) int(1);
-    if (!refcount)
-    {
-        release();
-        return;
-    }
-
-    if (allocator)
-    {
-        gpu_data = allocator->fastMalloc(alloc_bytes);
-    }
-    else
-    {
-        const cudaError_t err = cudaMalloc(&gpu_data, alloc_bytes);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("===CudaMat::create()=== cudaMalloc failed: %s", cudaGetErrorString(err));
-            gpu_data = nullptr;
-        }
-    }
-
-    if (!gpu_data)
-        release();
-}
-
-void CudaMat::create(int w, int h, size_t elemsize, CudaAllocator* _allocator)
-{
-    release();
-
-    if (w <= 0 || h <= 0 || !elemsize)
-        return;
-
-    if ((size_t)w > (size_t)INT_MAX / h)
-        return;
-    const size_t channel_elements = (size_t)w * h;
-    const size_t max_unaligned_size = (size_t)-1 - 15;
-    if (elemsize > max_unaligned_size / channel_elements)
-        return;
-
-    this->elemsize = elemsize;
-    allocator = _allocator;
-    this->w = w;
-    this->h = h;
-    this->d = 1;
-    this->c = 1;
-    this->dims = 2;
-    cstep = alignSize(channel_elements * elemsize, 16) / elemsize;
-    if (cstep > (size_t)INT_MAX / this->c || elemsize > max_unaligned_size / (cstep * this->c))
-    {
-        release();
-        return;
-    }
-
-    alloc_bytes = alignSize(total() * elemsize, 16);
-    refcount = new (std::nothrow) int(1);
-    if (!refcount)
-    {
-        release();
-        return;
-    }
-
-    if (allocator)
-    {
-        gpu_data = allocator->fastMalloc(alloc_bytes);
-    }
-    else
-    {
-        const cudaError_t err = cudaMalloc(&gpu_data, alloc_bytes);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("===CudaMat::create()=== cudaMalloc failed: %s", cudaGetErrorString(err));
-            gpu_data = nullptr;
-        }
-    }
-
-    if (!gpu_data)
-        release();
-}
-
-void CudaMat::create(int w, int h, int c, size_t elemsize, CudaAllocator* _allocator)
-{
-    release();
-
-    if (w <= 0 || h <= 0 || c <= 0 || !elemsize)
-        return;
-
-    if ((size_t)w > (size_t)INT_MAX / h)
-        return;
-    const size_t channel_elements = (size_t)w * h;
-    const size_t max_unaligned_size = (size_t)-1 - 15;
-    if (elemsize > max_unaligned_size / channel_elements)
-        return;
-
-    this->elemsize = elemsize;
-    allocator = _allocator;
-    this->w = w;
-    this->h = h;
-    this->d = 1;
-    this->c = c;
-    this->dims = 3;
-    cstep = alignSize(channel_elements * elemsize, 16) / elemsize;
-    if (cstep > (size_t)INT_MAX / this->c || elemsize > max_unaligned_size / (cstep * this->c))
-    {
-        release();
-        return;
-    }
-
-    alloc_bytes = alignSize(total() * elemsize, 16);
-    refcount = new (std::nothrow) int(1);
-    if (!refcount)
-    {
-        release();
-        return;
-    }
-
-    if (allocator)
-    {
-        gpu_data = allocator->fastMalloc(alloc_bytes);
-    }
-    else
-    {
-        const cudaError_t err = cudaMalloc(&gpu_data, alloc_bytes);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("===CudaMat::create()=== cudaMalloc failed: %s", cudaGetErrorString(err));
-            gpu_data = nullptr;
-        }
-    }
-
-    if (!gpu_data)
-        release();
-}
-
-void CudaMat::create(int w, int h, int d, int c, size_t elemsize, CudaAllocator* _allocator)
-{
-    release();
-
-    if (w <= 0 || h <= 0 || d <= 0 || c <= 0 || !elemsize)
-        return;
-
-    if ((size_t)w > (size_t)INT_MAX / h)
-        return;
-    if ((size_t)w * h > (size_t)INT_MAX / d)
-        return;
-    const size_t channel_elements = (size_t)w * h * d;
-    const size_t max_unaligned_size = (size_t)-1 - 15;
-    if (elemsize > max_unaligned_size / channel_elements)
-        return;
-
-    this->elemsize = elemsize;
-    allocator = _allocator;
-    this->w = w;
-    this->h = h;
-    this->d = d;
-    this->c = c;
-    this->dims = 4;
-    cstep = alignSize(channel_elements * elemsize, 16) / elemsize;
-    if (cstep > (size_t)INT_MAX / this->c || elemsize > max_unaligned_size / (cstep * this->c))
-    {
-        release();
-        return;
-    }
-
-    alloc_bytes = alignSize(total() * elemsize, 16);
-    refcount = new (std::nothrow) int(1);
-    if (!refcount)
-    {
-        release();
-        return;
-    }
-
-    if (allocator)
-    {
-        gpu_data = allocator->fastMalloc(alloc_bytes);
-    }
-    else
-    {
-        const cudaError_t err = cudaMalloc(&gpu_data, alloc_bytes);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("===CudaMat::create()=== cudaMalloc failed: %s", cudaGetErrorString(err));
-            gpu_data = nullptr;
-        }
-    }
-
-    if (!gpu_data)
-        release();
-}
-
-void CudaMat::create_like(const Mat& mat, CudaAllocator* _allocator)
-{
-    int _dims = mat.dims;
-    if (_dims == 1)
-        create(mat.w, mat.elemsize, _allocator);
-    if (_dims == 2)
-        create(mat.w, mat.h, mat.elemsize, _allocator);
-    if (_dims == 3)
-        create(mat.w, mat.h, mat.c, mat.elemsize, _allocator);
-    if (_dims == 4)
-        create(mat.w, mat.h, mat.d, mat.c, mat.elemsize, _allocator);
-}
-
-void CudaMat::create_like(const CudaMat& cuda_mat, CudaAllocator* _allocator)
-{
-    int _dims = cuda_mat.dims;
-    if (_dims == 1)
-        create(cuda_mat.w, cuda_mat.elemsize, _allocator);
-    if (_dims == 2)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.elemsize, _allocator);
-    if (_dims == 3)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.c, cuda_mat.elemsize, _allocator);
-    if (_dims == 4)
-        create(cuda_mat.w, cuda_mat.h, cuda_mat.d, cuda_mat.c, cuda_mat.elemsize, _allocator);
-}
-
-CudaMat CudaMat::reshape(int w) const
-{
-    if (this->w * this->h * this->d * this->c != w)
-        return {};
-    if (dims >= 3 && cstep != static_cast<size_t>(this->w) * this->h * this->d)
-    {
-        CudaMat m;
-        m.create(w, elemsize);
-        if (m.empty())
-            return m;
-
-        int num_streams = c;
-        std::vector<cudaStream_t> streams(num_streams);
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamCreate(&streams[i]);
-
-        for (int i = 0; i < c; i++)
-        {
-            const void* ptr = static_cast<unsigned char*>(gpu_data) + i * cstep * elemsize;
-            void* mptr = static_cast<unsigned char*>(m.gpu_data) + i * static_cast<size_t>(this->w) * this->h * this->d * elemsize;
-            cudaMemcpyAsync(mptr, ptr, static_cast<size_t>(this->w) * this->h * this->d * elemsize, cudaMemcpyDeviceToDevice, streams[i]);
-        }
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamSynchronize(streams[i]);
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamDestroy(streams[i]);
-
-        return m;
-    }
-    CudaMat m = *this;
-    m.dims = 1;
-    m.w = w;
-    m.h = 1;
-    m.d = 1;
-    m.c = 1;
-
-    m.cstep = alignSize(w * elemsize, 16) / elemsize;
-    m.alloc_bytes = alignSize(total() * elemsize, 16);
-
-    return std::move(m);
-}
-
-CudaMat CudaMat::reshape(int w, int h) const
-{
-    if (this->w * this->h * this->d * this->c != w * h)
-        return {};
-    if (dims >= 3 && cstep != static_cast<size_t>(this->w) * this->h * this->d)
-    {
-        CudaMat m;
-        m.create(w, h, elemsize);
-        if (m.empty())
-            return m;
-
-        int num_streams = c;
-        std::vector<cudaStream_t> streams(num_streams);
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamCreate(&streams[i]);
-
-        for (int i = 0; i < c; i++)
-        {
-            const void* ptr = static_cast<unsigned char*>(gpu_data) + i * cstep * elemsize;
-            void* mptr = static_cast<unsigned char*>(m.gpu_data) + i * static_cast<size_t>(this->w) * this->h * this->d * elemsize;
-            cudaMemcpyAsync(mptr, ptr, static_cast<size_t>(this->w) * this->h * this->d * elemsize, cudaMemcpyDeviceToDevice, streams[i]);
-        }
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamSynchronize(streams[i]);
-
-        for (int i = 0; i < num_streams; i++)
-            cudaStreamDestroy(streams[i]);
-
-        return m;
-    }
-    CudaMat m = *this;
-    m.dims = 2;
-    m.w = w;
-    m.h = h;
-    m.d = 1;
-    m.c = 1;
-
-    m.cstep = alignSize(static_cast<size_t>(w) * h * elemsize, 16) / elemsize;
-    m.alloc_bytes = alignSize(total() * elemsize, 16);
-
-    return std::move(m);
-}
-
-CudaMat CudaMat::reshape(int w, int h, int c) const
-{
-    if (this->w * this->h * this->d * this->c != w * h * c)
-        return {};
-
-    if (dims < 3)
-    {
-        if (static_cast<size_t>(w) * h != alignSize(static_cast<size_t>(w) * h * elemsize, 16) / elemsize)
-        {
-            CudaMat m;
-            m.create(w, h, c, elemsize);
-            if (m.empty())
-                return m;
-
-            int num_streams = c;
-            std::vector<cudaStream_t> streams(num_streams);
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamCreate(&streams[i]);
-
-            for (int i = 0; i < c; i++)
-            {
-                const void* ptr = static_cast<unsigned char*>(gpu_data) + i * w * h * elemsize;
-                void* mptr = static_cast<unsigned char*>(m.gpu_data) + i * m.cstep * m.elemsize;
-                cudaMemcpyAsync(mptr, ptr, static_cast<size_t>(w) * h * elemsize, cudaMemcpyDeviceToDevice, streams[i]);
-            }
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamSynchronize(streams[i]);
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamDestroy(streams[i]);
-
-            return m;
-        }
-    }
-    else if (this->c != c)
-    {
-        CudaMat tmp = reshape(w * h * c);
-        return tmp.reshape(w, h, c);
-    }
-
-    CudaMat m = *this;
-
-    m.dims = 3;
-    m.w = w;
-    m.h = h;
-    m.d = 1;
-    m.c = c;
-
-    m.cstep = alignSize(static_cast<size_t>(w) * h * elemsize, 16) / elemsize;
-    m.alloc_bytes = alignSize(total() * elemsize, 16);
-
-    return std::move(m);
-}
-
-CudaMat CudaMat::reshape(int w, int h, int d, int c) const
-{
-    if (this->w * this->h * this->d * this->c != w * h * d * c)
-        return {};
-
-    if (dims < 3)
-    {
-        if (static_cast<size_t>(w) * h * d != alignSize(static_cast<size_t>(w) * h * d * elemsize, 16) / elemsize)
-        {
-            CudaMat m;
-            m.create(w, h, d, c, elemsize);
-            if (m.empty())
-                return m;
-
-            int num_streams = c;
-            std::vector<cudaStream_t> streams(num_streams);
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamCreate(&streams[i]);
-
-            for (int i = 0; i < c; i++)
-            {
-                const void* ptr = static_cast<unsigned char*>(gpu_data) + i * static_cast<size_t>(w) * h * d * elemsize;
-                void* mptr = static_cast<unsigned char*>(m.gpu_data) + i * m.cstep * m.elemsize;
-
-                cudaMemcpyAsync(mptr, ptr, static_cast<size_t>(w) * h * d * elemsize, cudaMemcpyDeviceToDevice, streams[i]);
-            }
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamSynchronize(streams[i]);
-
-            for (int i = 0; i < num_streams; i++)
-                cudaStreamDestroy(streams[i]);
-
-            return m;
-        }
-    }
-    else if (this->c != c)
-    {
-        CudaMat tmp = reshape(w * h * d * c);
-        return tmp.reshape(w, h, d, c);
-    }
-
-    CudaMat m = *this;
-
-    m.dims = 4;
-    m.w = w;
-    m.h = h;
-    m.d = d;
-    m.c = c;
-
-    m.cstep = alignSize(static_cast<size_t>(w) * h * d * elemsize, 16) / elemsize;
-    m.alloc_bytes = alignSize(total() * elemsize, 16);
-
-    return std::move(m);
+    gpu_data = 0;
+    w = h = d = c = dims = 0;
+    cstep = alloc_bytes = 0;
+    refcount = 0;
+    allocator = 0;
 }
 
 bool CudaMat::empty() const
 {
-    return alloc_bytes == 0 || w == 0 || h == 0 || c == 0 || d == 0;
+    return !gpu_data || !alloc_bytes || total() == 0;
 }
 
 int CudaMat::total() const
 {
     return (int)(cstep * c);
+}
+
+int CudaMat::elembits() const
+{
+    return (int)(elemsize * 8);
+}
+
+Mat CudaMat::shape() const
+{
+    if (dims == 1)
+        return Mat(w, (void*)0, 4u, 1, 1);
+    if (dims == 2)
+        return Mat(w, h, (void*)0, 4u, 1, 1);
+    if (dims == 3)
+        return Mat(w, h, c, (void*)0, 4u, 1, 1);
+    if (dims == 4)
+        return Mat(w, h, d, c, (void*)0, 4u, 1, 1);
+
+    return Mat();
+}
+
+// The caller has already selected the layout and checked the buffer size.
+static void allocate_cuda_buffer(CudaMat& m)
+{
+    m.refcount = new (std::nothrow) int(1);
+    if (!m.refcount)
+    {
+        m.release();
+        return;
+    }
+
+    if (m.allocator)
+        m.gpu_data = m.allocator->fastMalloc(m.alloc_bytes);
+    else
+    {
+        const cudaError_t err = cudaMalloc(&m.gpu_data, m.alloc_bytes);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("CudaMat allocation failed: %s", cudaGetErrorString(err));
+            m.gpu_data = 0;
+        }
+    }
+
+    if (!m.gpu_data)
+        m.release();
+}
+
+void CudaMat::create(int _w, size_t _elemsize, CudaAllocator* _allocator)
+{
+    if (_w <= 0 || !_elemsize
+        || _elemsize > ((size_t)-1 - 15) / ((size_t)_w))
+    {
+        release();
+        return;
+    }
+
+    const size_t step = alignSize((size_t)_w * _elemsize, 16) / _elemsize;
+    if (step > (size_t)INT_MAX)
+    {
+        release();
+        return;
+    }
+
+    const size_t bytes = alignSize(step * _elemsize, 16);
+    if (dims == 1 && w == _w && elemsize == _elemsize && allocator == _allocator
+        && cstep == step && alloc_bytes == bytes && gpu_data && refcount && NCNN_XADD(refcount, 0) == 1)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    allocator = _allocator;
+    dims = 1;
+    w = _w;
+    h = 1;
+    d = 1;
+    c = 1;
+    cstep = step;
+    alloc_bytes = bytes;
+    allocate_cuda_buffer(*this);
+}
+
+void CudaMat::create(int _w, int _h, size_t _elemsize, CudaAllocator* _allocator)
+{
+    if (_w <= 0 || _h <= 0 || !_elemsize || _w > INT_MAX / _h
+        || _elemsize > ((size_t)-1 - 15) / ((size_t)_w * _h))
+    {
+        release();
+        return;
+    }
+
+    const size_t step = alignSize((size_t)_w * _h * _elemsize, 16) / _elemsize;
+    if (step > (size_t)INT_MAX)
+    {
+        release();
+        return;
+    }
+
+    const size_t bytes = alignSize(step * _elemsize, 16);
+    if (dims == 2 && w == _w && h == _h && elemsize == _elemsize && allocator == _allocator
+        && cstep == step && alloc_bytes == bytes && gpu_data && refcount && NCNN_XADD(refcount, 0) == 1)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    allocator = _allocator;
+    dims = 2;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = 1;
+    cstep = step;
+    alloc_bytes = bytes;
+    allocate_cuda_buffer(*this);
+}
+
+void CudaMat::create(int _w, int _h, int _c, size_t _elemsize, CudaAllocator* _allocator)
+{
+    if (_w <= 0 || _h <= 0 || _c <= 0 || !_elemsize || _w > INT_MAX / _h / _c
+        || _elemsize > ((size_t)-1 - 15) / ((size_t)_w * _h))
+    {
+        release();
+        return;
+    }
+
+    const size_t step = alignSize((size_t)_w * _h * _elemsize, 16) / _elemsize;
+    if (step > (size_t)INT_MAX / _c || _elemsize > ((size_t)-1 - 15) / (step * _c))
+    {
+        release();
+        return;
+    }
+
+    const size_t bytes = alignSize(step * _c * _elemsize, 16);
+    if (dims == 3 && w == _w && h == _h && c == _c && elemsize == _elemsize && allocator == _allocator
+        && cstep == step && alloc_bytes == bytes && gpu_data && refcount && NCNN_XADD(refcount, 0) == 1)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    allocator = _allocator;
+    dims = 3;
+    w = _w;
+    h = _h;
+    d = 1;
+    c = _c;
+    cstep = step;
+    alloc_bytes = bytes;
+    allocate_cuda_buffer(*this);
+}
+
+void CudaMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, CudaAllocator* _allocator)
+{
+    if (_w <= 0 || _h <= 0 || _d <= 0 || _c <= 0 || !_elemsize || _w > INT_MAX / _h / _d / _c
+        || _elemsize > ((size_t)-1 - 15) / ((size_t)_w * _h * _d))
+    {
+        release();
+        return;
+    }
+
+    const size_t step = alignSize((size_t)_w * _h * _d * _elemsize, 16) / _elemsize;
+    if (step > (size_t)INT_MAX / _c || _elemsize > ((size_t)-1 - 15) / (step * _c))
+    {
+        release();
+        return;
+    }
+
+    const size_t bytes = alignSize(step * _c * _elemsize, 16);
+    if (dims == 4 && w == _w && h == _h && d == _d && c == _c && elemsize == _elemsize && allocator == _allocator
+        && cstep == step && alloc_bytes == bytes && gpu_data && refcount && NCNN_XADD(refcount, 0) == 1)
+        return;
+
+    release();
+
+    elemsize = _elemsize;
+    allocator = _allocator;
+    dims = 4;
+    w = _w;
+    h = _h;
+    d = _d;
+    c = _c;
+    cstep = step;
+    alloc_bytes = bytes;
+    allocate_cuda_buffer(*this);
+}
+
+void CudaMat::create_like(const Mat& m, CudaAllocator* _allocator)
+{
+    if (m.n != 1)
+    {
+        release();
+        return;
+    }
+
+    if (m.dims == 1)
+        create(m.w, m.elemsize, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, _allocator);
+    else
+        release();
+}
+
+void CudaMat::create_like(const CudaMat& m, CudaAllocator* _allocator)
+{
+    if (m.dims == 1)
+        create(m.w, m.elemsize, _allocator);
+    else if (m.dims == 2)
+        create(m.w, m.h, m.elemsize, _allocator);
+    else if (m.dims == 3)
+        create(m.w, m.h, m.c, m.elemsize, _allocator);
+    else if (m.dims == 4)
+        create(m.w, m.h, m.d, m.c, m.elemsize, _allocator);
+    else
+        release();
 }
 
 #endif

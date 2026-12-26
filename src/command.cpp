@@ -5,156 +5,970 @@
 
 #if NCNN_CUDA
 
+#include "gpu.h"
+
+#include <limits.h>
+
 namespace ncnn {
 
-    [[nodiscard]] std::vector<cudaDeviceProp> get_device_properties()
+    // 按通道复制有效数据，跳过源和目标各自的对齐填充。步长和宽度均以字节为单位。
+    static void copy_cuda_host_channels(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, int channels)
     {
-        int device_count = 0;
-        cudaGetDeviceCount(&device_count);
-        NCNN_LOGE("CUDA devices found: %d", device_count);
-
-        std::vector<cudaDeviceProp> CudaDevices;
-
-        for (int i = 0; i < device_count; i++)
+        if (channels == 1 || (src_pitch == width && dst_pitch == width))
         {
-            cudaDeviceProp prop{};
-            cudaGetDeviceProperties(&prop, i);
-            NCNN_LOGE("=== Obtain GPU device status ===");
-            NCNN_LOGE("Device %d: %s", i, prop.name);
-            NCNN_LOGE("  Compute capability: %d.%d", prop.major, prop.minor);
-            NCNN_LOGE("  Total global memory: %.2f GB", prop.totalGlobalMem / 1024.0 / 1024.0 / 1024.0);
-            NCNN_LOGE("  Multiprocessors: %d", prop.multiProcessorCount);
-            NCNN_LOGE("  Max threads per block: %d", prop.maxThreadsPerBlock);
-            NCNN_LOGE("  Max threads per multiprocessor: %d", prop.maxThreadsPerMultiProcessor);
-            NCNN_LOGE("  Warp size: %d", prop.warpSize);
-            NCNN_LOGE("=====================\n");
-            CudaDevices.push_back(prop);
+            memcpy(dst, src, width * channels);
+            return;
         }
 
-        return CudaDevices;
+        for (int q = 0; q < channels; q++)
+            memcpy((unsigned char*)dst + q * dst_pitch, (const unsigned char*)src + q * src_pitch, width);
     }
 
-    cudaError_t get_cuda_device_properties(int device_index, cudaDeviceProp& properties)
+    static int copy_cuda_channels_async(void* dst, size_t dst_pitch, const void* src, size_t src_pitch,
+                                        size_t width, int channels, cudaMemcpyKind kind, cudaStream_t stream)
     {
-        const cudaError_t status = cudaGetDeviceProperties(&properties, device_index);
-        if (status != cudaSuccess)
-            properties = {};
-        return status;
-    }
+        cudaError_t ret;
+        if (channels == 1 || (src_pitch == width && dst_pitch == width))
+            ret = cudaMemcpyAsync(dst, src, width * channels, kind, stream);
+        else
+            ret = cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, channels, kind, stream);
 
-    bool cuda_support_fp16_storage(const cudaDeviceProp& properties)
-    {
-        // Every CUDA device can store a pack1 FP16 value in two bytes.
-        return properties.major > 0;
-    }
-
-    bool cuda_support_fp16_arithmetic(const cudaDeviceProp& properties)
-    {
-        // Native FP16 arithmetic starts at SM 5.3.
-        return properties.major > 5 || (properties.major == 5 && properties.minor >= 3);
-    }
-
-    bool cuda_support_int8_storage(const cudaDeviceProp& properties)
-    {
-        return properties.major > 0;
-    }
-
-    bool cuda_support_int8_arithmetic(const cudaDeviceProp& properties)
-    {
-        // DP4A multiplies INT8 values and accumulates into INT32 on SM 6.1 and later.
-        return properties.major > 6 || (properties.major == 6 && properties.minor >= 1);
-    }
-
-    int printf_CudaMat_gpu_data(const CudaMat& input_blob)
-    {
-        float* host_back = (float*)malloc(input_blob.w * input_blob.h * sizeof(float));
-        cudaMemcpy(host_back, input_blob.gpu_data, input_blob.w * input_blob.h * sizeof(float), cudaMemcpyDeviceToHost);
-        for (int y = 0; y < input_blob.h; y++)
+        if (ret != cudaSuccess)
         {
-            for (int x = 0; x < input_blob.w; x++)
-            {
-                float v = host_back[y * input_blob.w + x];
-                char buf[32];
-                int len = snprintf(buf, sizeof(buf), "%3.0f ", v);
-                fwrite(buf, 1, len, stderr);
-            }
-            fwrite("\n", 1, 1, stderr);
+            NCNN_LOGE("CUDA async copy failed (kind %d, %zu bytes x %d): %s", (int)kind, width, channels, cudaGetErrorString(ret));
+            return ret == cudaErrorMemoryAllocation ? -100 : -1;
         }
+
         return 0;
     }
 
-    void get_CUDA_device_deviceInfo()
+    // CudaMat 的元素总数使用 int，同时检查通道步长和字节数。
+    template<typename T>
+    static bool valid_cuda_copy_layout(const T& src)
     {
-        int deviceId;
+        if (src.dims < 1 || src.dims > 4 || src.w <= 0 || src.h <= 0 || src.d <= 0 || src.c <= 0 || !src.elemsize)
+            return false;
+        if ((src.dims < 4 && src.d != 1) || (src.dims < 3 && src.c != 1) || (src.dims == 1 && src.h != 1))
+            return false;
+        if ((size_t)src.w > (size_t)INT_MAX / src.h / src.d / src.c || src.cstep > (size_t)-1 / src.elemsize / src.c)
+            return false;
 
-        cudaGetDevice(&deviceId);
-
-        cudaDeviceProp props;
-        cudaGetDeviceProperties(&props, deviceId);
-
-        /*
-         * There should be no need to modify the output string below.
-         */
-        NCNN_LOGE("=== Obtain GPU device deviceInfo ===");
-        NCNN_LOGE("Device ID: %d", deviceId);
-        NCNN_LOGE("  Number of SMs: %d", props.multiProcessorCount);
-        NCNN_LOGE("  Compute Capability Major: %d", props.major);
-        NCNN_LOGE("  Compute Capability Minor: %d", props.minor);
-        NCNN_LOGE("  memoryBusWidth: %d", props.memoryBusWidth);
-        NCNN_LOGE("  maxThreadsPerBlock: %d", props.maxThreadsPerBlock);
-        NCNN_LOGE("  maxThreadsPerMultiProcessor: %d", props.maxThreadsPerMultiProcessor);
-        NCNN_LOGE("  totalGlobalMem: %zuM", props.totalGlobalMem / 1024 / 1024);
-        NCNN_LOGE("  sharedMemPerBlock: %zuKB", props.sharedMemPerBlock / 1024);
-        NCNN_LOGE("  sharedMemPerMultiprocessor: %zuKB", props.sharedMemPerMultiprocessor / 1024);
-        NCNN_LOGE("  totalConstMem: %zuKB", props.totalConstMem / 1024);
-        NCNN_LOGE("  multiProcessorCount: %d", props.multiProcessorCount);
-        NCNN_LOGE("  Warp Size: %d", props.warpSize);
-        NCNN_LOGE("=====================\n");
+        return src.cstep >= (size_t)src.w * src.h * src.d;
     }
 
-    CudaCompute::CudaCompute(int DeviceIndex)
+    class CudaComputePrivate
     {
-        this->device_index = DeviceIndex;
-        cudaSetDevice(this->device_index);
+    public:
+        explicit CudaComputePrivate(const CudaDevice* _cudadev);
+        ~CudaComputePrivate();
+
+        // 按需借用计算流，并取得与该流绑定的显存分配器
+        int init();
+        int prepare_staging();
+        int prepare_source(const CudaMat& src, cudaStream_t* peer_stream = 0);
+        CudaAllocator* resolve_allocator(const Option& opt) const;
+
+        // 在同一条计算流上提交上传、下载和设备间复制
+        int upload(const Mat& src, CudaMat& dst, const Option& opt);
+        int download(const CudaMat& src, Mat& dst, const Option& opt);
+        int clone(const CudaMat& src, CudaMat& dst, const Option& opt);
+
+        // 等待计算和传输完成，回写下载结果并释放临时引用
+        int wait();
+
+        // 上传完成前保留页锁定缓冲区和目标显存
+        struct Upload
+        {
+            CudaMat staging;
+            CudaMat destination;
+        };
+
+        // 下载完成后将页锁定缓冲区的数据回写到目标 Mat
+        struct Download
+        {
+            CudaMat source;
+            CudaMat staging;
+            Mat destination;
+            Option opt;
+        };
+
+        const CudaDevice* const cudadev;
+        cudaStream_t stream = nullptr;
+
+        // 两个分配器均由设备持有，命令只借用
+        CudaAllocator* blob_allocator = nullptr;
+        CudaAllocator* staging_allocator = nullptr;
+
+        // 记录本轮首个错误，以及计算流上是否有待同步的工作
+        int status = 0;
+        bool pending = false;
+        bool stream_exposed = false;
+
+        std::vector<Upload> uploads;
+        std::vector<Download> downloads;
+
+        // 仅保留需要延长生命周期的张量，例如由其他计算流提供的输入
+        std::vector<CudaMat> references;
+    };
+
+    // 通过设备索引取得长期存活的设备，防止输出张量依赖调用者栈上的 CudaDevice
+    CudaComputePrivate::CudaComputePrivate(const CudaDevice* _cudadev)
+        : cudadev(_cudadev && _cudadev->is_valid() ? get_gpu_device_cuda(_cudadev->info.device_index()) : nullptr)
+    {
+    }
+
+    CudaComputePrivate::~CudaComputePrivate()
+    {
+        wait();
+        if (!stream)
+            return;
+
+        if (!pending)
+        {
+            cudadev->reclaim_stream(stream);
+            return;
+        }
+
+        // 无法确认传输已结束时，隔离该流以及设备持有的页锁定内存和跨流输入
+        for (const Upload& upload : uploads)
+            cudadev->retain_failed_buffer(upload.staging);
+        for (const Download& download : downloads)
+        {
+            cudadev->retain_failed_buffer(download.staging);
+            if (download.source.allocator != blob_allocator)
+                cudadev->retain_failed_buffer(download.source);
+        }
+        for (const CudaMat& reference : references)
+        {
+            if (reference.allocator && reference.allocator->cudadev)
+                reference.allocator->cudadev->retain_failed_buffer(reference);
+        }
+    }
+
+    int CudaComputePrivate::init()
+    {
+        if (status != 0 || stream)
+            return status;
+
+        if (!cudadev)
+        {
+            NCNN_LOGE("invalid CUDA compute device");
+            return -1;
+        }
+
+        stream = cudadev->acquire_stream(blob_allocator);
+        if (!stream)
+        {
+            NCNN_LOGE("failed to acquire CUDA compute stream on device %d", cudadev->info.device_index());
+            return -1;
+        }
+
+        return 0;
+    }
+
+    int CudaComputePrivate::prepare_staging()
+    {
+        if (init() != 0)
+            return -1;
+
+        // 纯设备计算和设备内复制无需创建页锁定内存缓存
+        if (!staging_allocator)
+            staging_allocator = cudadev->staging_allocator();
+        if (!staging_allocator)
+        {
+            NCNN_LOGE("failed to acquire CUDA staging allocator");
+            return -1;
+        }
+
+        return 0;
+    }
+
+    int CudaComputePrivate::prepare_source(const CudaMat& src, cudaStream_t* peer_stream)
+    {
+        if (!src.gpu_data || !valid_cuda_copy_layout(src)
+            || (src.cstep * (src.c - 1) + (size_t)src.w * src.h * src.d) * src.elemsize > src.alloc_bytes)
+        {
+            NCNN_LOGE("invalid CUDA source tensor layout");
+            return -1;
+        }
+
+        if (src.allocator == blob_allocator)
+            return 0;
+
+        if (!src.allocator)
+        {
+            // 直接通过 cudaMalloc 创建的张量没有分配器，需从指针取得设备归属
+            cudaPointerAttributes attr = {};
+            const cudaError_t ret = cudaPointerGetAttributes(&attr, src.gpu_data);
+            if (ret != cudaSuccess)
+            {
+                NCNN_LOGE("CUDA source pointer query failed: %s", cudaGetErrorString(ret));
+                return -1;
+            }
+            if (attr.type != cudaMemoryTypeDevice || attr.device != cudadev->info.device_index())
+            {
+                NCNN_LOGE("invalid CUDA source pointer on device %d", cudadev->info.device_index());
+                return -1;
+            }
+            return 0;
+        }
+
+        const CudaDevice* owner = src.allocator->cudadev;
+        if (!owner)
+        {
+            NCNN_LOGE("CUDA source allocator has no device");
+            return -1;
+        }
+
+        const cudaStream_t producer = owner->allocation_stream(src.allocator);
+        if (owner->info.device_index() != cudadev->info.device_index())
+        {
+            // 仅对启用了 P2P 的设备间复制开放对端默认池
+            if (!peer_stream || producer != cudaStreamLegacy || owner->enable_pool_access(cudadev->info.device_index()) != 0)
+            {
+                NCNN_LOGE("CUDA device %d cannot access input on device %d", cudadev->info.device_index(), owner->info.device_index());
+                return -1;
+            }
+            *peer_stream = producer;
+        }
+        else if (!producer || producer == stream)
+        {
+            // 同流按提交顺序执行，外部缓冲区的就绪顺序由调用者保证
+            return 0;
+        }
+
+        if (cudadev->wait_cuda_peer_stream(owner, producer, stream) != 0)
+            return -1;
+
+        pending = true;
+        return 0;
+    }
+
+    CudaAllocator* CudaComputePrivate::resolve_allocator(const Option& opt) const
+    {
+        CudaAllocator* allocator = opt.blob_cudaallocator;
+        if (!allocator || allocator == blob_allocator)
+            return blob_allocator;
+
+        if (!allocator->cudadev || allocator->cudadev->info.device_index() != cudadev->info.device_index())
+        {
+            NCNN_LOGE("CUDA blob allocator does not belong to device %d", cudadev->info.device_index());
+            return nullptr;
+        }
+
+        // 旧入口传入的默认流分配器不能与非阻塞计算流混用
+        const cudaStream_t allocator_stream = cudadev->allocation_stream(allocator);
+        if (allocator_stream == cudaStreamLegacy)
+            return blob_allocator;
+        if (allocator_stream)
+        {
+            NCNN_LOGE("CUDA blob allocator belongs to another compute stream");
+            return nullptr;
+        }
+
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+        // 外部自定义分配器需保证返回的显存可立即在当前流上使用
+        if (!dynamic_cast<CudaBlobAllocator*>(allocator) && !dynamic_cast<CudaStagingAllocator*>(allocator)
+            && !dynamic_cast<CudaWeightAllocator*>(allocator) && !dynamic_cast<CudaWeightStagingAllocator*>(allocator))
+            return allocator;
+#endif
+        NCNN_LOGE("CUDA blob allocator is incompatible with the compute stream");
+        return nullptr;
+    }
+
+    int CudaComputePrivate::upload(const Mat& src, CudaMat& dst, const Option& opt)
+    {
+        if (!src.data || src.n != 1 || src.elempack != 1 || !valid_cuda_copy_layout(src))
+        {
+            NCNN_LOGE("invalid CUDA upload shape or packing");
+            return -1;
+        }
+
+        ScopedCudaDevice scope;
+        if (scope.select(cudadev) != 0 || prepare_staging() != 0)
+            return -1;
+
+        CudaAllocator* allocator = resolve_allocator(opt);
+        if (!allocator)
+            return -1;
+
+        const size_t channel_size = (size_t)src.w * src.h * src.d;
+        const size_t width = channel_size * src.elemsize;
+        dst.create_like(src, allocator);
+        if (dst.empty())
+        {
+            NCNN_LOGE("CUDA upload destination allocation failed");
+            return -100;
+        }
+
+        // 显存分配本身也可能是流上的异步任务
+        pending = true;
+        uploads.push_back(Upload());
+        Upload& upload = uploads.back();
+        upload.staging.create((int)(channel_size * src.c), src.elemsize, staging_allocator);
+        if (upload.staging.empty())
+        {
+            uploads.pop_back();
+            NCNN_LOGE("CUDA upload staging allocation failed");
+            return -100;
+        }
+
+        // 立即保存输入快照，允许调用者在返回后修改或释放原始 Mat
+        upload.destination = dst;
+        copy_cuda_host_channels(upload.staging.gpu_data, width, src.data, src.cstep * src.elemsize, width, src.c);
+        const int ret = copy_cuda_channels_async(dst.gpu_data, dst.cstep * dst.elemsize, upload.staging.gpu_data, width,
+                                                 width, src.c, cudaMemcpyHostToDevice, stream);
+        if (ret != 0)
+        {
+            uploads.pop_back();
+            return ret;
+        }
+
+        return 0;
+    }
+
+    int CudaComputePrivate::    download(const CudaMat& src, Mat& dst, const Option& opt)
+    {
+        ScopedCudaDevice scope;
+        if (scope.select(cudadev) != 0 || prepare_staging() != 0 || prepare_source(src) != 0)
+            return -1;
+
+        const size_t channel_size = (size_t)src.w * src.h * src.d;
+        const size_t width = channel_size * src.elemsize;
+
+        // 按设备存储精度传输，等待完成后再写入预分配的 FP32 输出
+        if (src.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
+        {
+            if (src.dims == 1)
+                dst.create(src.w, (size_t)4u, 1, opt.blob_allocator);
+            if (src.dims == 2)
+                dst.create(src.w, src.h, (size_t)4u, 1, opt.blob_allocator);
+            if (src.dims == 3)
+                dst.create(src.w, src.h, src.c, (size_t)4u, 1, opt.blob_allocator);
+            if (src.dims == 4)
+                dst.create(src.w, src.h, src.d, src.c, (size_t)4u, 1, opt.blob_allocator);
+        }
+        else
+        {
+            dst.create_like(src, opt.blob_allocator);
+        }
+
+        if (dst.empty())
+        {
+            NCNN_LOGE("CUDA download destination allocation failed");
+            return -100;
+        }
+
+        // 每次下载保留各自的选项，允许同一条流上交错记录下载和原样复制
+        downloads.push_back({src, CudaMat(), dst, opt});
+        Download& download = downloads.back();
+
+        // 原样拷贝使用紧凑缓冲区，精度转换时保持 Mat 的通道对齐
+        if (dst.elemsize == src.elemsize)
+            download.staging.create((int)(channel_size * src.c), src.elemsize, staging_allocator);
+        else
+            download.staging.create_like(src, staging_allocator);
+
+        if (download.staging.empty())
+        {
+            downloads.pop_back();
+            NCNN_LOGE("CUDA download staging allocation failed");
+            return -100;
+        }
+
+        const size_t pitch = dst.elemsize == src.elemsize ? width : download.staging.cstep * src.elemsize;
+        const int ret = copy_cuda_channels_async(download.staging.gpu_data, pitch, src.gpu_data, src.cstep * src.elemsize,
+                                                 width, src.c, cudaMemcpyDeviceToHost, stream);
+        if (ret != 0)
+        {
+            downloads.pop_back();
+            return ret;
+        }
+
+        pending = true;
+        return 0;
+    }
+
+    int CudaComputePrivate::clone(const CudaMat& src, CudaMat& dst, const Option& opt)
+    {
+        ScopedCudaDevice scope;
+        cudaStream_t peer_stream = nullptr;
+        if (scope.select(cudadev) != 0 || init() != 0 || prepare_source(src, opt.use_p2p ? &peer_stream : 0) != 0)
+            return -1;
+
+        CudaAllocator* allocator = resolve_allocator(opt);
+        if (!allocator)
+            return -1;
+
+        dst.create_like(src, allocator);
+        if (dst.empty())
+        {
+            NCNN_LOGE("CUDA clone destination allocation failed");
+            return -100;
+        }
+
+        // 同流分配器按提交顺序释放显存，其他分配器的张量需保留到复制完成
+        pending = true;
+        if (src.allocator != blob_allocator)
+            references.push_back(src);
+        if (dst.allocator != blob_allocator)
+            references.push_back(dst);
+
+        const size_t width = (size_t)src.w * src.h * src.d * src.elemsize;
+        if (peer_stream)
+        {
+            if (src.cstep != dst.cstep)
+            {
+                NCNN_LOGE("CUDA peer copy requires matching channel strides");
+                return -1;
+            }
+
+            const CudaDevice* owner = src.allocator->cudadev;
+            const size_t bytes = (src.c - 1) * src.cstep * src.elemsize + width;
+            const cudaError_t ret = cudaMemcpyPeerAsync(dst.gpu_data, cudadev->info.device_index(), src.gpu_data, owner->info.device_index(), bytes, stream);
+            if (ret != cudaSuccess)
+            {
+                NCNN_LOGE("CUDA peer copy failed: %s", cudaGetErrorString(ret));
+                return ret == cudaErrorMemoryAllocation ? -100 : -1;
+            }
+
+            // 对端流须等本次读取结束才能复用源显存，事件提交失败时只等待当前流
+            if (owner->wait_cuda_peer_stream(cudadev, stream, peer_stream) != 0)
+            {
+                const int wait_ret = wait();
+                return wait_ret != 0 ? wait_ret : -1;
+            }
+            return 0;
+        }
+
+        return copy_cuda_channels_async(dst.gpu_data, dst.cstep * dst.elemsize, src.gpu_data, src.cstep * src.elemsize,
+                                        width, src.c, cudaMemcpyDeviceToDevice, stream);
+    }
+
+    int CudaComputePrivate::wait()
+    {
+        // 流句柄交给算子后，算子可能在两次等待之间继续提交 Kernel
+        if (!pending && !stream_exposed)
+            return status;
+
+        // 即使后续命令记录失败，也要等已提交的工作结束后再归还临时缓冲区
+        const cudaError_t ret = cudaStreamSynchronize(stream);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("CUDA compute stream failed: %s", cudaGetErrorString(ret));
+            pending = true;
+            if (status == 0)
+                status = -1;
+            return status;
+        }
+
+        for (Download& download : downloads)
+        {
+            Mat& dst = download.destination;
+            const CudaMat& staging = download.staging;
+            if (staging.elemsize == dst.elemsize)
+            {
+                const size_t width = (size_t)dst.w * dst.h * dst.d * dst.elemsize;
+                copy_cuda_host_channels(dst.data, dst.cstep * dst.elemsize, staging.gpu_data, width, width, dst.c);
+                continue;
+            }
+
+            // 直接从页锁定内存读取 16 位数据，省去一次主存拷贝
+            Mat src(staging.w, staging.h, staging.d, staging.c, staging.gpu_data, staging.elemsize);
+            src.dims = staging.dims;
+
+            const Option& opt = download.opt;
+            const void* data = dst.data;
+            if (opt.use_bf16_storage)
+                cast_bfloat16_to_float32(src, dst, opt);
+            else
+                cast_float16_to_float32(src, dst, opt);
+
+            if (dst.data != data && status == 0)
+            {
+                NCNN_LOGE("CUDA download cast failed to write the allocated output");
+                status = -100;
+            }
+        }
+
+        pending = false;
+        uploads.clear();
+        downloads.clear();
+        references.clear();
+        return status;
+    }
+
+    CudaCompute::CudaCompute(const CudaDevice* _cudadev)
+        : cudadev(_cudadev), d(new CudaComputePrivate(_cudadev))
+    {
     }
 
     CudaCompute::~CudaCompute()
     {
-
+        delete d;
     }
 
-    void CudaCompute::Upload_Device(const Mat& src, CudaMat& dst)
+    void CudaCompute::record_upload(const Mat& src, CudaMat& dst, const Option& opt)
     {
-        if (src.empty()) return;
-        size_t bytes = src.total() * src.elemsize;
-        cudaMemcpy(dst.gpu_data, src.data, bytes, cudaMemcpyHostToDevice);
-    }
-
-    int CudaCompute::Download_Device(const CudaMat& src, Mat& dst)
-    {
-        if (src.empty())
+        // 已符合存储要求的 pack1 输入直接走异步复制
+        if (d->status != 0 || (src.elempack == 1 && (src.elemsize != 4u || (!opt.use_bf16_storage && !opt.use_fp16_storage))))
         {
-            NCNN_LOGE("download device is null");
+            record_clone(src, dst, opt);
+            return;
+        }
+
+        if (!src.data || src.n != 1 || !valid_cuda_copy_layout(src) || src.elempack <= 0
+            || src.elemsize % src.elempack != 0 || (size_t)src.w > (size_t)INT_MAX / src.h / src.d / src.c / src.elempack)
+        {
+            NCNN_LOGE("invalid CUDA upload shape or packing");
+            d->status = -1;
+            dst.release();
+            return;
+        }
+
+        // CudaMat 当前采用 pack1，先解包再按标量精度上传
+        Mat unpacked;
+        if (src.elempack > 1)
+        {
+            convert_packing(src, unpacked, 1, opt);
+            if (unpacked.empty() || unpacked.elempack != 1)
+            {
+                NCNN_LOGE("CUDA upload unpacking failed");
+                d->status = -100;
+                dst.release();
+                return;
+            }
+        }
+
+        // 与 Vulkan 独显路径一致，在主机端转换以减少传输量
+        const Mat& src_pack1 = src.elempack > 1 ? unpacked : src;
+        if (src_pack1.elemsize == 4u && (opt.use_bf16_storage || opt.use_fp16_storage))
+        {
+            Mat src_fp16;
+            if (opt.use_bf16_storage)
+                cast_float32_to_bfloat16(src_pack1, src_fp16, opt);
+            else
+                cast_float32_to_float16(src_pack1, src_fp16, opt);
+
+            if (src_fp16.empty() || src_fp16.elemsize != 2u)
+            {
+                NCNN_LOGE("CUDA upload precision conversion failed");
+                d->status = -100;
+                dst.release();
+                return;
+            }
+
+            record_clone(src_fp16, dst, opt);
+            return;
+        }
+
+        record_clone(src_pack1, dst, opt);
+    }
+
+    void CudaCompute::record_download(const CudaMat& src, Mat& dst, const Option& opt)
+    {
+        Mat downloaded;
+        if (d->status == 0)
+            d->status = d->download(src, downloaded, opt);
+
+        if (d->status != 0)
+            dst.release();
+        else
+            dst = downloaded;
+    }
+
+    void CudaCompute::record_clone(const Mat& src, CudaMat& dst, const Option& opt)
+    {
+        CudaMat uploaded;
+        if (d->status == 0)
+            d->status = d->upload(src, uploaded, opt);
+
+        if (d->status != 0)
+            dst.release();
+        else
+            dst = uploaded;
+    }
+
+    void CudaCompute::record_clone(const CudaMat& src, Mat& dst, const Option& opt)
+    {
+        // 原样复制保留源张量的位模式
+        Option opt_clone = opt;
+        opt_clone.use_bf16_storage = false;
+        opt_clone.use_fp16_storage = false;
+        record_download(src, dst, opt_clone);
+    }
+
+    void CudaCompute::record_clone(const CudaMat& src, CudaMat& dst, const Option& opt)
+    {
+        // 先创建独立目标，避免 src 和 dst 指向同一个对象时提前释放源数据
+        CudaMat cloned;
+        if (d->status == 0)
+            d->status = d->clone(src, cloned, opt);
+
+        if (d->status != 0)
+            dst.release();
+        else
+            dst = cloned;
+    }
+
+    int CudaCompute::submit_and_wait()
+    {
+        return d->wait();
+    }
+
+    int CudaCompute::reset()
+    {
+        // 保留计算流及其分配器，供后续的计算任务复用
+        const int ret = d->wait();
+        if (!d->pending)
+        {
+            d->status = 0;
+            d->stream_exposed = false;
+        }
+        return ret;
+    }
+
+    int CudaCompute::get_stream(cudaStream_t& stream)
+    {
+        stream = nullptr;
+        if (d->status != 0)
+            return d->status;
+
+        // 调用者的设备作用域必须覆盖后续 Kernel 启动，已借出的流也要检查当前设备
+        if (d->stream)
+        {
+            int device_index = -1;
+            const cudaError_t ret = cudaGetDevice(&device_index);
+            if (ret != cudaSuccess)
+            {
+                NCNN_LOGE("cudaGetDevice failed: %s", cudaGetErrorString(ret));
+                d->status = -1;
+            }
+            else if (device_index != d->cudadev->info.device_index())
+            {
+                NCNN_LOGE("CUDA compute stream expected device %d, got %d", d->cudadev->info.device_index(), device_index);
+                d->status = -1;
+            }
+        }
+        else
+        {
+            d->status = d->init();
+        }
+
+        if (d->status != 0)
+            return d->status;
+
+        // 算子直接在该流上启动 Kernel，即使没有拷贝也需要等待
+        stream = d->stream;
+        d->stream_exposed = true;
+        return 0;
+    }
+
+    CudaAllocator* CudaCompute::blob_allocator() const
+    {
+        if (d->status == 0 && !d->stream)
+        {
+            ScopedCudaDevice scope;
+            d->status = scope.select(d->cudadev);
+            if (d->status == 0)
+                d->status = d->init();
+        }
+
+        if (d->status != 0)
+            return nullptr;
+
+        // 调用方可能只分配显存，尚未通过 get_stream() 提交计算
+        d->pending = true;
+        return d->blob_allocator;
+    }
+
+    static int get_cuda_weight_upload_address(void* ptr, int device_index, void*& host_ptr)
+    {
+        cudaPointerAttributes attr = {};
+        const cudaError_t ret = cudaPointerGetAttributes(&attr, ptr);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("cudaPointerGetAttributes failed for CUDA weight: %s", cudaGetErrorString(ret));
             return -1;
         }
 
-        dst.create_like(src);
-        if (dst.empty())
-            return -100;
-
-        const size_t channel_bytes = (size_t)src.w * src.h * src.d * src.elemsize;
-        const cudaError_t ret = cudaMemcpy2D(dst.data, dst.cstep * dst.elemsize,
-                                            src.gpu_data, src.cstep * src.elemsize,
-                                            channel_bytes, src.c, cudaMemcpyDeviceToHost);
-        if (ret != cudaSuccess)
+        if (attr.type == cudaMemoryTypeDevice && attr.device == device_index)
         {
-            NCNN_LOGE("===CudaCompute::Download_Device()=== cudaMemcpy DeviceToHost failed: %s", cudaGetErrorString(ret));
-            dst.release();
+            host_ptr = nullptr;
+            return 0;
+        }
+
+        if (attr.type == cudaMemoryTypeHost && attr.hostPointer)
+        {
+            host_ptr = attr.hostPointer;
+            return 0;
+        }
+
+#if CUDART_VERSION >= 11000
+        if (attr.type == cudaMemoryTypeUnregistered)
+        {
+            host_ptr = ptr;
+            return 0;
+        }
+#endif
+
+        NCNN_LOGE("invalid CUDA weight destination on device %d", device_index);
+        return -1;
+    }
+
+    static void copy_cuda_weight_channels(const Mat& src, void* dst, size_t dst_step, size_t channel_size)
+    {
+        copy_cuda_host_channels(dst, dst_step * src.elemsize, src.data, src.cstep * src.elemsize, channel_size * src.elemsize, src.c);
+    }
+
+    class CudaTransferPrivate
+    {
+    public:
+        explicit CudaTransferPrivate(const CudaDevice* _cudadev);
+        ~CudaTransferPrivate();
+
+        int init();
+        int upload(const Mat& src, CudaMat& dst, const Option& opt, bool flatten);
+        int wait();
+
+        struct Upload
+        {
+            CudaMat staging;
+            CudaMat destination;
+        };
+
+        const CudaDevice* const cudadev;
+        cudaStream_t stream;
+        uint64_t pending_upload_total;
+        int status;
+
+        CudaWeightStagingAllocator staging_allocator;
+        std::vector<Upload> uploads;
+    };
+
+    CudaTransferPrivate::CudaTransferPrivate(const CudaDevice* _cudadev)
+        : cudadev(_cudadev), stream(nullptr), pending_upload_total(0), status(0), staging_allocator(_cudadev)
+    {
+    }
+
+    CudaTransferPrivate::~CudaTransferPrivate()
+    {
+        wait();
+        if (stream && pending_upload_total == 0)
+            cudadev->reclaim_stream(stream);
+    }
+
+    int CudaTransferPrivate::init()
+    {
+        if (stream)
+            return 0;
+
+        stream = cudadev->acquire_stream();
+        if (!stream)
+        {
+            NCNN_LOGE("failed to acquire CUDA weight upload stream");
             return -1;
         }
 
         return 0;
     }
+
+    int CudaTransferPrivate::upload(const Mat& src, CudaMat& dst, const Option& opt, bool flatten)
+    {
+        if (src.empty() || src.dims < 1 || src.dims > 4 || src.n != 1 || src.elempack != 1
+            || src.w <= 0 || src.h <= 0 || src.d <= 0 || src.c <= 0 || !src.elemsize)
+        {
+            NCNN_LOGE("invalid CUDA weight shape or packing");
+            return -1;
+        }
+
+        if ((size_t)src.w > (size_t)INT_MAX / src.h / src.d / src.c
+            || src.cstep > (size_t)-1 / src.elemsize / src.c)
+        {
+            NCNN_LOGE("CUDA weight size overflow");
+            return -1;
+        }
+
+        const size_t channel_size = (size_t)src.w * src.h * src.d;
+        const size_t count = channel_size * src.c;
+        if (src.cstep < channel_size || (src.dims < 4 && src.d != 1) || (src.dims < 3 && src.c != 1)
+            || (src.dims == 1 && src.h != 1))
+        {
+            NCNN_LOGE("invalid CUDA weight layout");
+            return -1;
+        }
+
+        // 先转换 FP32 权重，再按原有的 flatten 选项上传
+        if (src.elemsize == 4u && (opt.use_bf16_storage || opt.use_fp16_storage))
+        {
+            Mat src_fp16;
+            if (opt.use_bf16_storage)
+                cast_float32_to_bfloat16(src, src_fp16, opt);
+            else
+                cast_float32_to_float16(src, src_fp16, opt);
+
+            if (src_fp16.empty() || src_fp16.elemsize != 2u)
+            {
+                NCNN_LOGE("CUDA weight precision conversion failed");
+                return -100;
+            }
+
+            return upload(src_fp16, dst, opt, flatten);
+        }
+
+        ScopedCudaDevice device_scope;
+        if (device_scope.select(cudadev) != 0)
+            return -1;
+
+        CudaAllocator* allocator = opt.blob_cudaallocator;
+        const int device_index = cudadev->info.device_index();
+        if (allocator && (!allocator->cudadev || allocator->cudadev->info.device_index() != device_index))
+        {
+            NCNN_LOGE("CUDA weight allocator does not belong to device %d", device_index);
+            return -1;
+        }
+
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+        if (allocator && !dynamic_cast<CudaWeightAllocator*>(allocator))
+        {
+            NCNN_LOGE("CUDA weight upload requires a weight allocator");
+            return -1;
+        }
+#endif
+
+        if (flatten)
+            dst.create((int)count, src.elemsize, allocator);
+        else
+            dst.create_like(src, allocator);
+
+        if (dst.empty())
+        {
+            NCNN_LOGE("CUDA weight allocation failed on device %d", device_index);
+            return -100;
+        }
+
+        void* host_ptr = nullptr;
+        if (allocator && get_cuda_weight_upload_address(dst.gpu_data, device_index, host_ptr) != 0)
+            return -1;
+
+        if (host_ptr)
+        {
+            copy_cuda_weight_channels(src, host_ptr, flatten ? channel_size : dst.cstep, channel_size);
+            return 0;
+        }
+
+        const size_t bytes = count * src.elemsize;
+        if (bytes > UINT64_MAX - pending_upload_total)
+        {
+            NCNN_LOGE("CUDA pending upload size overflow");
+            return -1;
+        }
+
+        if (init() != 0)
+            return -1;
+
+        uploads.push_back(Upload());
+        Upload& upload = uploads.back();
+        upload.staging.create((int)count, src.elemsize, &staging_allocator);
+        if (upload.staging.empty())
+        {
+            uploads.pop_back();
+            NCNN_LOGE("CUDA weight staging allocation failed for %zu bytes", bytes);
+            return -100;
+        }
+
+        upload.destination = dst;
+        void* staging_ptr = upload.staging.gpu_data;
+        copy_cuda_weight_channels(src, staging_ptr, channel_size, channel_size);
+
+        cudaError_t ret;
+        if (flatten || src.c == 1 || dst.cstep == channel_size)
+        {
+            ret = cudaMemcpyAsync(dst.gpu_data, staging_ptr, bytes, cudaMemcpyHostToDevice, stream);
+        }
+        else
+        {
+            const size_t channel_bytes = channel_size * src.elemsize;
+            ret = cudaMemcpy2DAsync(dst.gpu_data, dst.cstep * dst.elemsize, staging_ptr, channel_bytes,
+                                    channel_bytes, src.c, cudaMemcpyHostToDevice, stream);
+        }
+
+        if (ret != cudaSuccess)
+        {
+            uploads.pop_back();
+            NCNN_LOGE("CUDA weight upload failed: %s", cudaGetErrorString(ret));
+            return ret == cudaErrorMemoryAllocation ? -100 : -1;
+        }
+
+        pending_upload_total += bytes;
+        return 0;
+    }
+
+    int CudaTransferPrivate::wait()
+    {
+        if (!pending_upload_total)
+            return status;
+
+        const cudaError_t ret = cudaStreamSynchronize(stream);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("CUDA weight upload stream failed: %s", cudaGetErrorString(ret));
+            if (status == 0)
+                status = -1;
+            return status;
+        }
+
+        pending_upload_total = 0;
+        while (!uploads.empty())
+            uploads.pop_back();
+
+        return status;
+    }
+
+    CudaTransfer::CudaTransfer(const CudaDevice* _cudadev)
+        : cudadev(_cudadev), d(new CudaTransferPrivate(_cudadev))
+    {
+    }
+
+    CudaTransfer::~CudaTransfer()
+    {
+        delete d;
+    }
+
+    void CudaTransfer::record_upload(const Mat& src, CudaMat& dst, const Option& opt, bool flatten)
+    {
+        CudaMat uploaded;
+        if (d->status == 0)
+            d->status = d->upload(src, uploaded, opt, flatten);
+
+        if (d->status != 0)
+        {
+            dst.release();
+            return;
+        }
+
+        dst = uploaded;
+    }
+
+    int CudaTransfer::submit_and_wait()
+    {
+        return d->wait();
+    }
+
+    int CudaTransfer::reset()
+    {
+        const int ret = d->wait();
+        if (!d->pending_upload_total)
+            d->status = 0;
+
+        return ret;
+    }
+
+    uint64_t CudaTransfer::pending_upload_total() const
+    {
+        return d->pending_upload_total;
+    }
+
 }
 
 #endif

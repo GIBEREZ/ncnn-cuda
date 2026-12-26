@@ -15,6 +15,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#if NCNN_CUDA
+#include "gpu.h"
+#include <algorithm>
+#include <memory>
+#endif
+
 #if NCNN_BENCHMARK
 #include "benchmark.h"
 #endif // NCNN_BENCHMARK
@@ -42,7 +48,8 @@ public:
     int forward_layer(int layer_index, std::vector<Mat>& blob_mats, const Option& opt) const;
 
 #if NCNN_CUDA
-    int forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_CudaMats, CudaCompute& CUDA, const Option& opt) const;
+    int prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& cmd, const Option& opt) const;
+    int forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const;
 #endif
 
 #if NCNN_VULKAN
@@ -56,7 +63,7 @@ public:
 
     int do_forward_layer(const Layer* layer, std::vector<Mat>& blob_mats, const Option& opt) const;
 #if NCNN_CUDA
-    int do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_CudaMats, const Option& opt) const;
+    int do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const;
 #endif
 #if NCNN_VULKAN
     int do_forward_layer(const Layer* layer, std::vector<VkMat>& blob_mats_gpu, VkCompute& cmd, const Option& opt) const;
@@ -96,6 +103,11 @@ public:
     MappedFile mapped_model_file;
 #endif
 
+#if NCNN_CUDA
+    const CudaDevice* cudadev;
+    std::vector<const CudaDevice*> cuda_extra_devices;
+#endif
+
 #if NCNN_VULKAN
     const VulkanDevice* vkdev;
 
@@ -112,6 +124,10 @@ NetPrivate::NetPrivate(Option& _opt)
 {
     local_blob_allocator = 0;
     local_workspace_allocator = 0;
+
+#if NCNN_CUDA
+    cudadev = 0;
+#endif
 
 #if NCNN_VULKAN
     vkdev = 0;
@@ -238,7 +254,42 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, cons
 }
 
 #if NCNN_CUDA
-int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_CudaMats, CudaCompute& CUDA, const Option& opt) const
+int NetPrivate::prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& cmd, const Option& opt) const
+{
+    if (blob.dims == 0)
+    {
+        if (host.dims == 0)
+            return 0;
+
+        cmd.record_upload(host, blob, opt);
+        if (blob.empty())
+            return -100;
+
+        return 0;
+    }
+
+    if (blob.allocator == opt.blob_cudaallocator || (blob.allocator && blob.allocator == opt.kvcache_cudaallocator))
+        return 0;
+
+    // 网络限定可用的对端设备，命令负责跨流依赖和复制
+    const CudaDevice* owner = blob.allocator ? blob.allocator->cudadev : 0;
+    if (owner && owner->info.device_index() != opt.cuda_device_index
+        && (!opt.use_p2p || std::find(cuda_extra_devices.begin(), cuda_extra_devices.end(), owner) == cuda_extra_devices.end()))
+    {
+        NCNN_LOGE("CUDA device %d cannot access input on device %d", opt.cuda_device_index, owner->info.device_index());
+        return -1;
+    }
+
+    CudaMat local;
+    cmd.record_clone(blob, local, opt);
+    if (local.empty())
+        return -100;
+
+    blob = local;
+    return 0;
+}
+
+int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const
 {
     if (layer_index < 0 || layer_index >= (int)layers.size() || !layers[layer_index])
     {
@@ -251,63 +302,115 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std:
     if (layer->typeindex == LayerType::Input)
         return 0;
 
+    // 先完成所有上游分支的递归，避免其他分支读到尚未回写的 CPU 张量
     for (int bottom_blob_index : layer->bottoms)
     {
-        if (blob_CudaMats[bottom_blob_index].dims == 0 && blob_mats[bottom_blob_index].dims == 0)
+        if (blob_mats_cuda[bottom_blob_index].dims == 0 && blob_mats[bottom_blob_index].dims == 0)
         {
-            int ret = forward_layer(blobs[bottom_blob_index].producer, blob_mats, blob_CudaMats, CUDA, opt);
+            int ret = forward_layer(blobs[bottom_blob_index].producer, blob_mats, blob_mats_cuda, cmd, opt);
             if (ret != 0)
                 return ret;
-        }
-        if (layer->support_cuda)
-        {
-            // upload CPU->GPU if GPU buffer empty but CPU has data
-            if (blob_CudaMats[bottom_blob_index].dims == 0 && blob_mats[bottom_blob_index].dims != 0)
-            {
-                NCNN_LOGE("  *  upload blob[%d] CPU->GPU", bottom_blob_index);
-                blob_CudaMats[bottom_blob_index] = CudaMat(blob_mats[bottom_blob_index], opt.blob_cudaallocator);
-                if (blob_CudaMats[bottom_blob_index].empty())
-                    return -100;
-                if (opt.lightmode)
-                    blob_mats[bottom_blob_index].release();
-            }
-
-            NCNN_LOGE("=== layer %d, layer_name=%s, support_cuda=%d ===", layer_index, layer->name.c_str(), layer->support_cuda);
-            NCNN_LOGE(" -> forward_layer blob_CudaMat[%d] w=%d,h=%d,d=%d,c=%d,dims=%d",bottom_blob_index,blob_CudaMats[bottom_blob_index].w,blob_CudaMats[bottom_blob_index].h,blob_CudaMats[bottom_blob_index].d,blob_CudaMats[bottom_blob_index].c,blob_CudaMats[bottom_blob_index].dims);
-        }
-        else
-        {
-            // download GPU->CPU if CPU buffer empty but GPU has data
-            if (blob_CudaMats[bottom_blob_index].dims != 0 && blob_mats[bottom_blob_index].dims == 0)
-            {
-                NCNN_LOGE("  *  download blob[%d] GPU->CPU", bottom_blob_index);
-                int ret = CUDA.Download_Device(blob_CudaMats[bottom_blob_index], blob_mats[bottom_blob_index]);
-                if (ret != 0)
-                    return ret;
-            }
         }
     }
 
     if (layer->support_cuda)
-        return do_forward_layer(layer, blob_CudaMats, opt);
-
-    int ret = do_forward_layer(layer, blob_mats, opt);
-    if (ret != 0)
-        return ret;
-
-    // Upload results back to GPU for downstream layers.
-    for (size_t i = 0; i < layer->tops.size(); i++)
     {
-        int top_blob_index = layer->tops[i];
-        blob_CudaMats[top_blob_index] = CudaMat(blob_mats[top_blob_index], opt.blob_cudaallocator);
-        if (!blob_mats[top_blob_index].empty() && blob_CudaMats[top_blob_index].empty())
+        // 显式 Cast 自行转换输入，其他层只上传其支持的存储精度
+        Option opt_upload = layer->featmask ? get_masked_option(opt, layer) : opt;
+        opt_upload.use_bf16_storage = opt_upload.use_bf16_storage && layer->support_bf16_storage && layer->typeindex != LayerType::Cast;
+        opt_upload.use_fp16_storage = opt_upload.use_fp16_storage && !opt.use_bf16_storage && layer->support_fp16_storage && layer->typeindex != LayerType::Cast;
+
+        for (int bottom_blob_index : layer->bottoms)
+        {
+            int ret = prepare_cuda_blob(blob_mats[bottom_blob_index], blob_mats_cuda[bottom_blob_index], cmd, opt_upload);
+            if (ret != 0)
+                return ret;
+
+            if (opt.lightmode)
+                blob_mats[bottom_blob_index].release();
+        }
+
+        int ret;
+        if (layer->featmask)
+            ret = do_forward_layer(layer, blob_mats_cuda, cmd, get_masked_option(opt, layer));
+        else
+            ret = do_forward_layer(layer, blob_mats_cuda, cmd, opt);
+        if (ret != 0)
+            return ret;
+
+        for (int top_blob_index : layer->tops)
+            blob_mats[top_blob_index].release();
+        return 0;
+    }
+
+    // CPU 层按需下载所有输入，等待一次后再将结果放入缓存
+    Option opt_download = opt;
+    opt_download.use_packing_layout = layer->support_packing;
+    const bool keep_storage = layer->typeindex == LayerType::Cast;
+    const int download_bits = !keep_storage && (opt.use_bf16_storage || opt.use_fp16_storage) ? 32 : 16;
+    std::vector<Mat> downloads;
+    for (size_t i = 0; i < layer->bottoms.size(); i++)
+    {
+        const int index = layer->bottoms[i];
+        CudaMat& src = blob_mats_cuda[index];
+        if (src.dims == 0)
+            continue;
+
+        if (blob_mats[index].dims != 0 && (src.elemsize != 2u || blob_mats[index].elembits() == download_bits))
+            continue;
+
+        if (src.allocator && src.allocator->cudadev && src.allocator->cudadev->info.device_index() != opt.cuda_device_index)
+        {
+            int ret = prepare_cuda_blob(blob_mats[index], src, cmd, opt);
+            if (ret != 0)
+                return ret;
+        }
+
+        if (downloads.empty())
+            downloads.resize(layer->bottoms.size());
+        if (keep_storage)
+            cmd.record_clone(src, downloads[i], opt);
+        else
+            cmd.record_download(src, downloads[i], opt_download);
+
+        if (downloads[i].empty())
             return -100;
     }
 
+    if (!downloads.empty())
+    {
+        // reset 会等待当前流并回写下载结果，后续层继续使用这条流
+        int ret = cmd.reset();
+        if (ret != 0)
+            return ret;
+
+        for (size_t i = 0; i < downloads.size(); i++)
+        {
+            if (downloads[i].empty())
+                continue;
+
+            const int index = layer->bottoms[i];
+            blob_mats[index] = downloads[i];
+        }
+        downloads.clear();
+    }
+
+    if (opt.lightmode)
+    {
+        for (int index : layer->bottoms)
+            blob_mats_cuda[index].release();
+    }
+
+    // CPU 输出留在主存，直到下游 CUDA 层或调用者需要时才上传
+    int ret = do_forward_layer(layer, blob_mats, get_masked_option(opt, layer));
+    if (ret != 0)
+        return ret;
+
+    for (int top_blob_index : layer->tops)
+        blob_mats_cuda[top_blob_index].release();
     return 0;
 }
-
-#endif
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<VkMat>& blob_mats_gpu, VkCompute& cmd, const Option& opt) const
@@ -1073,136 +1176,104 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<Mat>& blob_mats
 }
 
 #if NCNN_CUDA
-#include "cuda_runtime_api.h"
-static int clone_cuda_blob(const CudaMat& src, CudaMat& dst, CudaAllocator* allocator)
+int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const
 {
-    dst.create_like(src, allocator);
-    if (dst.empty())
-        return -100;
-
-    const size_t channel_bytes = (size_t)src.w * src.h * src.d * src.elemsize;
-    const cudaError_t ret = cudaMemcpy2DAsync(dst.gpu_data, dst.cstep * dst.elemsize,
-                                             src.gpu_data, src.cstep * src.elemsize,
-                                             channel_bytes, src.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
-    if (ret != cudaSuccess)
-    {
-        NCNN_LOGE("CUDA in-place input copy failed: %s", cudaGetErrorString(ret));
-        return -1;
-    }
-
-    return 0;
-}
-
-int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_CudaMats, const Option& opt) const
-{
+    const bool inplace = opt.lightmode && layer->support_inplace;
     if (layer->one_blob_only)
     {
-        // load bottom blob
         int bottom_blob_index = layer->bottoms[0];
         int top_blob_index = layer->tops[0];
 
-        CudaMat& bottom_blob_ref = blob_CudaMats[bottom_blob_index];
+        CudaMat& bottom_blob_ref = blob_mats_cuda[bottom_blob_index];
         if (bottom_blob_ref.empty())
             return -1;
 
         CudaMat bottom_blob;
-        if (opt.lightmode && layer->support_inplace)
+        // 共享输入必须先在计算流上复制，避免原地写入影响其他分支
+        if (inplace && (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1))
         {
-            // deep copy for inplace forward if data is shared
-            if (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1)
-            {
-                int ret = clone_cuda_blob(bottom_blob_ref, bottom_blob, opt.blob_cudaallocator);
-                if (ret != 0)
-                    return ret;
-            }
+            cmd.record_clone(bottom_blob_ref, bottom_blob, opt);
+            if (bottom_blob.empty())
+                return -100;
         }
-        if (bottom_blob.dims == 0)
+        else
         {
             bottom_blob = bottom_blob_ref;
         }
 
-        // forward
-        if (opt.lightmode && layer->support_inplace)
+        if (inplace)
         {
             CudaMat& bottom_top_blob = bottom_blob;
-            int ret = layer->forward_inplace(bottom_top_blob, opt);
+            int ret = layer->forward_inplace(bottom_top_blob, cmd, opt);
             if (ret != 0)
                 return ret;
 
-            blob_CudaMats[top_blob_index] = bottom_top_blob;
+            blob_mats_cuda[top_blob_index] = bottom_top_blob;
         }
         else
         {
             CudaMat top_blob;
-            int ret = layer->forward(bottom_blob, top_blob, opt);
+            int ret = layer->forward(bottom_blob, top_blob, cmd, opt);
             if (ret != 0)
                 return ret;
 
-            blob_CudaMats[top_blob_index] = top_blob;
+            blob_mats_cuda[top_blob_index] = top_blob;
         }
 
         if (bottom_blob_index != top_blob_index &&
-                (opt.lightmode || (opt.kvcache_cudaallocator && bottom_blob.allocator == opt.kvcache_cudaallocator)))
+            (opt.lightmode || (opt.kvcache_cudaallocator && bottom_blob.allocator == opt.kvcache_cudaallocator)))
         {
-            blob_CudaMats[bottom_blob_index].release();
+            blob_mats_cuda[bottom_blob_index].release();
         }
     }
     else
     {
-        // load bottom blobs
         std::vector<CudaMat> bottom_blobs(layer->bottoms.size());
         for (size_t i = 0; i < layer->bottoms.size(); i++)
         {
             int bottom_blob_index = layer->bottoms[i];
 
-            const CudaMat& bottom_blob_ref = blob_CudaMats[bottom_blob_index];
-            if (opt.lightmode && layer->support_inplace && !bottom_blob_ref.empty())
+            const CudaMat& bottom_blob_ref = blob_mats_cuda[bottom_blob_index];
+            if (inplace && !bottom_blob_ref.empty() && (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1))
             {
-                // deep copy for inplace forward if data is shared
-                if (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1)
-                {
-                    int ret = clone_cuda_blob(bottom_blob_ref, bottom_blobs[i], opt.blob_cudaallocator);
-                    if (ret != 0)
-                        return ret;
-                }
+                cmd.record_clone(bottom_blob_ref, bottom_blobs[i], opt);
+                if (bottom_blobs[i].empty())
+                    return -100;
             }
-            if (bottom_blobs[i].dims == 0)
+            else
             {
                 bottom_blobs[i] = bottom_blob_ref;
             }
         }
 
-        // forward
-        if (opt.lightmode && layer->support_inplace)
+        if (inplace)
         {
             std::vector<CudaMat>& bottom_top_blobs = bottom_blobs;
-            int ret = layer->forward_inplace(bottom_top_blobs, opt);
+            int ret = layer->forward_inplace(bottom_top_blobs, cmd, opt);
             if (ret != 0)
                 return ret;
             if (bottom_top_blobs.size() < layer->tops.size())
                 return -1;
 
-            // store top blobs
             for (size_t i = 0; i < layer->tops.size(); i++)
             {
                 int top_blob_index = layer->tops[i];
-                blob_CudaMats[top_blob_index] = bottom_top_blobs[i];
+                blob_mats_cuda[top_blob_index] = bottom_top_blobs[i];
             }
         }
         else
         {
             std::vector<CudaMat> top_blobs(layer->tops.size());
-            int ret = layer->forward(bottom_blobs, top_blobs, opt);
+            int ret = layer->forward(bottom_blobs, top_blobs, cmd, opt);
             if (ret != 0)
                 return ret;
             if (top_blobs.size() < layer->tops.size())
                 return -1;
 
-            // store top blobs
             for (size_t i = 0; i < layer->tops.size(); i++)
             {
                 int top_blob_index = layer->tops[i];
-                blob_CudaMats[top_blob_index] = top_blobs[i];
+                blob_mats_cuda[top_blob_index] = top_blobs[i];
             }
         }
 
@@ -1210,7 +1281,12 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
         {
             for (size_t i = 0; i < layer->bottoms.size(); i++)
             {
-                CudaMat& bottom_blob = blob_CudaMats[layer->bottoms[i]];
+                // 输入与输出使用同一索引时，保留刚写入的结果
+                const int bottom_blob_index = layer->bottoms[i];
+                if (std::find(layer->tops.begin(), layer->tops.end(), bottom_blob_index) != layer->tops.end())
+                    continue;
+
+                CudaMat& bottom_blob = blob_mats_cuda[bottom_blob_index];
                 if (opt.lightmode || bottom_blob.allocator == opt.kvcache_cudaallocator)
                     bottom_blob.release();
             }
@@ -1219,8 +1295,7 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
 
     return 0;
 }
-
-#endif
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 int NetPrivate::do_forward_layer(const Layer* layer, std::vector<VkMat>& blob_mats_gpu, VkCompute& cmd, const Option& opt) const
@@ -1863,10 +1938,47 @@ int Net::load_param(const DataReader& dr)
     d->blobs.resize((size_t)blob_count);
 
 #if NCNN_CUDA
-    if (opt.use_cuda && opt.use_vulkan_compute)
+    ScopedCudaDevice device_scope;
+    if (opt.use_cuda)
     {
-        NCNN_LOGE("Select only one GPU backend per Net: CUDA or Vulkan.");
-        return -1;
+        if (opt.use_vulkan_compute)
+        {
+            NCNN_LOGE("Select only one GPU backend per Net: CUDA or Vulkan.");
+            d->clear_layers();
+            return -1;
+        }
+
+        if (!d->cudadev)
+        {
+            int device_index = opt.cuda_device_index;
+            if (device_index < 0 || device_index >= get_gpu_count_cuda())
+                device_index = get_default_gpu_index_cuda();
+
+            d->cudadev = get_gpu_device_cuda(device_index);
+        }
+        if (!d->cudadev || !d->cudadev->is_valid() || device_scope.select(d->cudadev->info.device_index()) != 0)
+            opt.use_cuda = false;
+    }
+    if (opt.use_cuda)
+    {
+        opt.cuda_device_index = d->cudadev->info.device_index();
+        opt.use_fp16_packed = false;
+        opt.use_bf16_packed = false;
+        opt.use_int8_packed = false;
+
+        for (size_t i = 0; i <= d->cuda_extra_devices.size(); i++)
+        {
+            const CudaGpuInfo& info = i == 0 ? d->cudadev->info : d->cuda_extra_devices[i - 1]->info;
+            if (!info.support_fp16_storage()) opt.use_fp16_storage = false;
+            if (!info.support_fp16_arithmetic()) opt.use_fp16_arithmetic = false;
+            if (!info.support_bf16_storage()) opt.use_bf16_storage = false;
+            if (!info.support_int8_storage()) opt.use_int8_storage = false;
+            if (!info.support_int8_arithmetic()) opt.use_int8_arithmetic = false;
+            if (!info.support_tf32_tensor_core()) opt.use_tf32_arithmetic = false;
+        }
+
+        if (!opt.use_fp16_storage) opt.use_fp16_arithmetic = false;
+        if (!opt.use_int8_storage) opt.use_int8_arithmetic = false;
     }
 #endif
 
@@ -1919,33 +2031,6 @@ int Net::load_param(const DataReader& dr)
     }
 #endif // NCNN_VULKAN
 
-#if NCNN_CUDA
-    if (opt.use_cuda)
-    {
-        cudaDeviceProp properties;
-        const cudaError_t ret = get_cuda_device_properties(0, properties);
-        if (ret != cudaSuccess)
-        {
-            NCNN_LOGE("CUDA device 0 unavailable (%s), falling back to CPU", cudaGetErrorString(ret));
-            opt.use_cuda = false;
-        }
-        else
-        {
-            // CUDA currently supports only pack1 for FP16 and INT8 storage.
-            opt.use_fp16_packed = false;
-            opt.use_int8_packed = false;
-
-            if (!cuda_support_fp16_storage(properties)) opt.use_fp16_storage = false;
-            if (!cuda_support_fp16_arithmetic(properties)) opt.use_fp16_arithmetic = false;
-            if (!cuda_support_int8_storage(properties)) opt.use_int8_storage = false;
-            if (!cuda_support_int8_arithmetic(properties)) opt.use_int8_arithmetic = false;
-
-            if (!opt.use_fp16_packed && !opt.use_fp16_storage) opt.use_fp16_arithmetic = false;
-            if (!opt.use_int8_packed && !opt.use_int8_storage) opt.use_int8_arithmetic = false;
-        }
-    }
-#endif // NCNN_CUDA
-
     ParamDict pd;
 
     int blob_index = 0;
@@ -1978,9 +2063,9 @@ int Net::load_param(const DataReader& dr)
             return -1;
         }
 #if NCNN_CUDA
-        if (!layer && opt.use_cuda)
+        if (!layer && opt.use_cuda && d->cudadev)
         {
-            layer = create_layer_cuda(layer_type);
+            layer = create_layer_cuda(typeindex);
         }
 #endif
 #if NCNN_VULKAN
@@ -2004,6 +2089,10 @@ int Net::load_param(const DataReader& dr)
             return -1;
         }
 
+#if NCNN_CUDA
+        if (opt.use_cuda)
+            layer->cudadev = d->cudadev;
+#endif
 #if NCNN_VULKAN
         if (opt.use_vulkan_compute)
             layer->vkdev = d->vkdev;
@@ -2328,6 +2417,51 @@ int Net::load_param_bin(const DataReader& dr)
     d->layers.resize(layer_count);
     d->blobs.resize(blob_count);
 
+#if NCNN_CUDA
+    ScopedCudaDevice device_scope;
+    if (opt.use_cuda)
+    {
+        if (opt.use_vulkan_compute)
+        {
+            NCNN_LOGE("Select only one GPU backend per Net: CUDA or Vulkan.");
+            d->clear_layers();
+            return -1;
+        }
+
+        if (!d->cudadev)
+        {
+            int device_index = opt.cuda_device_index;
+            if (device_index < 0 || device_index >= get_gpu_count_cuda())
+                device_index = get_default_gpu_index_cuda();
+
+            d->cudadev = get_gpu_device_cuda(device_index);
+        }
+        if (!d->cudadev || !d->cudadev->is_valid() || device_scope.select(d->cudadev->info.device_index()) != 0)
+            opt.use_cuda = false;
+    }
+    if (opt.use_cuda)
+    {
+        opt.cuda_device_index = d->cudadev->info.device_index();
+        opt.use_fp16_packed = false;
+        opt.use_bf16_packed = false;
+        opt.use_int8_packed = false;
+
+        for (size_t i = 0; i <= d->cuda_extra_devices.size(); i++)
+        {
+            const CudaGpuInfo& info = i == 0 ? d->cudadev->info : d->cuda_extra_devices[i - 1]->info;
+            if (!info.support_fp16_storage()) opt.use_fp16_storage = false;
+            if (!info.support_fp16_arithmetic()) opt.use_fp16_arithmetic = false;
+            if (!info.support_bf16_storage()) opt.use_bf16_storage = false;
+            if (!info.support_int8_storage()) opt.use_int8_storage = false;
+            if (!info.support_int8_arithmetic()) opt.use_int8_arithmetic = false;
+            if (!info.support_tf32_tensor_core()) opt.use_tf32_arithmetic = false;
+        }
+
+        if (!opt.use_fp16_storage) opt.use_fp16_arithmetic = false;
+        if (!opt.use_int8_storage) opt.use_int8_arithmetic = false;
+    }
+#endif
+
 #if NCNN_VULKAN
     if (opt.use_vulkan_compute)
     {
@@ -2411,6 +2545,12 @@ int Net::load_param_bin(const DataReader& dr)
             d->clear_layers();
             return -1;
         }
+#if NCNN_CUDA
+        if (!layer && opt.use_cuda && d->cudadev)
+        {
+            layer = create_layer_cuda(typeindex);
+        }
+#endif
 #if NCNN_VULKAN
         if (!layer && opt.use_vulkan_compute && d->vkdev)
         {
@@ -2433,6 +2573,10 @@ int Net::load_param_bin(const DataReader& dr)
             return -1;
         }
 
+#if NCNN_CUDA
+        if (opt.use_cuda)
+            layer->cudadev = d->cudadev;
+#endif
 #if NCNN_VULKAN
         if (opt.use_vulkan_compute)
             layer->vkdev = d->vkdev;
@@ -2694,6 +2838,26 @@ int Net::load_model(const DataReader& dr)
     // load file
     int ret = 0;
 
+#if NCNN_CUDA
+    ScopedCudaDevice device_scope;
+    std::unique_ptr<CudaTransfer> cmd_upload_cuda;
+    Option opt_upload_cuda = opt;
+
+    if (opt.use_cuda)
+    {
+        if (device_scope.select(d->cudadev) != 0)
+            return -1;
+
+        cmd_upload_cuda.reset(new CudaTransfer(d->cudadev));
+
+        opt_upload_cuda.cuda_device_index = d->cudadev->info.device_index();
+        opt_upload_cuda.blob_allocator = 0;
+        opt_upload_cuda.workspace_allocator = 0;
+        opt_upload_cuda.blob_cudaallocator = 0;
+        opt_upload_cuda.workspace_cudaallocator = 0;
+    }
+#endif
+
 #if NCNN_VULKAN
     ncnn::VkTransfer* cmd_upload = 0;
     Option opt_upload = opt;
@@ -2774,6 +2938,26 @@ int Net::load_model(const DataReader& dr)
             break;
         }
 
+#if NCNN_CUDA
+        if (cmd_upload_cuda && layer->support_cuda)
+        {
+            ret = layer->upload_model(*cmd_upload_cuda, get_masked_option(opt_upload_cuda, layer));
+            if (ret != 0)
+            {
+                NCNN_LOGE("CUDA weight upload failed at layer %d: %d", i, ret);
+                break;
+            }
+
+            if (cmd_upload_cuda->pending_upload_total() > 256 * 1024 * 1024)
+            {
+                // reset 已等待本批上传完成，并保留传输流供下一批复用
+                ret = cmd_upload_cuda->reset();
+                if (ret != 0)
+                    break;
+            }
+        }
+#endif
+
 #if NCNN_VULKAN
         if (layer->support_vulkan && opt.use_vulkan_compute && cmd_upload)
         {
@@ -2824,10 +3008,10 @@ int Net::load_model(const DataReader& dr)
             }
         }
     }
+
 #if NCNN_CUDA
-    if (ret == 0 && opt.use_cuda)
-    {
-    }
+    if (ret == 0 && opt.use_cuda && cmd_upload_cuda)
+        ret = cmd_upload_cuda->submit_and_wait();
 #endif
 
 #if NCNN_VULKAN
@@ -3272,6 +3456,91 @@ std::vector<Layer*>& Net::mutable_layers()
     return d->layers;
 }
 
+#if NCNN_CUDA
+void Net::set_cuda_device(int device_index)
+{
+    const CudaDevice* cudadev = get_gpu_device_cuda(device_index);
+    if (!cudadev)
+    {
+        NCNN_LOGE("CUDA device %d unavailable", device_index);
+        return;
+    }
+
+    set_cuda_device(cudadev);
+}
+
+void Net::set_cuda_device(const CudaDevice* _cudadev)
+{
+    if (!d->layers.empty())
+    {
+        NCNN_LOGE("set_cuda_device must be called before loading the network");
+        return;
+    }
+
+    if (_cudadev && !_cudadev->is_valid())
+    {
+        NCNN_LOGE("invalid CUDA device");
+        return;
+    }
+
+    opt.cuda_device_index = _cudadev ? _cudadev->info.device_index() : -1;
+    d->cudadev = _cudadev;
+    d->cuda_extra_devices.clear();
+}
+
+int Net::set_cuda_devices(const std::vector<int>& device_indexes)
+{
+    if (!d->layers.empty())
+    {
+        NCNN_LOGE("set_cuda_devices must be called before loading the network");
+        return -1;
+    }
+
+    if (device_indexes.empty())
+    {
+        NCNN_LOGE("empty CUDA device list");
+        return -1;
+    }
+
+    const int device_count = get_gpu_count_cuda();
+    std::vector<unsigned char> selected(device_count, 0);
+    std::vector<const CudaDevice*> extra_devices;
+    extra_devices.reserve(device_indexes.size() - 1);
+    const CudaDevice* primary = 0;
+    for (int device_index : device_indexes)
+    {
+        if (device_index < 0 || device_index >= device_count || selected[device_index])
+        {
+            NCNN_LOGE("invalid or duplicate CUDA device %d", device_index);
+            return -1;
+        }
+
+        const CudaDevice* device = get_gpu_device_cuda(device_index);
+        if (!device || !device->is_valid())
+        {
+            NCNN_LOGE("CUDA device %d unavailable", device_index);
+            return -1;
+        }
+
+        selected[device_index] = 1;
+        if (!primary)
+            primary = device;
+        else
+            extra_devices.push_back(device);
+    }
+
+    opt.cuda_device_index = device_indexes.front();
+    d->cudadev = primary;
+    d->cuda_extra_devices.swap(extra_devices);
+    return 0;
+}
+
+const CudaDevice* Net::cuda_device() const
+{
+    return d->cudadev;
+}
+#endif
+
 #if NCNN_VULKAN
 void Net::set_vulkan_device(int device_index)
 {
@@ -3435,7 +3704,7 @@ public:
     Option opt;
 
 #if NCNN_CUDA
-    std::vector<CudaMat> blob_Cudamats;
+    std::vector<CudaMat> blob_mats_cuda;
 #endif
 
 #if NCNN_VULKAN
@@ -3455,7 +3724,7 @@ Extractor::Extractor(const Net* _net, size_t blob_count)
 #if NCNN_CUDA
     if (d->net->opt.use_cuda)
     {
-        d->blob_Cudamats.resize(blob_count);
+        d->blob_mats_cuda.resize(blob_count);
     }
 #endif
 
@@ -3485,7 +3754,7 @@ Extractor::Extractor(const Extractor& rhs)
     d->opt = rhs.d->opt;
 
 #if NCNN_CUDA
-    d->blob_Cudamats = rhs.d->blob_Cudamats;
+    d->blob_mats_cuda = rhs.d->blob_mats_cuda;
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -3508,7 +3777,7 @@ Extractor& Extractor::operator=(const Extractor& rhs)
     d->opt = rhs.d->opt;
 
 #if NCNN_CUDA
-    d->blob_Cudamats = rhs.d->blob_Cudamats;
+    d->blob_mats_cuda = rhs.d->blob_mats_cuda;
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -3526,7 +3795,7 @@ void Extractor::clear()
     d->blob_mats.clear();
 
 #if NCNN_CUDA
-    d->blob_Cudamats.clear();
+    d->blob_mats_cuda.clear();
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -3647,6 +3916,12 @@ int Extractor::input(int blob_index, const Mat& in)
 
     d->blob_mats[blob_index] = in;
 
+#if NCNN_CUDA
+    // 同一输入重新赋值后，另一端的旧副本不再有效
+    if (blob_index < (int)d->blob_mats_cuda.size())
+        d->blob_mats_cuda[blob_index].release();
+#endif // NCNN_CUDA
+
     return 0;
 }
 
@@ -3683,49 +3958,24 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
 
     int ret = 0;
 
+    // preserve kv cache storage layout and reserved capacity
+    const int layer_index = d->net->blobs()[blob_index].producer;
+    const Layer* layer = layer_index >= 0 && layer_index < (int)d->net->layers().size() ? d->net->layers()[layer_index] : 0;
+    if (layer && (layer->typeindex == LayerType::MultiHeadAttention || layer->typeindex == LayerType::SDPA) && layer->tops.size() == 3 && blob_index != layer->tops[0])
+        type = 1;
+
+    bool need_extract = d->blob_mats[blob_index].dims == 0;
 #if NCNN_CUDA
-    if (d->opt.use_cuda)
+    // 同一输出切换原始精度和 FP32 时，按请求重新下载
+    if (d->opt.use_cuda && !need_extract && d->blob_mats_cuda[blob_index].elemsize == 2u)
     {
-        if (d->opt.use_vulkan_compute)
-        {
-            d->opt.use_vulkan_compute = false;
-        }
-        const int device_index = 0;
-        CudaCompute CUDA(device_index);
-        if (!d->opt.blob_cudaallocator && d->opt.use_local_pool_allocator)
-            d->opt.blob_cudaallocator = CudaAllocator::get_device_pool(device_index);
-        if (!d->opt.workspace_cudaallocator)
-            d->opt.workspace_cudaallocator = d->opt.blob_cudaallocator;
-
-        CudaMat gpu_mat;
-        ret = extract(blob_index, gpu_mat, CUDA);
-        if (ret == 0)
-        {
-            // CPU detection layers return an empty Mat when no boxes survive.
-            bool empty_detection = false;
-            if (gpu_mat.dims == 0 && d->blob_mats[blob_index].dims == 0)
-            {
-                const int layer_index = d->net->blobs()[blob_index].producer;
-                const Layer* layer = layer_index >= 0 && layer_index < (int)d->net->layers().size() ? d->net->layers()[layer_index] : 0;
-                empty_detection = layer && !layer->support_cuda && (layer->typeindex == LayerType::DetectionOutput || layer->typeindex == LayerType::Yolov3DetectionOutput);
-            }
-
-            if (empty_detection)
-                feat.release();
-            else
-                ret = CUDA.Download_Device(gpu_mat, feat);
-        }
-
-        set_kmp_blocktime(old_blocktime);
-        set_flush_denormals(old_flush_denormals);
-        return ret;
+        const int download_bits = type == 0 && (d->opt.use_bf16_storage || d->opt.use_fp16_storage) ? 32 : 16;
+        need_extract = d->blob_mats[blob_index].elembits() != download_bits;
     }
 #endif
 
-    if (d->blob_mats[blob_index].dims == 0)
+    if (need_extract)
     {
-        int layer_index = d->net->blobs()[blob_index].producer;
-
         // use local allocator
         if (d->opt.use_local_pool_allocator)
         {
@@ -3739,6 +3989,37 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
             }
         }
 
+#if NCNN_CUDA
+        if (d->opt.use_cuda)
+        {
+            ncnn::CudaCompute cmd(d->net->cuda_device());
+
+            CudaMat feat_cuda;
+            ret = extract(blob_index, feat_cuda, cmd);
+
+            if (ret == 0 && feat_cuda.dims != 0)
+            {
+                // 普通下载按 Option 转换，type=1 和 KV 缓存保留原始存储
+                Mat downloaded;
+                if (type == 0)
+                    cmd.record_download(feat_cuda, downloaded, d->opt);
+                else
+                    cmd.record_clone(feat_cuda, downloaded, d->opt);
+
+                ret = cmd.submit_and_wait();
+                if (ret == 0)
+                    d->blob_mats[blob_index] = downloaded;
+            }
+
+            if (ret != 0)
+            {
+                set_kmp_blocktime(old_blocktime);
+                set_flush_denormals(old_flush_denormals);
+                return ret;
+            }
+        }
+        else
+#endif // NCNN_CUDA
 #if NCNN_VULKAN
         if (d->opt.use_vulkan_compute)
         {
@@ -3802,12 +4083,6 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
     // empty is valid for outputs
     if (!feat.empty())
     {
-        // preserve kv cache storage layout and reserved capacity
-        const int producer = d->net->blobs()[blob_index].producer;
-        const Layer* layer = producer >= 0 && producer < (int)d->net->layers().size() ? d->net->layers()[producer] : 0;
-        if (layer && (layer->typeindex == LayerType::MultiHeadAttention || layer->typeindex == LayerType::SDPA) && layer->tops.size() == 3 && blob_index != layer->tops[0])
-            type = 1;
-
         if (d->opt.use_packing_layout && (type == 0) && feat.elempack != 1)
         {
             Mat feat_unpacked;
@@ -3927,14 +4202,15 @@ int Extractor::input(const char* blob_name, const CudaMat& input_blob)
 
 int Extractor::input(int blob_index, const CudaMat& input_blob)
 {
-    if (blob_index < 0 || blob_index >= (int)d->blob_Cudamats.size())
+    if (blob_index < 0 || blob_index >= (int)d->blob_mats_cuda.size())
         return -1;
 
-    d->blob_Cudamats[blob_index] = input_blob;
+    d->blob_mats_cuda[blob_index] = input_blob;
+    d->blob_mats[blob_index].release();
     return 0;
 }
 
-int Extractor::extract(const char* blob_name, CudaMat& feat, CudaCompute& CUDA)
+int Extractor::extract(const char* blob_name, CudaMat& feat, CudaCompute& cmd)
 {
     int blob_index = d->net->find_blob_index_by_name(blob_name);
     if (blob_index == -1)
@@ -3943,32 +4219,116 @@ int Extractor::extract(const char* blob_name, CudaMat& feat, CudaCompute& CUDA)
         const std::vector<const char*>& output_names = d->net->output_names();
         for (size_t i = 0; i < output_names.size(); i++)
         {
-            NCNN_LOGE("    ex.extract(\"%s\", out%d);", output_names[i], (int)i);
+            NCNN_LOGE("    ex.extract(\"%s\", out%d, cmd);", output_names[i], (int)i);
         }
 
         return -1;
     }
 
-    return extract(blob_index, feat, CUDA);
+    return extract(blob_index, feat, cmd);
 }
 
-int Extractor::extract(int blob_index, CudaMat& feat, CudaCompute& CUDA)
+int Extractor::extract(int blob_index, CudaMat& feat, CudaCompute& cmd)
 {
-    if (blob_index < 0 || blob_index >= static_cast<int>(d->blob_Cudamats.size()))
+    if (blob_index < 0 || blob_index >= (int)d->blob_mats_cuda.size())
         return -1;
 
-    if (d->blob_Cudamats[blob_index].dims == 0)
+    const CudaDevice* cudadev = d->net->cuda_device();
+    ScopedCudaDevice device_scope;
+    if (device_scope.select(cudadev) != 0)
+        return -1;
+
+    CudaAllocator* stream_allocator = cmd.blob_allocator();
+    if (!stream_allocator)
+        return -1;
+
+    // 分配器仅绑定本次推理，不把借用的流写回 Extractor 的长期配置
+    const int device_index = cudadev->info.device_index();
+    Option opt_forward = d->opt;
+    opt_forward.cuda_device_index = device_index;
+    if (!opt_forward.blob_cudaallocator || opt_forward.blob_cudaallocator == cudadev->blob_allocator())
+        opt_forward.blob_cudaallocator = stream_allocator;
+    if (!opt_forward.workspace_cudaallocator || opt_forward.workspace_cudaallocator == cudadev->blob_allocator())
+        opt_forward.workspace_cudaallocator = opt_forward.blob_cudaallocator;
+
+    // 自定义分配器也必须属于当前设备，跨卡输入另走按需授权
+    const CudaAllocator* allocators[] = {stream_allocator, opt_forward.blob_cudaallocator, opt_forward.workspace_cudaallocator, opt_forward.kvcache_cudaallocator};
+    for (const CudaAllocator* allocator : allocators)
     {
-        const int layer_index = d->net->blobs()[blob_index].producer;
-        const int ret = d->net->d->forward_layer(layer_index, d->blob_mats, d->blob_Cudamats, CUDA, d->opt);
-        if (ret != 0)
-            return ret;
+        if (!allocator)
+            continue;
+
+        if (!allocator->cudadev || allocator->cudadev->info.device_index() != device_index)
+        {
+            NCNN_LOGE("CUDA allocator does not belong to device %d", device_index);
+            return -1;
+        }
+
+#if defined(__cpp_rtti) || defined(_CPPRTTI)
+        if (allocator != stream_allocator && dynamic_cast<const CudaBlobAllocator*>(allocator))
+        {
+            NCNN_LOGE("CUDA blob allocator belongs to another stream");
+            return -1;
+        }
+#endif
     }
 
-    feat = d->blob_Cudamats[blob_index];
-    return 0;
+    if (d->opt.kvcache_cudaallocator && (d->opt.kvcache_cudaallocator == opt_forward.blob_cudaallocator || d->opt.kvcache_cudaallocator == d->opt.blob_cudaallocator))
+    {
+        NCNN_LOGE("kvcache_cudaallocator must be different from blob_cudaallocator");
+        return -1;
+    }
+
+#if NCNN_BATCH
+    if (opt_forward.kvcache_cudaallocator)
+    {
+        for (size_t i = 0; i < d->blob_mats.size(); i++)
+        {
+            if (d->blob_mats[i].n > 1)
+            {
+                NCNN_LOGE("kvcache does not support batch");
+                return -1;
+            }
+        }
+    }
+#endif // NCNN_BATCH
+
+    int old_blocktime = get_kmp_blocktime();
+    set_kmp_blocktime(d->opt.openmp_blocktime);
+
+    int old_flush_denormals = get_flush_denormals();
+    set_flush_denormals(d->opt.flush_denormals);
+
+    int ret = 0;
+
+    if (d->blob_mats_cuda[blob_index].dims == 0)
+    {
+        if (d->blob_mats[blob_index].dims != 0)
+        {
+            // 已有主存结果，按需上传
+            ret = d->net->d->prepare_cuda_blob(d->blob_mats[blob_index], d->blob_mats_cuda[blob_index], cmd, opt_forward);
+        }
+        else
+        {
+            // 与 Vulkan 一致，CPU 层新产生的结果留在主存
+            int layer_index = d->net->blobs()[blob_index].producer;
+            ret = d->net->d->forward_layer(layer_index, d->blob_mats, d->blob_mats_cuda, cmd, opt_forward);
+        }
+    }
+    else if (d->blob_mats_cuda[blob_index].allocator != opt_forward.blob_cudaallocator)
+    {
+        // 设备缓存可能来自其他流或其他卡
+        ret = d->net->d->prepare_cuda_blob(d->blob_mats[blob_index], d->blob_mats_cuda[blob_index], cmd, opt_forward);
+    }
+
+    feat = d->blob_mats_cuda[blob_index];
+
+    set_kmp_blocktime(old_blocktime);
+    set_flush_denormals(old_flush_denormals);
+
+    return ret;
 }
-#endif
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 #if NCNN_STRING

@@ -10,6 +10,10 @@
 #include "paramdict.h"
 #include "platform.h"
 
+#if NCNN_CUDA
+#include "command.h"
+#endif // NCNN_CUDA
+
 #if NCNN_VULKAN
 #include "command.h"
 #include "pipeline.h"
@@ -105,13 +109,18 @@ public:
 
 #if NCNN_CUDA
 public:
-    // upload weight blob from host to NVIDIA-CUDA device
-    virtual int upload_model(const Option& _opt);
-    virtual int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
-    virtual int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, const Option& opt) const;
-    virtual int forward_inplace(CudaMat& input_blob, const Option& opt) const;
-    virtual int forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const;
-#endif
+    virtual int upload_model(CudaTransfer& cmd, const Option& opt);
+
+public:
+    virtual int forward(const std::vector<CudaMat>& bottom_blobs, std::vector<CudaMat>& top_blobs, CudaCompute& cmd, const Option& opt) const;
+    virtual int forward(const CudaMat& bottom_blob, CudaMat& top_blob, CudaCompute& cmd, const Option& opt) const;
+
+    virtual int forward_inplace(std::vector<CudaMat>& bottom_top_blobs, CudaCompute& cmd, const Option& opt) const;
+    virtual int forward_inplace(CudaMat& bottom_top_blob, CudaCompute& cmd, const Option& opt) const;
+
+public:
+    const CudaDevice* cudadev;
+#endif // NCNN_CUDA
 
 #if NCNN_VULKAN
 public:

@@ -22,7 +22,9 @@ Option::Option()
 
 #if NCNN_CUDA
     use_cuda = false;
-    use_weight_zipserv = false;
+    use_tf32_arithmetic = false;
+    use_p2p = false;
+    cuda_device_index = -1;
 
     blob_cudaallocator = 0;
     workspace_cudaallocator = 0;

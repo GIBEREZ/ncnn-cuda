@@ -3,6 +3,1054 @@
 
 #include "gpu.h"
 
+#if NCNN_CUDA
+
+#include "allocator.h"
+#include "mat.h"
+
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+namespace ncnn {
+
+static Mutex g_gpu_info_lock_cuda;
+
+static std::atomic<bool> g_cuda_exiting{false};
+static std::atomic<int> g_gpu_count_cuda{-1};
+static int g_default_gpu_index_cuda = -1;
+
+static std::unique_ptr<CudaGpuInfo[]> g_gpu_infos_cuda;
+
+struct CudaDeviceSlot
+{
+    static void shutdown();
+
+    std::once_flag once;
+    std::unique_ptr<CudaDevice> device;
+};
+
+static std::unique_ptr<CudaDeviceSlot[]> g_gpu_devices_cuda;
+
+class CudaGpuInfoPrivate
+{
+public:
+    int query_extensions(int device_count);
+
+    int device_index = -1;
+
+    cudaDeviceProp properties = {};
+#if CUDART_VERSION >= 11020 && CUDART_VERSION < 12000
+    bool memory_pool_supported = false;
+#endif
+
+    std::vector<int> peer_access;
+};
+
+int CudaGpuInfoPrivate::query_extensions(int device_count)
+{
+    int result = 0;
+    for (int j = 0; j < device_count; j++)
+    {
+        if (j == device_index)
+            continue;
+
+        int access = 0;
+        const cudaError_t ret = cudaDeviceCanAccessPeer(&access, device_index, j);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("cudaDeviceCanAccessPeer(%d -> %d) failed: %s", device_index, j, cudaGetErrorString(ret));
+            result = -1;
+            continue;
+        }
+
+        if (access)
+            peer_access.push_back(j);
+    }
+
+    return result;
+}
+
+CudaGpuInfo::CudaGpuInfo()
+    : d(new CudaGpuInfoPrivate)
+{
+}
+
+CudaGpuInfo::~CudaGpuInfo()
+{
+    delete d;
+}
+
+int CudaGpuInfo::device_index() const
+{
+    return d->device_index;
+}
+
+const char* CudaGpuInfo::device_name() const
+{
+    return d->properties.name;
+}
+
+int CudaGpuInfo::type() const
+{
+    if (d->device_index < 0)
+        return -1;
+
+    return d->properties.integrated ? 1 : 0;
+}
+
+int CudaGpuInfo::hw_compute_capability_major() const
+{
+    return d->properties.major;
+}
+
+int CudaGpuInfo::hw_compute_capability_minor() const
+{
+    return d->properties.minor;
+}
+
+int CudaGpuInfo::hw_multiprocessor_count() const
+{
+    return d->properties.multiProcessorCount;
+}
+
+int CudaGpuInfo::hw_warp_size() const
+{
+    return d->properties.warpSize;
+}
+
+int CudaGpuInfo::hw_max_threads_per_block() const
+{
+    return d->properties.maxThreadsPerBlock;
+}
+
+int CudaGpuInfo::hw_max_threads_per_multiprocessor() const
+{
+    return d->properties.maxThreadsPerMultiProcessor;
+}
+
+int CudaGpuInfo::hw_max_block_size_x() const
+{
+    return d->properties.maxThreadsDim[0];
+}
+
+int CudaGpuInfo::hw_max_block_size_y() const
+{
+    return d->properties.maxThreadsDim[1];
+}
+
+int CudaGpuInfo::hw_max_block_size_z() const
+{
+    return d->properties.maxThreadsDim[2];
+}
+
+int CudaGpuInfo::hw_max_grid_size_x() const
+{
+    return d->properties.maxGridSize[0];
+}
+
+int CudaGpuInfo::hw_max_grid_size_y() const
+{
+    return d->properties.maxGridSize[1];
+}
+
+int CudaGpuInfo::hw_max_grid_size_z() const
+{
+    return d->properties.maxGridSize[2];
+}
+
+size_t CudaGpuInfo::hw_shared_memory_per_block() const
+{
+    return d->properties.sharedMemPerBlock;
+}
+
+size_t CudaGpuInfo::hw_shared_memory_per_multiprocessor() const
+{
+    return d->properties.sharedMemPerMultiprocessor;
+}
+
+size_t CudaGpuInfo::hw_total_global_memory() const
+{
+    return d->properties.totalGlobalMem;
+}
+
+int CudaGpuInfo::hw_l2_cache_size() const
+{
+    return d->properties.l2CacheSize;
+}
+
+int CudaGpuInfo::hw_async_engine_count() const
+{
+    return d->properties.asyncEngineCount;
+}
+
+bool CudaGpuInfo::support_concurrent_kernels() const
+{
+    return d->properties.concurrentKernels != 0;
+}
+
+bool CudaGpuInfo::support_stream_priorities() const
+{
+    return d->properties.streamPrioritiesSupported != 0;
+}
+
+bool CudaGpuInfo::support_memory_pool() const
+{
+#if CUDART_VERSION >= 12000
+    return d->properties.memoryPoolsSupported != 0;
+#elif CUDART_VERSION >= 11020
+    return d->memory_pool_supported;
+#else
+    return false;
+#endif
+}
+
+const std::vector<int>& CudaGpuInfo::peer_access() const
+{
+    return d->peer_access;
+}
+
+bool CudaGpuInfo::support_fp16_packed() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_fp16_storage() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_fp16_arithmetic() const
+{
+    return d->properties.major > 5 || (d->properties.major == 5 && d->properties.minor >= 3);
+}
+
+bool CudaGpuInfo::support_bf16_packed() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_bf16_storage() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_bf16_arithmetic() const
+{
+    return d->properties.major >= 8;
+}
+
+bool CudaGpuInfo::support_int8_packed() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_int8_storage() const
+{
+    return d->device_index >= 0;
+}
+
+bool CudaGpuInfo::support_int8_arithmetic() const
+{
+    return d->properties.major > 6 || (d->properties.major == 6 && d->properties.minor >= 1);
+}
+
+bool CudaGpuInfo::support_tensor_core() const
+{
+    return d->properties.major >= 7;
+}
+
+bool CudaGpuInfo::support_fp16_tensor_core() const
+{
+    return support_tensor_core();
+}
+
+bool CudaGpuInfo::support_bf16_tensor_core() const
+{
+    return d->properties.major >= 8;
+}
+
+bool CudaGpuInfo::support_tf32_tensor_core() const
+{
+    return d->properties.major >= 8;
+}
+
+bool CudaGpuInfo::support_int8_tensor_core() const
+{
+    return d->properties.major > 7 || (d->properties.major == 7 && d->properties.minor >= 2);
+}
+
+#if CUDART_VERSION >= 11020
+static void clear_cuda_pool_fallback_error(cudaError_t previous_error, cudaError_t error)
+{
+    if (previous_error != cudaSuccess)
+        return;
+
+    if (error != cudaErrorNotSupported && error != cudaErrorMemoryAllocation)
+        return;
+
+    if (cudaPeekAtLastError() == error)
+        (void)cudaGetLastError();
+}
+#endif
+
+int get_gpu_count_cuda()
+{
+    int count = g_gpu_count_cuda.load(std::memory_order_acquire);
+    if (count >= 0)
+        return count;
+
+    MutexLockGuard lock(g_gpu_info_lock_cuda);
+
+    count = g_gpu_count_cuda.load(std::memory_order_relaxed);
+    if (count >= 0)
+        return count;
+
+    int device_count = 0;
+    const cudaError_t ret = cudaGetDeviceCount(&device_count);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaGetDeviceCount failed: %s", cudaGetErrorString(ret));
+        return 0;
+    }
+
+    if (device_count == 0)
+    {
+        g_gpu_count_cuda.store(0, std::memory_order_release);
+        NCNN_LOGE("no cuda device");
+        return 0;
+    }
+
+    static const int shutdown_guard_status = std::atexit(CudaDeviceSlot::shutdown);
+    if (shutdown_guard_status != 0)
+    {
+        NCNN_LOGE("failed to register CUDA shutdown guard");
+        return 0;
+    }
+
+    auto gpu_infos = std::make_unique<CudaGpuInfo[]>(device_count);
+
+    int default_gpu_index = -1;
+
+    for (int i = 0; i < device_count; i++)
+    {
+        CudaGpuInfo& gpu_info = gpu_infos[i];
+
+        gpu_info.d->device_index = i;
+
+        const cudaError_t err = cudaGetDeviceProperties(&gpu_info.d->properties, i);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("cudaGetDeviceProperties failed for device %d: %s", i, cudaGetErrorString(err));
+            return 0;
+        }
+
+#if CUDART_VERSION >= 11020 && CUDART_VERSION < 12000
+        int supported = 0;
+        const cudaError_t previous_error = cudaPeekAtLastError();
+        const cudaError_t pool_ret = cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, i);
+        if (pool_ret == cudaSuccess)
+            gpu_info.d->memory_pool_supported = supported != 0;
+        else
+        {
+            clear_cuda_pool_fallback_error(previous_error, pool_ret);
+            NCNN_LOGE("query CUDA memory pool support failed on device %d: %s", i, cudaGetErrorString(pool_ret));
+        }
+#endif
+
+        if (device_count > 1 && gpu_info.d->query_extensions(device_count) != 0)
+            NCNN_LOGE("CUDA device %d peer query incomplete, keeping %d accessible peers", i, (int)gpu_info.d->peer_access.size());
+
+        if (default_gpu_index == -1 && !gpu_info.d->properties.integrated)
+            default_gpu_index = i;
+    }
+
+    auto gpu_devices = std::make_unique<CudaDeviceSlot[]>(device_count);
+
+    g_gpu_infos_cuda.swap(gpu_infos);
+    g_gpu_devices_cuda.swap(gpu_devices);
+
+    g_default_gpu_index_cuda = default_gpu_index == -1 ? 0 : default_gpu_index;
+
+    g_gpu_count_cuda.store(device_count, std::memory_order_release);
+
+    return device_count;
+}
+
+int get_default_gpu_index_cuda()
+{
+    if (get_gpu_count_cuda() == 0)
+        return -1;
+
+    return g_default_gpu_index_cuda;
+}
+
+const CudaGpuInfo& get_gpu_info_cuda(int device_index)
+{
+    const int device_count = get_gpu_count_cuda();
+
+    if (device_count > 0)
+    {
+        if (device_index == -1)
+            device_index = g_default_gpu_index_cuda;
+
+        if (device_index >= 0 && device_index < device_count)
+            return g_gpu_infos_cuda[device_index];
+
+        NCNN_LOGE("invalid cuda device index %d", device_index);
+    }
+
+    static const CudaGpuInfo invalid_gpu_info;
+    return invalid_gpu_info;
+}
+
+static void destroy_stream_cuda(cudaStream_t stream)
+{
+    const cudaError_t ret = cudaStreamDestroy(stream);
+    if (ret != cudaSuccess)
+        NCNN_LOGE("cudaStreamDestroy failed: %s", cudaGetErrorString(ret));
+}
+
+static void destroy_event_cuda(cudaEvent_t event)
+{
+    const cudaError_t ret = cudaEventDestroy(event);
+    if (ret != cudaSuccess)
+        NCNN_LOGE("cudaEventDestroy failed: %s", cudaGetErrorString(ret));
+}
+
+class CudaDevicePrivate
+{
+public:
+    explicit CudaDevicePrivate(CudaDevice* _cudadev);
+    ~CudaDevicePrivate();
+
+    cudaStream_t acquire_stream(CudaAllocator** allocator);
+    void destroy_events();
+
+#if CUDART_VERSION >= 11020
+    void create_blob_pool();
+    int enable_pool_access(int accessing_device);
+#endif
+
+    CudaDevice* const cudadev;
+
+    // 流归还后仍保留分配器，确保已返回的 CudaMat 可以独立释放显存
+    struct Stream
+    {
+        cudaStream_t stream;
+        std::unique_ptr<CudaBlobAllocator> blob_allocator;
+    };
+
+    std::vector<Stream> streams;
+    std::vector<size_t> free_streams;
+    Mutex stream_lock;
+
+    // 创建时固定计时属性，归还时根据设备登记的类型放回对应空闲列表
+    struct Event
+    {
+        cudaEvent_t event;
+        bool enable_timing;
+        bool in_use;
+    };
+
+    std::vector<Event> events;
+    std::vector<size_t> free_sync_events;
+    std::vector<size_t> free_timing_events;
+    bool event_pool_closed = false;
+    Mutex event_lock;
+
+    std::once_flag blob_allocator_once;
+    std::unique_ptr<CudaBlobAllocator> blob_allocator;
+
+    std::once_flag staging_allocator_once;
+    std::unique_ptr<CudaStagingAllocator> staging_allocator;
+
+    // 只有流同步失败且无法确认完成时才保留相关缓冲区
+    std::vector<CudaMat> failed_buffers;
+
+#if CUDART_VERSION >= 11020
+    std::once_flag blob_pool_once;
+    cudaMemPool_t blob_pool = nullptr;
+    Mutex pool_lock;
+    std::vector<int> pool_access_devices;
+#endif
+};
+
+void CudaDeviceSlot::shutdown()
+{
+    // 在退出保护生效前切换到各事件所属的设备，静态析构时不再调用 CUDA
+    const int count = g_gpu_count_cuda.load(std::memory_order_acquire);
+    for (int i = 0; i < count; i++)
+    {
+        CudaDevice* device = g_gpu_devices_cuda[i].device.get();
+        if (device && device->d)
+            device->d->destroy_events();
+    }
+
+    // 只清理空闲缓存，仍被命令引用的分配器必须继续存活
+    g_cuda_exiting.store(true, std::memory_order_relaxed);
+    for (int i = 0; i < count; i++)
+    {
+        CudaDevice* device = g_gpu_devices_cuda[i].device.get();
+        if (!device || !device->d)
+            continue;
+
+        device->d->failed_buffers.clear();
+        if (device->d->staging_allocator)
+            device->d->staging_allocator->clear();
+    }
+}
+
+CudaDevicePrivate::CudaDevicePrivate(CudaDevice* _cudadev)
+    : cudadev(_cudadev)
+{
+}
+
+CudaDevicePrivate::~CudaDevicePrivate()
+{
+    failed_buffers.clear();
+    staging_allocator.reset();
+    blob_allocator.reset();
+    for (Stream& entry : streams)
+        entry.blob_allocator.reset();
+
+    if (g_cuda_exiting.load(std::memory_order_relaxed))
+        return;
+
+    // 设备也可能只借用过事件，尚未创建流或显存池
+    destroy_events();
+
+#if CUDART_VERSION >= 11020
+    if (streams.empty() && !blob_pool)
+        return;
+#else
+    if (streams.empty())
+        return;
+#endif
+
+    ScopedCudaDevice device_scope;
+    if (device_scope.select(cudadev->info.device_index()) != 0)
+        return;
+
+    for (const Stream& entry : streams)
+        destroy_stream_cuda(entry.stream);
+
+#if CUDART_VERSION >= 11020
+    if (blob_pool)
+    {
+        const cudaError_t ret = cudaMemPoolDestroy(blob_pool);
+        if (ret != cudaSuccess)
+            NCNN_LOGE("cudaMemPoolDestroy failed: %s", cudaGetErrorString(ret));
+    }
+#endif
+}
+
+cudaStream_t CudaDevicePrivate::acquire_stream(CudaAllocator** allocator)
+{
+    const int device_index = cudadev->info.device_index();
+    int current_device = -1;
+    cudaError_t ret = cudaGetDevice(&current_device);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaGetDevice failed: %s", cudaGetErrorString(ret));
+        return nullptr;
+    }
+
+    if (current_device != device_index)
+    {
+        NCNN_LOGE("acquire_stream expected CUDA device %d, got %d", device_index, current_device);
+        return nullptr;
+    }
+
+    {
+        MutexLockGuard lock(stream_lock);
+        if (!free_streams.empty())
+        {
+            Stream& entry = streams[free_streams.back()];
+            if (allocator)
+            {
+                // 只用于权重上传的流，首次参与计算时才创建显存分配器
+                if (!entry.blob_allocator)
+                    entry.blob_allocator = std::make_unique<CudaBlobAllocator>(cudadev, entry.stream);
+                *allocator = entry.blob_allocator.get();
+            }
+
+            free_streams.pop_back();
+            return entry.stream;
+        }
+    }
+
+    // 在锁外创建新流，避免阻塞其他线程归还流
+    cudaStream_t stream = nullptr;
+    ret = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaStreamCreateWithFlags failed on device %d: %s", device_index, cudaGetErrorString(ret));
+        return nullptr;
+    }
+
+    std::unique_ptr<CUstream_st, decltype(&destroy_stream_cuda)> pending(stream, destroy_stream_cuda);
+    Stream entry = {stream, nullptr};
+    if (allocator)
+        entry.blob_allocator = std::make_unique<CudaBlobAllocator>(cudadev, stream);
+
+    MutexLockGuard lock(stream_lock);
+    streams.push_back(std::move(entry));
+    if (allocator)
+        *allocator = streams.back().blob_allocator.get();
+    return pending.release();
+}
+
+void CudaDevicePrivate::destroy_events()
+{
+    // 关闭借用入口后移出全部句柄，避免持锁调用 CUDA
+    std::vector<Event> owned_events;
+    {
+        MutexLockGuard lock(event_lock);
+        event_pool_closed = true;
+        if (events.empty())
+            return;
+
+        owned_events.swap(events);
+        free_sync_events.clear();
+        free_timing_events.clear();
+    }
+
+    ScopedCudaDevice scope;
+    if (scope.select(cudadev->info.device_index()) != 0)
+        return;
+
+    for (const Event& entry : owned_events)
+        destroy_event_cuda(entry.event);
+}
+
+#if CUDART_VERSION >= 11020
+void CudaDevicePrivate::create_blob_pool()
+{
+    ScopedCudaDevice scope;
+    if (scope.select(cudadev) != 0)
+        return;
+
+    cudaMemPoolProps props = {};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.location.type = cudaMemLocationTypeDevice;
+    props.location.id = cudadev->info.device_index();
+
+    cudaMemPool_t pool = nullptr;
+    cudaError_t previous_error = cudaPeekAtLastError();
+    cudaError_t ret = cudaMemPoolCreate(&pool, &props);
+    if (ret != cudaSuccess)
+    {
+        clear_cuda_pool_fallback_error(previous_error, ret);
+        NCNN_LOGE("cudaMemPoolCreate failed on device %d: %s", props.location.id, cudaGetErrorString(ret));
+        return;
+    }
+
+    uint64_t retained_bytes = 64u * 1024 * 1024;
+    previous_error = cudaPeekAtLastError();
+    ret = cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &retained_bytes);
+    if (ret != cudaSuccess)
+    {
+        clear_cuda_pool_fallback_error(previous_error, ret);
+        NCNN_LOGE("cudaMemPoolSetAttribute failed: %s", cudaGetErrorString(ret));
+    }
+
+    blob_pool = pool;
+}
+
+int CudaDevicePrivate::enable_pool_access(int accessing_device)
+{
+    const int owner = cudadev->info.device_index();
+    if (accessing_device < 0 || accessing_device >= get_gpu_count_cuda() || accessing_device == owner)
+        return -1;
+
+    MutexLockGuard guard(pool_lock);
+    if (std::find(pool_access_devices.begin(), pool_access_devices.end(), accessing_device) != pool_access_devices.end())
+        return 0;
+
+    const std::vector<int>& peers = get_gpu_info_cuda(accessing_device).peer_access();
+    if (std::find(peers.begin(), peers.end(), owner) == peers.end())
+        return -1;
+
+    std::call_once(blob_pool_once, &CudaDevicePrivate::create_blob_pool, this);
+    if (!blob_pool)
+        return -1;
+
+    ScopedCudaDevice scope;
+    if (scope.select(owner) != 0)
+        return -1;
+
+    cudaMemAccessDesc desc = {};
+    desc.location.type = cudaMemLocationTypeDevice;
+    desc.location.id = accessing_device;
+    desc.flags = cudaMemAccessFlagsProtReadWrite;
+
+    const cudaError_t ret = cudaMemPoolSetAccess(blob_pool, &desc, 1);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaMemPoolSetAccess failed for device %d accessing pool %d: %s", accessing_device, owner, cudaGetErrorString(ret));
+        return -1;
+    }
+
+    pool_access_devices.push_back(accessing_device);
+    return 0;
+}
+#endif
+
+CudaDevice::CudaDevice(int device_index)
+    : info(get_gpu_info_cuda(device_index)),
+      d(info.device_index() >= 0 ? new CudaDevicePrivate(this) : nullptr)
+{
+}
+
+CudaDevice::~CudaDevice()
+{
+    delete d;
+}
+
+bool CudaDevice::is_valid() const
+{
+    return d != nullptr;
+}
+
+cudaStream_t CudaDevice::acquire_stream() const
+{
+    if (!is_valid() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    return d->acquire_stream(nullptr);
+}
+
+cudaStream_t CudaDevice::acquire_stream(CudaAllocator*& allocator) const
+{
+    allocator = nullptr;
+    if (!is_valid() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    return d->acquire_stream(&allocator);
+}
+
+void CudaDevice::reclaim_stream(cudaStream_t stream) const
+{
+    if (!is_valid())
+    {
+        NCNN_LOGE("reclaim_stream failed on invalid CUDA device");
+        return;
+    }
+
+    if (!stream)
+    {
+        NCNN_LOGE("reclaim_stream received a null stream on device %d", info.device_index());
+        return;
+    }
+
+    MutexLockGuard lock(d->stream_lock);
+
+    for (size_t i = 0; i < d->streams.size(); i++)
+    {
+        if (d->streams[i].stream == stream)
+        {
+            d->free_streams.push_back(i);
+            return;
+        }
+    }
+
+    NCNN_LOGE("reclaim_stream unknown stream %p on device %d", (void*)stream, info.device_index());
+}
+
+cudaEvent_t CudaDevice::acquire_event(bool enable_timing) const
+{
+    if (!is_valid() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    // 命中空闲列表时直接复用句柄，无需查询事件状态或等待 GPU
+    {
+        MutexLockGuard lock(d->event_lock);
+        if (d->event_pool_closed)
+            return nullptr;
+
+        std::vector<size_t>& free_events = enable_timing ? d->free_timing_events : d->free_sync_events;
+        if (!free_events.empty())
+        {
+            CudaDevicePrivate::Event& entry = d->events[free_events.back()];
+            free_events.pop_back();
+            entry.in_use = true;
+            return entry.event;
+        }
+    }
+
+    // 只在池为空时创建事件，依赖同步无需采集时间戳
+    ScopedCudaDevice scope;
+    if (scope.select(this) != 0)
+        return nullptr;
+
+    cudaEvent_t event = nullptr;
+    const unsigned int flags = enable_timing ? cudaEventDefault : cudaEventDisableTiming;
+    const cudaError_t ret = cudaEventCreateWithFlags(&event, flags);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaEventCreateWithFlags failed on device %d: %s", info.device_index(), cudaGetErrorString(ret));
+        return nullptr;
+    }
+
+    std::unique_ptr<CUevent_st, decltype(&destroy_event_cuda)> pending(event, destroy_event_cuda);
+    MutexLockGuard lock(d->event_lock);
+    // 创建事件期间池可能已经关闭，此时由 pending 销毁新句柄
+    if (d->event_pool_closed)
+        return nullptr;
+
+    d->events.push_back({event, enable_timing, true});
+    return pending.release();
+}
+
+void CudaDevice::reclaim_event(cudaEvent_t event) const
+{
+    if (!is_valid() || !event || g_cuda_exiting.load(std::memory_order_relaxed))
+        return;
+
+    // 只接受本设备借出的事件，避免同一事件重复进入空闲列表
+    MutexLockGuard lock(d->event_lock);
+    if (d->event_pool_closed)
+        return;
+
+    for (size_t i = 0; i < d->events.size(); i++)
+    {
+        CudaDevicePrivate::Event& entry = d->events[i];
+        if (entry.event != event)
+            continue;
+
+        if (!entry.in_use)
+        {
+            NCNN_LOGE("reclaim_event received an idle event %p on device %d", (void*)event, info.device_index());
+            return;
+        }
+
+        std::vector<size_t>& free_events = entry.enable_timing ? d->free_timing_events : d->free_sync_events;
+        free_events.push_back(i);
+        entry.in_use = false;
+        return;
+    }
+
+    NCNN_LOGE("reclaim_event unknown event %p on device %d", (void*)event, info.device_index());
+}
+
+cudaStream_t CudaDevice::allocation_stream(const CudaAllocator* allocator) const
+{
+    if (!is_valid() || !allocator)
+        return nullptr;
+
+    // 仅跨流读取时查找，普通同流计算无需加锁
+    {
+        MutexLockGuard lock(d->stream_lock);
+        for (const CudaDevicePrivate::Stream& entry : d->streams)
+        {
+            if (entry.blob_allocator.get() == allocator)
+                return entry.stream;
+        }
+    }
+
+    return allocator == blob_allocator() ? cudaStreamLegacy : nullptr;
+}
+
+int CudaDevice::wait_cuda_peer_stream(const CudaDevice* producer, cudaStream_t src, cudaStream_t dst) const
+{
+    // 事件属于生产设备，等待指令提交到当前设备的消费流
+    ScopedCudaDevice scope;
+    if (scope.select(producer) != 0)
+        return -1;
+
+    cudaEvent_t ready = producer->acquire_event();
+    if (!ready)
+        return -1;
+
+    cudaError_t ret = cudaEventRecord(ready, src);
+    if (ret == cudaSuccess)
+    {
+        if (producer != this && scope.select(this) != 0)
+        {
+            producer->reclaim_event(ready);
+            return -1;
+        }
+        ret = cudaStreamWaitEvent(dst, ready, 0);
+    }
+
+    // 等待指令已捕获本次记录，事件可立即归还生产设备的同步事件池
+    producer->reclaim_event(ready);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("CUDA stream dependency failed (%d -> %d): %s", producer->info.device_index(), info.device_index(), cudaGetErrorString(ret));
+        return -1;
+    }
+
+    return 0;
+}
+
+void CudaDevice::retain_failed_buffer(const CudaMat& buffer) const
+{
+    // 不延长外部分配器的使用期限，只隔离本设备拥有的资源
+    if (!buffer.allocator || buffer.allocator->cudadev != this)
+        return;
+    if (buffer.allocator != staging_allocator() && !allocation_stream(buffer.allocator))
+        return;
+
+    MutexLockGuard lock(d->stream_lock);
+    d->failed_buffers.push_back(buffer);
+}
+
+CudaAllocator* CudaDevice::blob_allocator() const
+{
+    if (!is_valid() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    const CudaDevice* owner = get_gpu_device_cuda(info.device_index());
+    if (!owner)
+        return nullptr;
+
+    std::call_once(owner->d->blob_allocator_once, [owner]() {
+        owner->d->blob_allocator = std::make_unique<CudaBlobAllocator>(owner, cudaStreamLegacy);
+    });
+    return owner->d->blob_allocator.get();
+}
+
+CudaAllocator* CudaDevice::staging_allocator() const
+{
+    if (!is_valid() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    // 同一物理设备的不同 CudaDevice 实例共享一份页锁定内存缓存
+    const CudaDevice* owner = get_gpu_device_cuda(info.device_index());
+    if (!owner)
+        return nullptr;
+
+    std::call_once(owner->d->staging_allocator_once, [owner]() {
+        owner->d->staging_allocator = std::make_unique<CudaStagingAllocator>(owner);
+    });
+    return owner->d->staging_allocator.get();
+}
+
+#if CUDART_VERSION >= 11020
+cudaMemPool_t CudaDevice::blob_memory_pool() const
+{
+    if (!is_valid() || !info.support_memory_pool() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return nullptr;
+
+    const CudaDevice* owner = get_gpu_device_cuda(info.device_index());
+    if (!owner)
+        return nullptr;
+
+    std::call_once(owner->d->blob_pool_once, &CudaDevicePrivate::create_blob_pool, owner->d);
+    return owner->d->blob_pool;
+}
+#endif
+
+int CudaDevice::enable_pool_access(int accessing_device) const
+{
+#if CUDART_VERSION >= 11020
+    if (!is_valid() || !info.support_memory_pool() || g_cuda_exiting.load(std::memory_order_relaxed))
+        return -1;
+
+    int current_device = -1;
+    const cudaError_t ret = cudaGetDevice(&current_device);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaGetDevice failed: %s", cudaGetErrorString(ret));
+        return -1;
+    }
+    if (current_device != accessing_device)
+    {
+        NCNN_LOGE("expected CUDA device %d, got %d", accessing_device, current_device);
+        return -1;
+    }
+
+    const CudaDevice* owner = get_gpu_device_cuda(info.device_index());
+    return owner ? owner->d->enable_pool_access(accessing_device) : -1;
+#else
+    (void)accessing_device;
+    return -1;
+#endif
+}
+
+CudaDevice* get_gpu_device_cuda(int device_index)
+{
+    const int index = get_gpu_info_cuda(device_index).device_index();
+    if (index < 0)
+        return nullptr;
+
+    CudaDeviceSlot& slot = g_gpu_devices_cuda[index];
+
+    std::call_once(slot.once, [&slot, index]() {
+        slot.device = std::make_unique<CudaDevice>(index);
+    });
+
+    return slot.device.get();
+}
+
+ScopedCudaDevice::ScopedCudaDevice()
+    : previous_device(-1)
+{
+}
+
+ScopedCudaDevice::~ScopedCudaDevice()
+{
+    if (previous_device < 0)
+        return;
+
+    const cudaError_t ret = cudaSetDevice(previous_device);
+    if (ret != cudaSuccess)
+        NCNN_LOGE("failed to restore CUDA device %d: %s", previous_device, cudaGetErrorString(ret));
+}
+
+int ScopedCudaDevice::select(int device_index)
+{
+    if (g_cuda_exiting.load(std::memory_order_relaxed))
+        return -1;
+
+    int current_device = -1;
+    cudaError_t ret = cudaGetDevice(&current_device);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaGetDevice failed: %s", cudaGetErrorString(ret));
+        return -1;
+    }
+
+    if (current_device == device_index)
+        return 0;
+
+    ret = cudaSetDevice(device_index);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("cudaSetDevice(%d) failed: %s", device_index, cudaGetErrorString(ret));
+        return -1;
+    }
+
+    if (previous_device < 0)
+        previous_device = current_device;
+    else if (device_index == previous_device)
+        previous_device = -1;
+
+    return 0;
+}
+
+int ScopedCudaDevice::select(const CudaDevice* cudadev)
+{
+    if (!cudadev || !cudadev->is_valid())
+    {
+        NCNN_LOGE("invalid CUDA device");
+        return -1;
+    }
+
+    return select(cudadev->info.device_index());
+}
+
+}
+
+#endif
+
 #if NCNN_VULKAN
 
 #include <ctype.h>

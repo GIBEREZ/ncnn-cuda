@@ -6,6 +6,159 @@
 
 #include "platform.h"
 
+#if NCNN_CUDA
+
+#include <cuda_runtime_api.h>
+
+namespace ncnn {
+
+NCNN_EXPORT int get_gpu_count_cuda();
+
+NCNN_EXPORT int get_default_gpu_index_cuda();
+
+class CudaGpuInfoPrivate;
+class NCNN_EXPORT CudaGpuInfo
+{
+public:
+    explicit CudaGpuInfo();
+    virtual ~CudaGpuInfo();
+
+    int device_index() const;
+
+    const char* device_name() const;
+
+    int type() const;
+
+    int hw_compute_capability_major() const;
+    int hw_compute_capability_minor() const;
+
+    int hw_multiprocessor_count() const;
+
+    int hw_warp_size() const;
+
+    int hw_max_threads_per_block() const;
+    int hw_max_threads_per_multiprocessor() const;
+
+    int hw_max_block_size_x() const;
+    int hw_max_block_size_y() const;
+    int hw_max_block_size_z() const;
+
+    int hw_max_grid_size_x() const;
+    int hw_max_grid_size_y() const;
+    int hw_max_grid_size_z() const;
+
+    size_t hw_shared_memory_per_block() const;
+    size_t hw_shared_memory_per_multiprocessor() const;
+
+    size_t hw_total_global_memory() const;
+
+    int hw_l2_cache_size() const;
+
+    int hw_async_engine_count() const;
+
+    bool support_concurrent_kernels() const;
+    bool support_stream_priorities() const;
+    bool support_memory_pool() const;
+
+    const std::vector<int>& peer_access() const;
+
+    bool support_fp16_packed() const;
+    bool support_fp16_storage() const;
+    bool support_fp16_arithmetic() const;
+
+    bool support_bf16_packed() const;
+    bool support_bf16_storage() const;
+    bool support_bf16_arithmetic() const;
+
+    bool support_int8_packed() const;
+    bool support_int8_storage() const;
+    bool support_int8_arithmetic() const;
+
+    bool support_tensor_core() const;
+
+    bool support_fp16_tensor_core() const;
+    bool support_bf16_tensor_core() const;
+    bool support_tf32_tensor_core() const;
+    bool support_int8_tensor_core() const;
+
+private:
+    CudaGpuInfo(const CudaGpuInfo&) = delete;
+    CudaGpuInfo& operator=(const CudaGpuInfo&) = delete;
+
+    friend int get_gpu_count_cuda();
+    CudaGpuInfoPrivate* const d;
+};
+
+NCNN_EXPORT const CudaGpuInfo& get_gpu_info_cuda(int device_index = -1);
+
+class CudaAllocator;
+class CudaMat;
+class CudaDevicePrivate;
+class NCNN_EXPORT CudaDevice
+{
+public:
+    explicit CudaDevice(int device_index = -1);
+    ~CudaDevice();
+
+    const CudaGpuInfo& info;
+
+    bool is_valid() const;
+
+    // 权重传输只借用流，推理同时借用与该流绑定的显存分配器
+    cudaStream_t acquire_stream() const;
+    cudaStream_t acquire_stream(CudaAllocator*& allocator) const;
+    void reclaim_stream(cudaStream_t stream) const;
+
+    // 默认借用同步事件，计时传入 true。每次借用后须重新记录事件
+    cudaEvent_t acquire_event(bool enable_timing = false) const;
+    // 同步事件在最后一次等待提交后归还，计时事件在读取耗时后归还
+    void reclaim_event(cudaEvent_t event) const;
+
+    // 默认流的显存分配器，以及同一设备上各计算流共用的页锁定内存分配器
+    CudaAllocator* blob_allocator() const;
+    CudaAllocator* staging_allocator() const;
+
+#if CUDART_VERSION >= 11020
+    cudaMemPool_t blob_memory_pool() const;
+#endif
+    int enable_pool_access(int accessing_device) const;
+
+private:
+    CudaDevice(const CudaDevice&) = delete;
+    CudaDevice& operator=(const CudaDevice&) = delete;
+
+    friend struct CudaDeviceSlot;
+    friend class CudaComputePrivate;
+
+    cudaStream_t allocation_stream(const CudaAllocator* allocator) const;
+    int wait_cuda_peer_stream(const CudaDevice* producer, cudaStream_t src, cudaStream_t dst) const;
+    void retain_failed_buffer(const CudaMat& buffer) const;
+
+    CudaDevicePrivate* const d;
+};
+
+NCNN_EXPORT CudaDevice* get_gpu_device_cuda(int device_index = -1);
+
+class ScopedCudaDevice
+{
+public:
+    ScopedCudaDevice();
+    ~ScopedCudaDevice();
+
+    int select(int device_index);
+    int select(const CudaDevice* cudadev);
+
+private:
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+    int previous_device;
+};
+
+}
+
+#endif
+
 #if NCNN_VULKAN
 
 #include "mat.h"

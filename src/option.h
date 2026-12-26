@@ -77,9 +77,9 @@ public:
 #if NCNN_CUDA
     // enable NVIDIA CUDA+CUDNN inference
     bool use_cuda;
-
-    // Losslessly compress eligible constant BF16 Gemm weights on CUDA.
-    bool use_weight_zipserv;
+    bool use_tf32_arithmetic;
+    bool use_p2p;
+    int cuda_device_index;
 
     // Temporary CUDA blobs. An explicit allocator must outlive its tensors.
     CudaAllocator* blob_cudaallocator;

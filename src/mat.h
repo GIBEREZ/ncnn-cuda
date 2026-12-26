@@ -34,6 +34,10 @@
 #include "option.h"
 #include "platform.h"
 
+#if NCNN_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
 #if NCNN_PIXEL
 #if NCNN_PLATFORM_API
 #if __ANDROID_API__ >= 9
@@ -396,50 +400,40 @@ public:
 };
 
 #if NCNN_CUDA
-#include "cuda_runtime_api.h"
 class NCNN_EXPORT CudaMat
 {
 public:
-    // empty
     CudaMat();
-    // Accept tensors with 1-4 dimensions
-    CudaMat(int w, size_t elemsize);
-    CudaMat(int w, int h, size_t elemsize);
-    CudaMat(int w, int h, int c, size_t elemsize);
-    CudaMat(int w, int h, int d, int c, size_t elemsize);
-    CudaMat(int w, void* data, size_t elemsize);
-    CudaMat(int w, int h, void* data, size_t elemsize);
-    CudaMat(int w, int h, int c, void* data, size_t elemsize);
-    CudaMat(int w, int h, int d, int c, void* data, size_t elemsize);
+    CudaMat(int w, size_t elemsize, CudaAllocator* allocator = 0);
+    CudaMat(int w, int h, size_t elemsize, CudaAllocator* allocator = 0);
+    CudaMat(int w, int h, int c, size_t elemsize, CudaAllocator* allocator = 0);
+    CudaMat(int w, int h, int d, int c, size_t elemsize, CudaAllocator* allocator = 0);
 
-    explicit CudaMat(const Mat& mat);
-    CudaMat(const Mat& mat, CudaAllocator* allocator);
+    // Synchronous compatibility upload. Use CudaCompute::record_clone for inference.
+    explicit CudaMat(const Mat& m);
 
-    CudaMat(const CudaMat& other);
-    CudaMat& CudaMat::operator=(const CudaMat& other);
-    CudaMat(CudaMat&& other) noexcept;
-
-    // release
+    CudaMat(const CudaMat& m);
+    CudaMat(CudaMat&& m) noexcept;
     ~CudaMat();
-    void release();
-    // tensors with 1-4 dimensions Copy to NVIDIA
+    CudaMat& operator=(const CudaMat& m);
+    CudaMat& operator=(CudaMat&& m) noexcept;
+
+    // Pass the command's blob allocator for stream-ordered storage.
     void create(int w, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     void create(int w, int h, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     void create(int w, int h, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
     void create(int w, int h, int d, int c, size_t elemsize = 4u, CudaAllocator* allocator = 0);
-    // Input a tensor and output a tensor of the same shape to GPU memory
-    void create_like(const Mat& mat, CudaAllocator* allocator = 0);
-    void create_like(const CudaMat& cuda_mat, CudaAllocator* allocator = 0);
-    // Change shape (The returned result must be used)
-    CudaMat reshape(int w) const;
-    CudaMat reshape(int w, int h) const;
-    CudaMat reshape(int w, int h, int c) const;
-    CudaMat reshape(int w, int h, int d, int c) const;
+    void create_like(const Mat& m, CudaAllocator* allocator = 0);
+    void create_like(const CudaMat& m, CudaAllocator* allocator = 0);
 
+    void addref();
+    void release();
     bool empty() const;
+    // Includes channel padding.
     int total() const;
+    int elembits() const;
+    Mat shape() const;
 
-    // Precision selection 4=float32/int32; 2 = float16; 1 = int8/uint8; 0 = empty
     size_t elemsize;
     // Data pointer in NVIDIA CUDA
     void* gpu_data;     // gpu指针数据

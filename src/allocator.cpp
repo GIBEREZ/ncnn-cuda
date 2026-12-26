@@ -8,7 +8,7 @@
 
 #if NCNN_CUDA
 #include "mat.h"
-#include <new>
+#include <memory>
 #endif // NCNN_CUDA
 
 #if __ANDROID_API__ >= 26
@@ -352,131 +352,704 @@ void UnlockedPoolAllocator::fastFree(void* ptr)
 }
 
 #if NCNN_CUDA
-CudaAllocator::CudaAllocator()
-    : pool(0), device_index(-1)
+CudaAllocator::CudaAllocator(const CudaDevice* _cudadev)
+    : cudadev(_cudadev)
 {
 }
 
 CudaAllocator::~CudaAllocator()
 {
+}
+
+void CudaAllocator::clear()
+{
+}
+
+static int allocator_device_index(const CudaDevice* cudadev)
+{
+    return cudadev && cudadev->is_valid() ? cudadev->info.device_index() : -1;
+}
+
+CudaAllocator* CudaAllocator::get_device_pool(int device_index)
+{
+    const CudaDevice* device = get_gpu_device_cuda(device_index);
+    return device ? device->blob_allocator() : nullptr;
+}
+
+static void clear_cuda_allocator_fallback_error(cudaError_t error)
+{
+    if (error != cudaErrorMemoryAllocation && error != cudaErrorNotSupported && error != cudaErrorInvalidValue)
+        return;
+
+    if (cudaPeekAtLastError() == error)
+        (void)cudaGetLastError();
+}
+
+class CudaBlobAllocatorPrivate
+{
+public:
+    int device_index;
+    cudaStream_t stream;
 #if CUDART_VERSION >= 11020
-    if (pool)
+    cudaMemPool_t pool = nullptr;
+#endif
+};
+
+CudaBlobAllocator::CudaBlobAllocator(const CudaDevice* _cudadev, cudaStream_t stream)
+    : CudaAllocator(_cudadev), d(new CudaBlobAllocatorPrivate)
+{
+    d->device_index = allocator_device_index(cudadev);
+    d->stream = stream;
+    if (d->device_index < 0)
+        return;
+
+#if CUDART_VERSION >= 12080
+    if (stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread)
     {
-        const cudaError_t ret = cudaMemPoolDestroy(static_cast<cudaMemPool_t>(pool));
+        int device_index = -1;
+        const cudaError_t ret = cudaStreamGetDevice(stream, &device_index);
         if (ret != cudaSuccess)
-            NCNN_LOGE("cudaMemPoolDestroy failed: %s", cudaGetErrorString(ret));
+        {
+            NCNN_LOGE("cudaStreamGetDevice failed: %s", cudaGetErrorString(ret));
+            d->device_index = -1;
+            return;
+        }
+        if (device_index != d->device_index)
+        {
+            NCNN_LOGE("CUDA stream belongs to device %d, expected %d", device_index, d->device_index);
+            d->device_index = -1;
+            return;
+        }
     }
+#endif
+
+#if CUDART_VERSION >= 11020
+    d->pool = cudadev->blob_memory_pool();
 #endif
 }
 
-int CudaAllocator::create(int device, size_t retained_bytes)
+CudaBlobAllocator::~CudaBlobAllocator()
+{
+    delete d;
+}
+
+void CudaBlobAllocator::clear()
 {
 #if CUDART_VERSION >= 11020
-    if (pool)
-        return -1;
+    if (!d->pool)
+        return;
 
-    int supported = 0;
-    if (cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported, device) != cudaSuccess || !supported)
-        return -1;
-
-    cudaMemPoolProps props = {};
-    props.allocType = cudaMemAllocationTypePinned;
-    props.location.type = cudaMemLocationTypeDevice;
-    props.location.id = device;
-
-    cudaMemPool_t created = 0;
-    if (cudaMemPoolCreate(&created, &props) != cudaSuccess)
-        return -1;
-
-    uint64_t threshold = retained_bytes;
-    if (cudaMemPoolSetAttribute(created, cudaMemPoolAttrReleaseThreshold, &threshold) != cudaSuccess)
-    {
-        cudaMemPoolDestroy(created);
-        return -1;
-    }
-
-    pool = created;
-    device_index = device;
-    return 0;
-#else
-    (void)device;
-    (void)retained_bytes;
-    return -1;
+    const cudaError_t ret = cudaMemPoolTrimTo(d->pool, 0);
+    if (ret != cudaSuccess)
+        NCNN_LOGE("cudaMemPoolTrimTo failed: %s", cudaGetErrorString(ret));
 #endif
 }
 
-CudaAllocator* CudaAllocator::get_device_pool(int device)
+void* CudaBlobAllocator::fastMalloc(size_t size)
 {
-    // Outputs can outlive their extractor and Net, including in static storage.
-    // CUDA reclaims these pools when the process exits.
-    struct DevicePools
-    {
-        Mutex lock;
-        std::list<std::pair<int, CudaAllocator*> > entries;
-    };
-    static DevicePools* const pools = new DevicePools;
-    MutexLockGuard guard(pools->lock);
+    if (!size || d->device_index < 0)
+        return 0;
 
-    for (std::list<std::pair<int, CudaAllocator*> >::const_iterator it = pools->entries.begin(); it != pools->entries.end(); ++it)
-    {
-        if (it->first == device)
-            return it->second;
-    }
-
-    CudaAllocator* allocator = new (std::nothrow) CudaAllocator;
-    if (allocator && allocator->create(device, 64u * 1024u * 1024u) != 0)
-    {
-        delete allocator;
-        allocator = 0;
-    }
-    pools->entries.push_back(std::make_pair(device, allocator));
-    return allocator;
-}
-
-void* CudaAllocator::fastMalloc(size_t size)
-{
-#if CUDART_VERSION >= 11020
-    int current_device = -1;
-    if (!pool || !size || cudaGetDevice(&current_device) != cudaSuccess || current_device != device_index)
+    ScopedCudaDevice device_scope;
+    if (device_scope.select(d->device_index) != 0)
         return 0;
 
     void* ptr = 0;
-    const cudaError_t ret = cudaMallocFromPoolAsync(&ptr, size, static_cast<cudaMemPool_t>(pool), cudaStreamLegacy);
+    cudaError_t ret;
+#if CUDART_VERSION >= 11020
+    if (d->pool)
+        ret = cudaMallocFromPoolAsync(&ptr, size, d->pool, d->stream);
+    else
+#endif
+        ret = cudaMalloc(&ptr, size);
+
     if (ret != cudaSuccess)
     {
-        NCNN_LOGE("cudaMallocFromPoolAsync failed: %s", cudaGetErrorString(ret));
+        NCNN_LOGE("CudaBlobAllocator allocation failed on device %d: %s", d->device_index, cudaGetErrorString(ret));
         return 0;
     }
+
     return ptr;
-#else
-    (void)size;
-    return 0;
-#endif
 }
 
-void CudaAllocator::fastFree(void* ptr)
+void CudaBlobAllocator::fastFree(void* ptr)
 {
-#if CUDART_VERSION >= 11020
-    if (!ptr)
+    if (!ptr || d->device_index < 0)
         return;
 
-    int previous_device = -1;
-    if (cudaGetDevice(&previous_device) != cudaSuccess ||
-            (previous_device != device_index && cudaSetDevice(device_index) != cudaSuccess))
-    {
-        NCNN_LOGE("could not select CUDA pool device for release");
+    ScopedCudaDevice device_scope;
+    if (device_scope.select(d->device_index) != 0)
         return;
+
+    cudaError_t ret;
+#if CUDART_VERSION >= 11020
+    if (d->pool)
+        ret = cudaFreeAsync(ptr, d->stream);
+    else
+#endif
+        ret = cudaFree(ptr);
+
+    if (ret != cudaSuccess)
+        NCNN_LOGE("CudaBlobAllocator free failed on device %d: %s", d->device_index, cudaGetErrorString(ret));
+}
+
+class CudaWeightAllocatorPrivate
+{
+public:
+    struct Block
+    {
+        void* data;
+        void* host;
+        size_t capacity;
+        size_t used;
+    };
+
+    enum Storage
+    {
+        Device,
+        Host
+    };
+
+    void* allocate_resident(size_t size, Storage type)
+    {
+        std::vector<Block>& storage = blocks[type];
+        if (size < block_size)
+        {
+            for (size_t i = storage.size(); i > 0; i--)
+            {
+                Block& block = storage[i - 1];
+                if (size > block.capacity - block.used)
+                    continue;
+
+                void* ptr = (unsigned char*)block.data + block.used;
+                block.used += size;
+                return ptr;
+            }
+        }
+
+        size_t capacity = size > block_size ? size : block_size;
+        if (use_weights_in_disk)
+        {
+            if (allocated[type] >= limits[type] || size > limits[type] - allocated[type])
+                return 0;
+
+            const size_t available = limits[type] - (size_t)allocated[type];
+            if (capacity > available)
+                capacity = available;
+        }
+
+        ScopedCudaDevice scope;
+        if (scope.select(device_index) != 0)
+            return 0;
+
+        storage.push_back(Block());
+        Block& block = storage.back();
+        cudaError_t ret;
+        for (;;)
+        {
+            if (type == Device)
+                ret = cudaMalloc(&block.data, capacity);
+            else
+                ret = cudaHostAlloc(&block.host, capacity, cudaHostAllocMapped);
+
+            if (ret != cudaErrorMemoryAllocation || capacity == size)
+                break;
+
+            clear_cuda_allocator_fallback_error(ret);
+            capacity = size;
+        }
+
+        if (ret != cudaSuccess)
+        {
+            storage.pop_back();
+            NCNN_LOGE("CUDA %s weight allocation failed: %s", type == Device ? "device" : "host", cudaGetErrorString(ret));
+            if (use_weights_in_disk || type == Host)
+                clear_cuda_allocator_fallback_error(ret);
+            return 0;
+        }
+
+        if (type == Host)
+        {
+            ret = cudaHostGetDevicePointer(&block.data, block.host, 0);
+            if (ret != cudaSuccess)
+            {
+                NCNN_LOGE("cudaHostGetDevicePointer failed: %s", cudaGetErrorString(ret));
+                clear_cuda_allocator_fallback_error(ret);
+                const cudaError_t free_ret = cudaFreeHost(block.host);
+                if (free_ret != cudaSuccess)
+                    NCNN_LOGE("cudaFreeHost failed: %s", cudaGetErrorString(free_ret));
+                storage.pop_back();
+                return 0;
+            }
+        }
+
+        block.capacity = capacity;
+        block.used = size;
+        allocated[type] += capacity;
+        return block.data;
     }
 
-    const cudaError_t ret = cudaFreeAsync(ptr, cudaStreamLegacy);
-    if (ret != cudaSuccess)
-        NCNN_LOGE("cudaFreeAsync failed: %s", cudaGetErrorString(ret));
+    int open_file()
+    {
+        if (file.is_open())
+            return 0;
 
-    if (previous_device != device_index && cudaSetDevice(previous_device) != cudaSuccess)
-        NCNN_LOGE("could not restore CUDA device after pool release");
-#else
-    (void)ptr;
-#endif
+        int pageable = 0;
+        int concurrent = 0;
+        cudaError_t ret = cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, device_index);
+        if (ret == cudaSuccess)
+            ret = cudaDeviceGetAttribute(&concurrent, cudaDevAttrConcurrentManagedAccess, device_index);
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("query CUDA file mapping support failed: %s", cudaGetErrorString(ret));
+            if (directory.empty() && !limits[0] && !limits[1])
+                clear_cuda_allocator_fallback_error(ret);
+            return -1;
+        }
+        if (!pageable || !concurrent)
+        {
+            NCNN_LOGE("CUDA device %d cannot directly access file-backed weights", device_index);
+            return -1;
+        }
+        if (file.open(directory.c_str()) != 0)
+        {
+            NCNN_LOGE("create CUDA weight file failed");
+            return -1;
+        }
+        return 0;
+    }
+
+    void* allocate_file(size_t size, size_t aligned_size)
+    {
+        if (aligned_size > (uint64_t)INT64_MAX - file_size || file_size + aligned_size > (size_t)-1)
+        {
+            NCNN_LOGE("CUDA weight file size overflow");
+            return 0;
+        }
+
+        const uint64_t end = file_size + aligned_size;
+        if (file.reserve(end) != 0)
+        {
+            NCNN_LOGE("reserve CUDA weight file failed");
+            return 0;
+        }
+
+        mappings.push_back(TemporaryFile::Mapping());
+        TemporaryFile::Mapping& mapping = mappings.back();
+        if (file.map(file_size, aligned_size, mapping) != 0)
+        {
+            mappings.pop_back();
+            NCNN_LOGE("map CUDA weight file failed");
+            return 0;
+        }
+
+        if (aligned_size > size)
+            memset((unsigned char*)mapping.data + size, 0, aligned_size - size);
+
+        file_size = end;
+        return mapping.data;
+    }
+
+    int device_index;
+    size_t block_size;
+    bool prefer_host_memory;
+    bool use_weights_in_disk = false;
+    size_t limits[2] = {};
+    uint64_t allocated[2] = {};
+    std::vector<Block> blocks[2];
+    std::string directory;
+    TemporaryFile file;
+    std::vector<TemporaryFile::Mapping> mappings;
+    uint64_t file_size = 0;
+    bool file_failed = false;
+    bool finalized = false;
+};
+
+CudaWeightAllocator::CudaWeightAllocator(const CudaDevice* _cudadev, bool prefer_host_memory, size_t preferred_block_size)
+    : CudaAllocator(_cudadev), d(new CudaWeightAllocatorPrivate)
+{
+    d->device_index = allocator_device_index(cudadev);
+    d->block_size = preferred_block_size;
+    d->prefer_host_memory = prefer_host_memory;
+}
+
+CudaWeightAllocator::~CudaWeightAllocator()
+{
+    clear();
+    delete d;
+}
+
+void CudaWeightAllocator::set_weight_file_directory(const char* path)
+{
+    d->directory = path ? path : "";
+    if (!d->file.is_open())
+        d->file_failed = false;
+}
+
+void CudaWeightAllocator::set_weights_in_disk(bool enable)
+{
+    d->use_weights_in_disk = enable;
+}
+
+void CudaWeightAllocator::set_weight_memory_limit(size_t device_memory_limit, size_t host_memory_limit)
+{
+    if (d->device_index >= 0 && cudadev->info.type() == 1)
+    {
+        if (!device_memory_limit || (host_memory_limit && host_memory_limit < device_memory_limit))
+            device_memory_limit = host_memory_limit;
+        host_memory_limit = 0;
+    }
+
+    d->limits[0] = device_memory_limit;
+    d->limits[1] = host_memory_limit;
+}
+
+int CudaWeightAllocator::finalize_weights()
+{
+    if (d->file_failed)
+        return -1;
+
+    if (d->finalized)
+        return 0;
+
+    for (size_t i = 0; i < d->mappings.size(); i++)
+    {
+        if (TemporaryFile::flush_readonly(d->mappings[i]) != 0)
+        {
+            d->file_failed = true;
+            NCNN_LOGE("finalize CUDA weight file failed");
+            return -1;
+        }
+    }
+
+    for (size_t i = 0; i < d->mappings.size(); i++)
+        TemporaryFile::release_pages(d->mappings[i]);
+
+    d->finalized = true;
+    return 0;
+}
+
+void CudaWeightAllocator::get_weight_memory_usage(uint64_t& device_bytes, uint64_t& host_bytes) const
+{
+    device_bytes = d->allocated[0];
+    host_bytes = d->allocated[1];
+}
+
+void CudaWeightAllocator::clear()
+{
+    for (size_t i = 0; i < d->mappings.size(); i++)
+        TemporaryFile::unmap(d->mappings[i]);
+    d->mappings.clear();
+    d->file.close();
+    d->file_size = 0;
+    d->file_failed = false;
+    d->finalized = false;
+
+    if (d->blocks[0].empty() && d->blocks[1].empty())
+        return;
+
+    ScopedCudaDevice scope;
+    if (scope.select(d->device_index) != 0)
+        return;
+
+    for (int type = 0; type < 2; type++)
+    {
+        std::vector<CudaWeightAllocatorPrivate::Block>& storage = d->blocks[type];
+        for (size_t i = 0; i < storage.size(); i++)
+        {
+            const CudaWeightAllocatorPrivate::Block& block = storage[i];
+            const cudaError_t ret = type == 0 ? cudaFree(block.data) : cudaFreeHost(block.host);
+            if (ret != cudaSuccess)
+                NCNN_LOGE("release CUDA weights failed: %s", cudaGetErrorString(ret));
+        }
+        storage.clear();
+        d->allocated[type] = 0;
+    }
+}
+
+void* CudaWeightAllocator::fastMalloc(size_t size)
+{
+    const int alignment = 256;
+    if (!size || size > (size_t)-1 - (alignment - 1) || d->device_index < 0)
+        return 0;
+
+    const size_t aligned_size = alignSize(size, alignment);
+    if (d->use_weights_in_disk)
+    {
+        if (d->limits[0])
+        {
+            void* ptr = d->allocate_resident(aligned_size, CudaWeightAllocatorPrivate::Device);
+            if (ptr)
+                return ptr;
+        }
+        if (d->limits[1])
+        {
+            void* ptr = d->allocate_resident(aligned_size, CudaWeightAllocatorPrivate::Host);
+            if (ptr)
+                return ptr;
+        }
+        if (d->finalized || d->file_failed)
+            return 0;
+
+        if (d->open_file() == 0)
+        {
+            void* ptr = d->allocate_file(size, aligned_size);
+            if (!ptr)
+                d->file_failed = true;
+            return ptr;
+        }
+
+        if (!d->directory.empty() || d->limits[0] || d->limits[1])
+        {
+            d->file_failed = true;
+            return 0;
+        }
+
+        NCNN_LOGE("CUDA disk weights unavailable, using resident weights");
+        d->use_weights_in_disk = false;
+    }
+
+    if (d->prefer_host_memory)
+    {
+        void* ptr = d->allocate_resident(aligned_size, CudaWeightAllocatorPrivate::Host);
+        if (ptr)
+            return ptr;
+    }
+
+    return d->allocate_resident(aligned_size, CudaWeightAllocatorPrivate::Device);
+}
+
+void CudaWeightAllocator::fastFree(void*)
+{
+}
+
+class CudaPinnedPool
+{
+public:
+    CudaPinnedPool(const CudaDevice* cudadev, unsigned int _flags, size_t _max_blocks, size_t _max_bytes)
+        : device_index(allocator_device_index(cudadev)), flags(_flags), max_blocks(_max_blocks), max_bytes(_max_bytes)
+    {
+    }
+
+    ~CudaPinnedPool()
+    {
+        clear();
+        for (size_t i = 0; i < payouts.size(); i++)
+            release(payouts[i].data);
+    }
+
+    void clear()
+    {
+        std::vector<Block> idle;
+        {
+            MutexLockGuard guard(lock);
+            budgets.swap(idle);
+            cached_bytes = 0;
+        }
+
+        for (size_t i = 0; i < idle.size(); i++)
+            release(idle[i].data);
+    }
+
+    void set_size_compare_ratio(float scr)
+    {
+        if (!(scr >= 0.f && scr <= 1.f))
+        {
+            NCNN_LOGE("invalid size compare ratio %f", scr);
+            return;
+        }
+
+        MutexLockGuard guard(lock);
+        size_compare_ratio = (unsigned int)(scr * 256);
+    }
+
+    void* fastMalloc(size_t size)
+    {
+        if (!size || device_index < 0)
+            return 0;
+
+        {
+            MutexLockGuard guard(lock);
+            size_t best = budgets.size();
+            for (size_t i = 0; i < budgets.size(); i++)
+            {
+                const size_t capacity = budgets[i].capacity;
+                if (capacity < size || (best != budgets.size() && capacity >= budgets[best].capacity))
+                    continue;
+
+                if (((uint64_t)capacity * size_compare_ratio >> 8) > size)
+                    continue;
+
+                best = i;
+                if (capacity == size)
+                    break;
+            }
+
+            if (best != budgets.size())
+            {
+                const Block block = budgets[best];
+                payouts.push_back(block);
+                cached_bytes -= block.capacity;
+                budgets[best] = budgets.back();
+                budgets.pop_back();
+                return block.data;
+            }
+        }
+
+        ScopedCudaDevice scope;
+        if (scope.select(device_index) != 0)
+            return 0;
+
+        Block block = {0, size};
+        cudaError_t ret = cudaHostAlloc(&block.data, size, flags);
+        if (ret == cudaErrorMemoryAllocation)
+        {
+            clear_cuda_allocator_fallback_error(ret);
+            clear();
+            ret = cudaHostAlloc(&block.data, size, flags);
+        }
+        if (ret != cudaSuccess)
+        {
+            NCNN_LOGE("cudaHostAlloc failed on device %d: %s", device_index, cudaGetErrorString(ret));
+            return 0;
+        }
+
+        std::unique_ptr<void, decltype(&release)> pending(block.data, release);
+        MutexLockGuard guard(lock);
+        payouts.push_back(block);
+        return pending.release();
+    }
+
+    void fastFree(void* ptr)
+    {
+        if (!ptr)
+            return;
+
+        {
+            MutexLockGuard guard(lock);
+            size_t index = payouts.size();
+            while (index && payouts[index - 1].data != ptr)
+                index--;
+            if (!index)
+            {
+                NCNN_LOGE("CUDA staging allocator received unknown pointer %p", ptr);
+                return;
+            }
+
+            const Block& block = payouts[index - 1];
+            const bool cache = budgets.size() < max_blocks && block.capacity <= max_bytes - cached_bytes;
+            if (cache)
+            {
+                budgets.push_back(block);
+                cached_bytes += block.capacity;
+            }
+
+            payouts[index - 1] = payouts.back();
+            payouts.pop_back();
+            if (cache)
+                return;
+        }
+
+        release(ptr);
+    }
+
+private:
+    static void release(void* ptr)
+    {
+        const cudaError_t ret = cudaFreeHost(ptr);
+        if (ret != cudaSuccess)
+            NCNN_LOGE("cudaFreeHost failed: %s", cudaGetErrorString(ret));
+    }
+
+    struct Block
+    {
+        void* data;
+        size_t capacity;
+    };
+
+    const int device_index;
+    const unsigned int flags;
+    const size_t max_blocks;
+    const size_t max_bytes;
+    Mutex lock;
+    unsigned int size_compare_ratio = 192;
+    size_t cached_bytes = 0;
+    std::vector<Block> budgets;
+    std::vector<Block> payouts;
+};
+
+class CudaStagingAllocatorPrivate : public CudaPinnedPool
+{
+public:
+    explicit CudaStagingAllocatorPrivate(const CudaDevice* cudadev)
+        : CudaPinnedPool(cudadev, cudaHostAllocDefault, 64, 64u * 1024 * 1024)
+    {
+    }
+};
+
+CudaStagingAllocator::CudaStagingAllocator(const CudaDevice* _cudadev)
+    : CudaAllocator(_cudadev), d(new CudaStagingAllocatorPrivate(_cudadev))
+{
+}
+
+CudaStagingAllocator::~CudaStagingAllocator()
+{
+    delete d;
+}
+
+void CudaStagingAllocator::set_size_compare_ratio(float scr)
+{
+    d->set_size_compare_ratio(scr);
+}
+
+void CudaStagingAllocator::clear()
+{
+    d->clear();
+}
+
+void* CudaStagingAllocator::fastMalloc(size_t size)
+{
+    return d->fastMalloc(size);
+}
+
+void CudaStagingAllocator::fastFree(void* ptr)
+{
+    d->fastFree(ptr);
+}
+
+class CudaWeightStagingAllocatorPrivate : public CudaPinnedPool
+{
+public:
+    explicit CudaWeightStagingAllocatorPrivate(const CudaDevice* cudadev)
+        : CudaPinnedPool(cudadev, cudaHostAllocWriteCombined, 2, 256u * 1024 * 1024)
+    {
+        set_size_compare_ratio(0.f);
+    }
+};
+
+CudaWeightStagingAllocator::CudaWeightStagingAllocator(const CudaDevice* _cudadev)
+    : CudaAllocator(_cudadev), d(new CudaWeightStagingAllocatorPrivate(_cudadev))
+{
+}
+
+CudaWeightStagingAllocator::~CudaWeightStagingAllocator()
+{
+    delete d;
+}
+
+void CudaWeightStagingAllocator::clear()
+{
+    d->clear();
+}
+
+void* CudaWeightStagingAllocator::fastMalloc(size_t size)
+{
+    return d->fastMalloc(size);
+}
+
+void CudaWeightStagingAllocator::fastFree(void* ptr)
+{
+    d->fastFree(ptr);
 }
 #endif // NCNN_CUDA
 

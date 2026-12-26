@@ -13,6 +13,10 @@
 
 #include <stdlib.h>
 
+#if NCNN_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
 #if NCNN_PLATFORM_API
 #if __ANDROID_API__ >= 26
 #include <android/hardware_buffer.h>
@@ -206,31 +210,107 @@ private:
 };
 
 #if NCNN_CUDA
-// Owns a CUDA memory pool on one device. The allocator must outlive its tensors.
+
+class CudaDevice;
+
 class NCNN_EXPORT CudaAllocator
 {
 public:
-    CudaAllocator();
-    ~CudaAllocator();
+    explicit CudaAllocator(const CudaDevice* cudadev);
+    virtual ~CudaAllocator();
 
-    // Initialize once. retained_bytes is the CUDA pool release threshold.
-    int create(int device_index, size_t retained_bytes = 0);
+    virtual void clear();
 
-    // Shared process-lifetime pool. Returns null when pools are unavailable.
+    virtual void* fastMalloc(size_t size) = 0;
+    virtual void fastFree(void* ptr) = 0;
+
     static CudaAllocator* get_device_pool(int device_index);
 
-    // Allocation and release are ordered on the device's legacy stream.
-    // Work on other streams must be ordered against it before use and release.
-    void* fastMalloc(size_t size);
-    void fastFree(void* ptr);
+public:
+    const CudaDevice* cudadev;
 
 private:
-    CudaAllocator(const CudaAllocator&);
-    CudaAllocator& operator=(const CudaAllocator&);
-
-    void* pool;
-    int device_index;
+    CudaAllocator(const CudaAllocator&) = delete;
+    CudaAllocator& operator=(const CudaAllocator&) = delete;
 };
+
+class CudaBlobAllocatorPrivate;
+class NCNN_EXPORT CudaBlobAllocator : public CudaAllocator
+{
+public:
+    CudaBlobAllocator(const CudaDevice* cudadev, cudaStream_t stream);
+    ~CudaBlobAllocator() override;
+
+public:
+    void clear() override;
+
+    void* fastMalloc(size_t size) override;
+    void fastFree(void* ptr) override;
+
+private:
+    CudaBlobAllocatorPrivate* const d;
+};
+
+class CudaWeightAllocatorPrivate;
+class NCNN_EXPORT CudaWeightAllocator : public CudaAllocator
+{
+public:
+    explicit CudaWeightAllocator(const CudaDevice* cudadev, bool prefer_host_memory = false, size_t preferred_block_size = 8 * 1024 * 1024);
+    ~CudaWeightAllocator() override;
+
+    void set_weight_file_directory(const char* path);
+    void set_weights_in_disk(bool enable);
+    void set_weight_memory_limit(size_t device_memory_limit, size_t host_memory_limit);
+
+    int finalize_weights();
+    void get_weight_memory_usage(uint64_t& device_bytes, uint64_t& host_bytes) const;
+
+public:
+    void clear() override;
+
+    void* fastMalloc(size_t size) override;
+    void fastFree(void* ptr) override;
+
+private:
+    CudaWeightAllocatorPrivate* const d;
+};
+
+class CudaStagingAllocatorPrivate;
+class NCNN_EXPORT CudaStagingAllocator : public CudaAllocator
+{
+public:
+    explicit CudaStagingAllocator(const CudaDevice* cudadev);
+    ~CudaStagingAllocator() override;
+
+public:
+    void set_size_compare_ratio(float scr);
+
+    void clear() override;
+
+    void* fastMalloc(size_t size) override;
+    void fastFree(void* ptr) override;
+
+private:
+    CudaStagingAllocatorPrivate* const d;
+};
+
+class CudaWeightStagingAllocatorPrivate;
+class NCNN_EXPORT CudaWeightStagingAllocator : public CudaAllocator
+{
+public:
+    explicit CudaWeightStagingAllocator(const CudaDevice* cudadev);
+    ~CudaWeightStagingAllocator() override;
+
+public:
+    void clear() override;
+
+    void* fastMalloc(size_t size) override;
+    void fastFree(void* ptr) override;
+
+private:
+    CudaWeightStagingAllocatorPrivate* const d;
+};
+
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN

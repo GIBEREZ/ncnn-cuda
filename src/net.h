@@ -40,6 +40,18 @@ public:
     // option can be changed before loading
     Option opt;
 
+#if NCNN_CUDA
+    // set gpu device by index
+    void set_cuda_device(int device_index);
+
+    // set gpu device by device handle, no owner transfer
+    void set_cuda_device(const CudaDevice* cudadev);
+
+    //Set multiple GPU devices through device handles without ownership transfer
+    int set_cuda_devices(const std::vector<int>& device_indexes);
+    const CudaDevice* cuda_device() const;
+#endif
+
 #if NCNN_VULKAN
     // set gpu device by index
     void set_vulkan_device(int device_index);
@@ -248,8 +260,8 @@ public:
 #if NCNN_CUDA
     int input(const char* blob_name, const CudaMat& input_blob);
     int input(int blob_index, const CudaMat& input_blob);
-    int extract(const char* blob_name, CudaMat& feat, CudaCompute& CUDA);
-    int extract(int blob_index, CudaMat& feat, CudaCompute& CUDA);
+    int extract(const char* blob_name, CudaMat& feat, CudaCompute& cmd);
+    int extract(int blob_index, CudaMat& feat, CudaCompute& cmd);
 #endif
 
 #if NCNN_VULKAN
