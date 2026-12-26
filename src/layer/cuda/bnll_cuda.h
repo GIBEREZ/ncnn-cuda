@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int bnll_cuda_inplace(CudaMat& input_blob);
+    int bnll_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt);
 
     class BNLL_cuda : public Layer
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         BNLL_cuda();
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

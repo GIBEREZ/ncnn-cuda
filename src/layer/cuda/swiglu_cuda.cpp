@@ -16,7 +16,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int SwiGLU_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int SwiGLU_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA SwiGLU forward  sigmoid_scale=%.4f up_offset=%.4f activation_limit=%.4f", sigmoid_scale, up_offset, activation_limit);
 
@@ -65,14 +65,14 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = swiglu_cuda(gate, up, output_blob, sigmoid_scale, up_offset, activation_limit, opt);
+        const int ret = swiglu_cuda(gate, up, output_blob, sigmoid_scale, up_offset, activation_limit, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA SwiGLU forward failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA SwiGLU forward failed  swiglu_cuda returned %d", ret);
             return ret;
         }
 
-        NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+        NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA SwiGLU forward done");
 
         return 0;

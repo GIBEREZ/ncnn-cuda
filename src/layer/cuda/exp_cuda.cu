@@ -65,15 +65,24 @@ namespace ncnn {
         }
     }
 
-    int exp_cuda(const CudaMat& input_blob, CudaMat& output_blob, float base, float scale, float shift)
+    int exp_cuda(const CudaMat& input_blob, CudaMat& output_blob, float base, float scale, float shift, CudaCompute& cmd, const Option& opt)
     {
+        (void)opt;
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Exp forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         int number = input_blob.total();
 
         int threads_per_block = 256;
         int total_threads = (number + 3) / 4;
         int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
-        exp_kernel<<<blocks_per_grid, threads_per_block>>>(
+        exp_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             number, base, scale, shift);
@@ -87,15 +96,24 @@ namespace ncnn {
         return 0;
     }
 
-    int exp_cuda_inplace(CudaMat& input_blob, float base, float scale, float shift)
+    int exp_cuda_inplace(CudaMat& input_blob, float base, float scale, float shift, CudaCompute& cmd, const Option& opt)
     {
+        (void)opt;
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Exp inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         int number = input_blob.total();
         int threads_per_block = 256;
         int total_threads = (number + 3) / 4;
         int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
         float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-        exp_kernel<<<blocks_per_grid, threads_per_block>>>(
+        exp_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             gpu_data, gpu_data, number, base, scale, shift);
 
         const cudaError_t err = cudaGetLastError();

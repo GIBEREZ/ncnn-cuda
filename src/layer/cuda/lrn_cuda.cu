@@ -366,18 +366,18 @@ __global__ void lrn_within_workspace_kernel(const T* input, const float* square,
     output[index] = input[index] * powf(bias + alpha_div_size * sum, -beta);
 }
 
-static int lrn_check_cuda(cudaError_t error, const char* path, const char* operation, int ret = -1)
+static int lrn_check_cuda(cudaError_t error, const char* path, const char* operation)
 {
     if (error == cudaSuccess)
         return 0;
 
     NCNN_LOGE("  *  CUDA LRN %s failed  %s: %s", path, operation, cudaGetErrorString(error));
-    return ret;
+    return -1;
 }
 
 template<class T>
 static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int region_type, int local_size,
-                           float alpha, float beta, float bias, const char* path)
+                           float alpha, float beta, float bias, const char* path, cudaStream_t stream, CudaAllocator* workspace_allocator)
 {
     const int w = input_blob.w;
     const int h = input_blob.h;
@@ -386,7 +386,6 @@ static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int 
     const size_t cstep = input_blob.cstep;
     const T* input = static_cast<const T*>(input_blob.gpu_data);
     T* output = static_cast<T*>(output_blob.gpu_data);
-    const cudaStream_t stream = cudaStreamLegacy;
 
     // CPU LRN normalizes the first w*h values per channel. Keep the rest of
     // a four-dimensional input when the destination is separate.
@@ -466,31 +465,18 @@ static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int 
         return lrn_check_cuda(cudaGetLastError(), path, "within-channel shared kernel launch");
     }
 
-    float* square = 0;
-    const size_t bytes = cstep * channels * sizeof(float);
-    bool stream_ordered = false;
-#if CUDART_VERSION >= 11020
-    cudaError_t error = cudaMallocAsync(reinterpret_cast<void**>(&square), bytes, stream);
-    stream_ordered = error == cudaSuccess;
-    if (error == cudaErrorNotSupported)
+    // Match the input channel stride, including any remaining depth planes.
+    CudaMat workspace(input_blob.total(), sizeof(float), workspace_allocator);
+    if (workspace.empty())
     {
-        // Clear the unsupported allocation status before checking kernel launches.
-        cudaGetLastError();
-        error = cudaMalloc(reinterpret_cast<void**>(&square), bytes);
+        NCNN_LOGE("  *  CUDA LRN %s failed  square workspace allocation failed", path);
+        return -100;
     }
-#else
-    cudaError_t error = cudaMalloc(reinterpret_cast<void**>(&square), bytes);
-#endif
-    int ret = lrn_check_cuda(error, path, "square workspace allocation", -100);
-    if (ret != 0)
-        return ret;
-
-    // The current device's legacy stream orders allocation, both kernels and
-    // release. No workspace survives a call or belongs to a host thread.
+    float* square = static_cast<float*>(workspace.gpu_data);
     const unsigned int block_size = 256;
     const unsigned int tiles = ((unsigned int)size + block_size * 4 - 1) / (block_size * 4);
     lrn_square_kernel<<<tiles * channels, block_size, 0, stream>>>(input, square, size, cstep, tiles);
-    ret = lrn_check_cuda(cudaGetLastError(), path, "square kernel launch");
+    int ret = lrn_check_cuda(cudaGetLastError(), path, "square kernel launch");
     if (ret == 0 && across)
     {
         lrn_across_workspace_kernel<<<tiles * channels, block_size, 0, stream>>>(
@@ -520,20 +506,29 @@ static int lrn_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int 
         ret = lrn_check_cuda(cudaGetLastError(), path, "within-channel kernel launch");
     }
 
-#if CUDART_VERSION >= 11020
-    error = stream_ordered ? cudaFreeAsync(square, stream) : cudaFree(square);
-#else
-    error = cudaFree(square);
-#endif
-    const int free_ret = lrn_check_cuda(error, path, "square workspace release");
-    return ret != 0 ? ret : free_ret;
+    return ret;
 }
 
 int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
-             int region_type, int local_size, float alpha, float beta, float bias, const char* path, const Option& opt)
+             int region_type, int local_size, float alpha, float beta, float bias, const char* path, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA LRN %s failed  get_stream returned %d", path, ret);
+        return ret;
+    }
+
+    CudaAllocator* workspace_allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
+    if (!workspace_allocator)
+    {
+        NCNN_LOGE("  *  CUDA LRN %s failed  stream workspace allocator unavailable", path);
+        return -100;
+    }
+
     if (input_blob.elemsize == sizeof(float))
-        return lrn_cuda_launch<float>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
+        return lrn_cuda_launch<float>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path, stream, workspace_allocator);
 
     if (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
     {
@@ -542,8 +537,8 @@ int lrn_cuda(const CudaMat& input_blob, CudaMat& output_blob,
     }
 
     if (opt.use_bf16_storage)
-        return lrn_cuda_launch<LRNStorage16<true>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
-    return lrn_cuda_launch<LRNStorage16<false>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path);
+        return lrn_cuda_launch<LRNStorage16<true>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path, stream, workspace_allocator);
+    return lrn_cuda_launch<LRNStorage16<false>>(input_blob, output_blob, region_type, local_size, alpha, beta, bias, path, stream, workspace_allocator);
 }
 
 } // namespace ncnn

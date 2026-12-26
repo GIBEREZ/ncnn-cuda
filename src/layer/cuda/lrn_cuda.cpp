@@ -32,10 +32,10 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int LRN_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int LRN_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA LRN forward  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
-                           region_type, local_size, alpha, beta, bias);
+                  region_type, local_size, alpha, beta, bias);
 
         if (!lrn_cuda_valid(input_blob, opt))
         {
@@ -67,22 +67,24 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = lrn_cuda(input_blob, output_blob,
-                                 region_type, local_size, alpha, beta, bias, "forward", opt);
+        const int ret = lrn_cuda(input_blob, output_blob, region_type, local_size, alpha, beta, bias, "forward", cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA LRN forward failed  lrn_cuda returned %d", ret);
             return ret;
+        }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                           output_blob.w, output_blob.h, output_blob.d,
-                           output_blob.c, output_blob.dims);
+                  output_blob.w, output_blob.h, output_blob.d,
+                  output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA LRN forward done");
         return 0;
     }
 
-    int LRN_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int LRN_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA LRN inplace  region_type=%d local_size=%d alpha=%.6f beta=%.6f bias=%.6f",
-                           region_type, local_size, alpha, beta, bias);
+                  region_type, local_size, alpha, beta, bias);
 
         if (!lrn_cuda_valid(input_blob, opt))
         {
@@ -102,14 +104,16 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = lrn_cuda(input_blob, input_blob,
-                                 region_type, local_size, alpha, beta, bias, "inplace", opt);
+        const int ret = lrn_cuda(input_blob, input_blob, region_type, local_size, alpha, beta, bias, "inplace", cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA LRN inplace failed  lrn_cuda returned %d", ret);
             return ret;
+        }
 
         NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",
-                           input_blob.w, input_blob.h, input_blob.d,
-                           input_blob.c, input_blob.dims);
+                  input_blob.w, input_blob.h, input_blob.d,
+                  input_blob.c, input_blob.dims);
         NCNN_LOGE("  *  CUDA LRN inplace done");
         return 0;
     }

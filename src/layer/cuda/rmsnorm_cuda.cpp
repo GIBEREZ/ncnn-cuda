@@ -23,45 +23,57 @@ namespace ncnn {
 
     int RMSNorm_cuda::load_model(const ModelBin& mb)
     {
+        gamma_data_cuda.release();
+
         const int ret = RMSNorm::load_model(mb);
         if (ret != 0 || !affine)
             return ret;
 
-        if (gamma_data.elemsize != sizeof(float) || gamma_data.w != affine_size)
-            return rmsnorm_cuda_error("load_model", "invalid affine weights");
-
-        gamma_data_cuda.release();
-        gamma_data_cuda.create(affine_size);
-        if (gamma_data_cuda.empty())
-            return rmsnorm_cuda_error("load_model", "device weight allocation failed", -100);
-
-        const size_t bytes = affine_size * sizeof(float);
-        if (cudaMemcpy(gamma_data_cuda.gpu_data, gamma_data.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
-            return rmsnorm_cuda_error("load_model", "weight upload failed");
-
+        if (gamma_data.elemsize != sizeof(float) || gamma_data.elempack != 1 || gamma_data.w < affine_size)
+        {
+            NCNN_LOGE("  *  CUDA RMSNorm load_model failed  invalid FP32 affine weights");
+            return -1;
+        }
         return 0;
     }
 
-    int RMSNorm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int RMSNorm_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
-        return run(input_blob, output_blob, opt, false);
+        if (!affine)
+            return 0;
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(gamma_data, gamma_data_cuda, opt_upload);
+        if (gamma_data_cuda.empty())
+        {
+            NCNN_LOGE("  *  CUDA RMSNorm upload_model failed  gamma_data upload failed");
+            return -100;
+        }
+        return 0;
     }
 
-    int RMSNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int RMSNorm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
-        return run(input_blob, input_blob, opt, true);
+        return run(input_blob, output_blob, false, cmd, opt);
+    }
+
+    int RMSNorm_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
+    {
+        return run(input_blob, input_blob, true, cmd, opt);
     }
 
     int RMSNorm_cuda::forward_adaln(const CudaMat& input_blob, const CudaMat& selector, const CudaMat& table, const CudaMat& bias,
-                                    int branch, CudaMat& output_blob, const Option& opt) const
+                                    int branch, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
-        return run_adaln(input_blob, 0, selector, table, bias, branch, output_blob, opt);
+        return run_adaln(input_blob, 0, selector, table, bias, branch, output_blob, cmd, opt);
     }
 
     int RMSNorm_cuda::forward_adaln_residual(const CudaMat& input_blob, const CudaMat& residual, const CudaMat& selector,
-                                             const CudaMat& table, const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const
+                                             const CudaMat& table, const CudaMat& bias, int branch, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
-        return run_adaln(input_blob, &residual, selector, table, bias, branch, output_blob, opt);
+        return run_adaln(input_blob, &residual, selector, table, bias, branch, output_blob, cmd, opt);
     }
 
     static bool adaln_matrix(const CudaMat& x, int w, int h)
@@ -71,7 +83,7 @@ namespace ncnn {
     }
 
     int RMSNorm_cuda::run_adaln(const CudaMat& input_blob, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
-                                const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const
+                                const CudaMat& bias, int branch, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA RMSNorm forward  adaln_branch=%d residual=%d affine_size=%d eps=%g", branch, residual != 0, affine_size, eps);
         const int w = input_blob.w;
@@ -89,16 +101,19 @@ namespace ncnn {
         result.create_like(input_blob, opt.blob_cudaallocator);
         if (result.empty())
             return rmsnorm_cuda_error("forward", "AdaLN output allocation failed", -100);
-        const int ret = rmsnorm_adaln_cuda(input_blob, residual, selector, table, bias, branch, result, opt);
+        const int ret = rmsnorm_adaln_cuda(input_blob, residual, selector, table, bias, branch, result, cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA RMSNorm forward failed  rmsnorm_adaln_cuda returned %d", ret);
             return ret;
+        }
         output_blob = result;
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA RMSNorm forward done");
         return 0;
     }
 
-    int RMSNorm_cuda::run(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, bool inplace) const
+    int RMSNorm_cuda::run(const CudaMat& input_blob, CudaMat& output_blob, bool inplace, CudaCompute& cmd, const Option& opt) const
     {
         const char* path = inplace ? "inplace" : "forward";
         NCNN_LOGE("  *  Running CUDA RMSNorm %s  affine_size=%d eps=%g affine=%d elemsize=%zu bf16=%d fp16=%d fp16a=%d", path, affine_size, eps, affine, input_blob.elemsize, opt.use_bf16_storage, opt.use_fp16_storage, opt.use_fp16_arithmetic);
@@ -111,17 +126,14 @@ namespace ncnn {
             copy.create_like(input_blob, opt.blob_cudaallocator);
             if (copy.empty())
                 return rmsnorm_cuda_error(path, "output allocation failed", -100);
-            const size_t channel_bytes = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.elemsize;
-            const cudaError_t status = cudaMemcpy2DAsync(copy.gpu_data, copy.cstep * copy.elemsize,
-                                                         input_blob.gpu_data, input_blob.cstep * input_blob.elemsize,
-                                                         channel_bytes, input_blob.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
-            if (status != cudaSuccess)
-                return rmsnorm_cuda_error(path, cudaGetErrorString(status));
         }
 
-        const int ret = rmsnorm_cuda_inplace(inplace ? output_blob : copy, opt, path);
+        const int ret = rmsnorm_cuda(input_blob, inplace ? output_blob : copy, path, cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA RMSNorm %s failed  rmsnorm_cuda returned %d", path, ret);
             return ret;
+        }
         if (!inplace)
             output_blob = copy;
         NCNN_LOGE("  *  %s output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", path, output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
@@ -130,4 +142,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

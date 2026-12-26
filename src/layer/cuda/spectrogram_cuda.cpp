@@ -4,6 +4,7 @@
 #include "spectrogram_cuda.h"
 
 #if NCNN_CUDA
+
 #include <limits.h>
 #include <math.h>
 
@@ -20,17 +21,18 @@ namespace ncnn {
     {
         window_cuda.release();
         roots_cuda.release();
-        const int ret = Spectrogram::load_param(pd);
-        if (ret != 0)
-            return ret;
+        return Spectrogram::load_param(pd);
+    }
 
+    int Spectrogram_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
         // A single frame uses at most 32 KiB of dynamic shared memory.
         // Radix-2 butterflies use only the first half of the unit circle.
         const bool radix2 = n_fft >= 2 && n_fft <= 4096 && (n_fft & (n_fft - 1)) == 0;
         Mat roots(2, radix2 ? n_fft / 2 : n_fft);
         if (roots.empty())
         {
-            NCNN_LOGE("  *  CUDA Spectrogram load_param failed  root table allocation failed");
+            NCNN_LOGE("  *  CUDA Spectrogram upload_model failed  root table allocation failed");
             return -100;
         }
         for (int i = 0; i < roots.h; i++)
@@ -41,17 +43,26 @@ namespace ncnn {
             pair[1] = (float)sin(phase);
         }
 
-        window_cuda = CudaMat(window_data);
-        roots_cuda = CudaMat(roots);
-        if (window_cuda.empty() || roots_cuda.empty())
+        // The transform reads FP32 coefficients and chooses its algorithm from roots.h.
+        Option upload_opt = opt;
+        upload_opt.use_fp16_storage = false;
+        upload_opt.use_bf16_storage = false;
+        cmd.record_upload(window_data, window_cuda, upload_opt, false);
+        if (window_cuda.empty())
         {
-            NCNN_LOGE("  *  CUDA Spectrogram load_param failed  window or root table upload failed");
+            NCNN_LOGE("  *  CUDA Spectrogram upload_model failed  window upload failed");
+            return -100;
+        }
+        cmd.record_upload(roots, roots_cuda, upload_opt, false);
+        if (roots_cuda.empty())
+        {
+            NCNN_LOGE("  *  CUDA Spectrogram upload_model failed  root table upload failed");
             return -100;
         }
         return 0;
     }
 
-    int Spectrogram_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Spectrogram_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Spectrogram forward  n_fft=%d power=%d hoplen=%d winlen=%d window_type=%d center=%d pad_type=%d normalized=%d onesided=%d",
                   n_fft, power, hoplen, winlen, window_type, center, pad_type, normalized, onesided);
@@ -92,7 +103,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = spectrogram_cuda(input_blob, output_blob, *this, window_cuda, roots_cuda, opt.use_bf16_storage);
+        const int ret = spectrogram_cuda(input_blob, output_blob, *this, window_cuda, roots_cuda, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Spectrogram forward failed  spectrogram_cuda returned %d", ret);
@@ -104,4 +115,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

@@ -54,7 +54,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Permute_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Permute_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Permute forward  order_type=%d", order_type);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -110,10 +110,13 @@ namespace ncnn {
                 return -100;
             }
 
-            const int ret = input_blob.elemsize == 2u ? permute_cuda_16bit(input_blob, output_blob, axes)
-                                                      : permute_cuda(input_blob, output_blob, order_type);
-            if (ret)
+            const int ret = input_blob.elemsize == 2u ? permute_cuda_16bit(input_blob, output_blob, axes, cmd, opt)
+                                                      : permute_cuda(input_blob, output_blob, order_type, cmd, opt);
+            if (ret != 0)
+            {
+                NCNN_LOGE("  *  CUDA Permute forward failed  %s returned %d", input_blob.elemsize == 2u ? "permute_cuda_16bit" : "permute_cuda", ret);
                 return ret;
+            }
         }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);

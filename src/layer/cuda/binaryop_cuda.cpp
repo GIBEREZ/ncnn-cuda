@@ -136,7 +136,7 @@ namespace ncnn {
         return 0;
     }
 
-    int BinaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int BinaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
@@ -156,7 +156,7 @@ namespace ncnn {
         if (alloc_ret != 0)
             return alloc_ret;
 
-        const int ret = binaryop_cuda(input_blob, b, output, op_type, opt);
+        const int ret = binaryop_cuda(input_blob, b, output, op_type, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BinaryOp forward failed  binaryop_cuda returned %d", ret);
@@ -168,12 +168,12 @@ namespace ncnn {
         return 0;
     }
 
-    int BinaryOp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int BinaryOp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (with_scalar && input_blobs.size() == 1)
         {
             output_blobs.resize(1);
-            return forward(input_blobs[0], output_blobs[0], opt);
+            return forward(input_blobs[0], output_blobs[0], cmd, opt);
         }
 
         NCNN_LOGE("  *  Running CUDA BinaryOp forward  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
@@ -205,7 +205,7 @@ namespace ncnn {
         if (alloc_ret != 0)
             return alloc_ret;
 
-        const int ret = binaryop_cuda(a, other, output, op_type, opt);
+        const int ret = binaryop_cuda(a, other, output, op_type, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BinaryOp forward failed  binaryop_cuda returned %d", ret);
@@ -218,7 +218,7 @@ namespace ncnn {
         return 0;
     }
 
-    int BinaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int BinaryOp_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA BinaryOp inplace  op_type=%d with_scalar=%d b=%.4f", op_type, with_scalar, b);
 
@@ -234,7 +234,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = binaryop_cuda_inplace(input_blob, b, op_type, opt);
+        const int ret = binaryop_cuda_inplace(input_blob, b, op_type, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BinaryOp inplace failed  binaryop_cuda_inplace returned %d", ret);
@@ -246,15 +246,16 @@ namespace ncnn {
         return 0;
     }
 
-    int BinaryOp_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const
+    int BinaryOp_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blobs.size() != 1)
         {
+            NCNN_LOGE("  *  Running CUDA BinaryOp inplace  op_type=%d", op_type);
             NCNN_LOGE("  *  CUDA BinaryOp inplace failed  expected exactly one blob");
             return -100;
         }
 
-        return forward_inplace(input_blobs[0], opt);
+        return forward_inplace(input_blobs[0], cmd, opt);
     }
 
 } // namespace ncnn

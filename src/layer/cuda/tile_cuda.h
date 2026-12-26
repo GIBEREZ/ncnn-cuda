@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c);
+    int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c, CudaCompute& cmd, const Option& opt);
 
     class Tile_cuda : public Tile
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         Tile_cuda();
 
         using Tile::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

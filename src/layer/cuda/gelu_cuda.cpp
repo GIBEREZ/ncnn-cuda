@@ -22,7 +22,7 @@ namespace ncnn {
         return 0;
     }
 
-    int GELU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int GELU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GELU forward  fast_gelu=%d", (int)fast_gelu);
         CudaMat result = output_blob;
@@ -35,10 +35,10 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA GELU forward failed  output allocation failed");
             return -100;
         }
-        int ret = gelu_cuda(input_blob, result, fast_gelu, opt);
-        if (ret)
+        const int ret = gelu_cuda(input_blob, result, fast_gelu, cmd, opt);
+        if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA GELU forward failed  invalid input or kernel submission error (%d)", ret);
+            NCNN_LOGE("  *  CUDA GELU forward failed  gelu_cuda returned %d", ret);
             return ret;
         }
         output_blob = result;
@@ -47,13 +47,13 @@ namespace ncnn {
         return 0;
     }
 
-    int GELU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int GELU_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GELU inplace  fast_gelu=%d", (int)fast_gelu);
-        int ret = gelu_cuda(input_blob, input_blob, fast_gelu, opt);
-        if (ret)
+        const int ret = gelu_cuda(input_blob, input_blob, fast_gelu, cmd, opt);
+        if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA GELU inplace failed  invalid input or kernel submission error (%d)", ret);
+            NCNN_LOGE("  *  CUDA GELU inplace failed  gelu_cuda returned %d", ret);
             return ret;
         }
         NCNN_LOGE("  *  inplace output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.dims);

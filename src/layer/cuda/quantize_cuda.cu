@@ -110,7 +110,7 @@ __global__ static void quantize_storage_kernel(const unsigned short* input, sign
     output[q * output_stride + offset] = quantize_cuda_round(x * (scales ? scales[q] : scale));
 }
 
-static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value, bool bf16)
+static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value, bool bf16, cudaStream_t stream)
 {
     const float* scale_ptr = 0;
     if (scale_data_size > 1)
@@ -147,10 +147,10 @@ static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob,
         signed char* output = static_cast<signed char*>(output_blob.gpu_data);
         const unsigned short* input = static_cast<const unsigned short*>(input_blob.gpu_data);
         if (bf16)
-            quantize_storage_kernel<true><<<blocks_per_grid, threads_per_block>>>(
+            quantize_storage_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, scale_ptr, scale_value, count, channel_size, input_stride, output_stride);
         else
-            quantize_storage_kernel<false><<<blocks_per_grid, threads_per_block>>>(
+            quantize_storage_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, scale_ptr, scale_value, count, channel_size, input_stride, output_stride);
         return quantize_check_launch();
     }
@@ -168,7 +168,7 @@ static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob,
     if (blocks_per_grid > 2147483647LL)
         return -1;
 
-    quantize_channel_kernel<<<(int)blocks_per_grid, threads_per_block>>>(
+    quantize_channel_kernel<<<(int)blocks_per_grid, threads_per_block, 0, stream>>>(
         static_cast<const float*>(input_blob.gpu_data),
         static_cast<signed char*>(output_blob.gpu_data),
         scale_ptr,
@@ -182,8 +182,16 @@ static int quantize_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob,
     return quantize_check_launch();
 }
 
-int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value, bool bf16)
+int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_data, int scale_data_size, float scale_value, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Quantize forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.empty() || output_blob.empty() || input_blob.gpu_data == 0 || output_blob.gpu_data == 0)
         return -100;
     if ((input_blob.elemsize != sizeof(float) && input_blob.elemsize != 2u) || output_blob.elemsize != 1u)
@@ -195,7 +203,7 @@ int quantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat
     if (scale_data_size > 1 && (scale_data.empty() || scale_data.gpu_data == 0))
         return -100;
 
-    return quantize_cuda_launch(input_blob, output_blob, scale_data, scale_data_size, scale_value, bf16);
+    return quantize_cuda_launch(input_blob, output_blob, scale_data, scale_data_size, scale_value, opt.use_bf16_storage, stream);
 }
 
 } // namespace ncnn

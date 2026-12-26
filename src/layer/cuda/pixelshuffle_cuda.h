@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int pixelshuffle_cuda(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor, int mode);
+    int pixelshuffle_cuda(const CudaMat& input_blob, CudaMat& output_blob, int upscale_factor, int mode, CudaCompute& cmd, const Option& opt);
 
     class PixelShuffle_cuda : public PixelShuffle
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         PixelShuffle_cuda();
 
         using PixelShuffle::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

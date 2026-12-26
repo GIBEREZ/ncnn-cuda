@@ -50,30 +50,38 @@ namespace ncnn {
             return ret;
         }
 
-        if (scale_data_size == -233)
-            return 0;
-
-        scale_data_gpu = CudaMat(scale_data);
-        if (scale_data_gpu.empty() || scale_data_gpu.gpu_data == 0)
-        {
-            NCNN_LOGE("  *  CUDA Scale load_model failed to upload scale_data");
-            return -100;
-        }
-
-        if (bias_term)
-        {
-            bias_data_gpu = CudaMat(bias_data);
-            if (bias_data_gpu.empty() || bias_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA Scale load_model failed to upload bias_data");
-                return -100;
-            }
-        }
-
+        scale_data_gpu.release();
+        bias_data_gpu.release();
         return 0;
     }
 
-    int Scale_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Scale_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        if (scale_data_size == -233)
+            return 0;
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(scale_data, scale_data_gpu, opt_upload);
+        if (scale_data_gpu.empty())
+        {
+            NCNN_LOGE("  *  CUDA Scale upload_model failed  scale_data upload failed");
+            return -100;
+        }
+        if (bias_term)
+        {
+            cmd.record_upload(bias_data, bias_data_gpu, opt_upload);
+            if (bias_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Scale upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        return 0;
+    }
+
+    int Scale_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=model", scale_data_size, bias_term);
 
@@ -103,10 +111,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = scale_cuda_inplace(input_blob, scale_data_gpu, bias_term ? bias_data_gpu : CudaMat(), opt);
+        const int ret = scale_cuda_inplace(input_blob, scale_data_gpu, bias_term ? bias_data_gpu : CudaMat(), cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Scale inplace failed  kernel launch failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Scale inplace failed  scale_cuda_inplace returned %d", ret);
             return ret;
         }
 
@@ -116,7 +124,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Scale_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const
+    int Scale_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Scale inplace  scale_data_size=%d bias_term=%d source=input_blob", scale_data_size, bias_term);
 
@@ -149,10 +157,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = scale_cuda_inplace(input_blob, scale_blob, bias_term ? bias_data_gpu : CudaMat(), opt);
+        const int ret = scale_cuda_inplace(input_blob, scale_blob, bias_term ? bias_data_gpu : CudaMat(), cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Scale inplace failed  kernel launch failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Scale inplace failed  scale_cuda_inplace returned %d", ret);
             return ret;
         }
 

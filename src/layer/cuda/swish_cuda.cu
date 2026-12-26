@@ -71,7 +71,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16 = false, bool half_math = false>
-    static int swish_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path)
+    static int swish_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, cudaStream_t stream)
     {
         constexpr int lanes = 16 / sizeof(T);
         const int plane = input_blob.w * input_blob.h * input_blob.d;
@@ -85,10 +85,10 @@ namespace ncnn {
             const int threads_per_block = sizeof(T) == sizeof(float) ? (vectors <= 32 ? 32 : 256) : 128;
             const int blocks_per_grid = (vectors + threads_per_block - 1) / threads_per_block;
             if constexpr (sizeof(T) == sizeof(float))
-                swish_fp32_kernel<<<blocks_per_grid, threads_per_block>>>(
+                swish_fp32_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     static_cast<const float4*>(input_blob.gpu_data), static_cast<float4*>(output_blob.gpu_data), vectors);
             else
-                swish_16_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+                swish_16_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     static_cast<const SwishPack8*>(input_blob.gpu_data), static_cast<SwishPack8*>(output_blob.gpu_data), vectors);
         }
         else
@@ -96,7 +96,7 @@ namespace ncnn {
             // External views may end directly after the last valid element.
             const int threads_per_block = 256;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            swish_view_kernel<T, bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+            swish_view_kernel<T, bf16, half_math><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data), count, plane,
                 input_blob.cstep - plane, output_blob.cstep - plane);
         }
@@ -110,23 +110,31 @@ namespace ncnn {
         return 0;
     }
 
-    int swish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+    int swish_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
     {
         const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Swish %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.empty() || !input_blob.gpu_data || !output_blob.gpu_data)
         {
             NCNN_LOGE("  *  CUDA Swish %s failed  missing input or output device storage", path);
             return -100;
         }
         if (input_blob.elemsize == 4u)
-            return swish_launch<float>(input_blob, output_blob, path);
+            return swish_launch<float>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-            return swish_launch<unsigned short, true>(input_blob, output_blob, path);
+            return swish_launch<unsigned short, true>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && opt.use_fp16_storage)
         {
             if (opt.use_fp16_arithmetic)
-                return swish_launch<unsigned short, false, true>(input_blob, output_blob, path);
-            return swish_launch<unsigned short>(input_blob, output_blob, path);
+                return swish_launch<unsigned short, false, true>(input_blob, output_blob, path, stream);
+            return swish_launch<unsigned short>(input_blob, output_blob, path, stream);
         }
 
         NCNN_LOGE("  *  CUDA Swish %s failed  expected FP32, FP16 or BF16 input with matching storage options", path);

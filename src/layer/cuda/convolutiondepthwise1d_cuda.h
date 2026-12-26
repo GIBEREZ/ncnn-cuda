@@ -25,8 +25,7 @@ namespace ncnn {
         int group,
         int activation_type,
         const Mat& activation_params,
-        CudaMat& output_blob,
-        const Option& opt);
+        CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
 
     class ConvolutionDepthWise1D_cuda : public ConvolutionDepthWise1D
     {
@@ -36,9 +35,12 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using ConvolutionDepthWise1D::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         CudaMat weight_blob;

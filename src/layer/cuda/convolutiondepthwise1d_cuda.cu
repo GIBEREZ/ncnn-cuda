@@ -327,7 +327,7 @@ static int launch_convolutiondepthwise1d(
     int activation_type,
     const Mat& activation_params,
     CudaMat& output_blob,
-    CudaAllocator* allocator)
+    CudaAllocator* allocator, cudaStream_t stream)
 {
     if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
         return -100;
@@ -408,7 +408,7 @@ static int launch_convolutiondepthwise1d(
         auto kernel = stride_w == 2 ? convolutiondepthwise1d_columns_kernel<3, 2, T, W>
                       : kernel_w == 3 ? convolutiondepthwise1d_columns_kernel<3, 1, T, W>
                                       : convolutiondepthwise1d_columns_kernel<5, 1, T, W>;
-        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
                                                        inw, pad_value, activation_type, act_param0, act_param1);
     }
     else if (depthwise)
@@ -417,7 +417,7 @@ static int launch_convolutiondepthwise1d(
         auto kernel = kernel_w == 3 ? convolutiondepthwise1d_depthwise_kernel<3, T, W>
                       : kernel_w == 5 ? convolutiondepthwise1d_depthwise_kernel<5, T, W>
                                       : convolutiondepthwise1d_depthwise_kernel<0, T, W>;
-        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
                                                        inw, outw, kernel_w, stride_w, dilation_w, effective_pad_left,
                                                        pad_value, bias_term, activation_type, act_param0, act_param1);
     }
@@ -433,14 +433,14 @@ static int launch_convolutiondepthwise1d(
             kernel = kernel_w == 1 ? convolutiondepthwise1d_group_columns_kernel<1, 2, T, W>
                      : kernel_w == 3 ? convolutiondepthwise1d_group_columns_kernel<3, 2, T, W>
                                      : convolutiondepthwise1d_group_columns_kernel<5, 2, T, W>;
-        kernel<<<blocks_per_grid, threads_per_block>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
                                                        inw, outw, inch_g, outch_g, effective_pad_left, pad_value,
                                                        activation_type, act_param0, act_param1);
     }
     else
     {
         const dim3 blocks_per_grid(x_blocks, num_output);
-        convolutiondepthwise1d_group_kernel<<<blocks_per_grid, threads_per_block>>>(
+        convolutiondepthwise1d_group_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             input_ptr,
             output_ptr,
             weight_ptr,
@@ -480,9 +480,16 @@ int convolutiondepthwise1d_cuda(
     int group,
     int activation_type,
     const Mat& activation_params,
-    CudaMat& output_blob,
-    const Option& opt)
+    CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
     {
         NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  unsupported input storage");
@@ -506,7 +513,7 @@ int convolutiondepthwise1d_cuda(
     }
     return launch(input_blob, weight_blob, bias_blob, num_output, kernel_w, stride_w, dilation_w,
                   pad_left, pad_right, pad_value, bias_term, group, activation_type, activation_params,
-                  output_blob, opt.blob_cudaallocator);
+                  output_blob, opt.blob_cudaallocator, stream);
 }
 
 } // namespace ncnn

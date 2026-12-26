@@ -15,7 +15,7 @@ namespace ncnn {
         support_int8_storage = true;
     }
 
-    int Split_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
+    int Split_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Split forward  outputs=%zu", output_blobs.size());
         if (input_blobs.empty() || input_blobs[0].empty() || !input_blobs[0].gpu_data)

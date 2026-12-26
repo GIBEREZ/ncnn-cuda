@@ -18,7 +18,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int PixelShuffle_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int PixelShuffle_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA PixelShuffle forward  upscale_factor=%d mode=%d", upscale_factor, mode);
 
@@ -78,10 +78,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = pixelshuffle_cuda(input_blob, output_blob, upscale_factor, mode);
+        const int ret = pixelshuffle_cuda(input_blob, output_blob, upscale_factor, mode, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  pixelshuffle_cuda returned %d", ret);
             return ret;
         }
 

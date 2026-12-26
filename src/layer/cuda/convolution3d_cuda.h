@@ -15,7 +15,7 @@ namespace ncnn {
     void* convolution3d_cuda_create_cublas_handle();
     void convolution3d_cuda_destroy_cublas_handle(void* handle);
 
-    int convolution3d_cuda_upload_weights16(const Mat& weights, CudaMat& packed, bool bf16);
+    int convolution3d_cuda_pack_weights(const Mat& weights, Mat& packed, bool bf16);
 
     int convolution3d_cuda(
         const CudaMat& input_blob,
@@ -43,8 +43,9 @@ namespace ncnn {
         int activation_type,
         const Mat& activation_params,
         CudaMat& output_blob,
-        CudaMat& workspace_blob,
         CudaMat& weight_winograd_blob,
+        cudaEvent_t& weight_ready,
+        CudaCompute& cmd,
         const Option& opt);
 
     class Convolution3D_cuda : public Convolution3D
@@ -56,10 +57,11 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
         int create_pipeline(const Option& opt) override;
-        int upload_model(const Option& opt) override;
+        using Convolution3D::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
 
         using Convolution3D::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         enum Storage
@@ -71,15 +73,13 @@ namespace ncnn {
         };
 
         static Storage pipeline_storage(const Option& opt);
-        int prepare_weights(Storage storage) const;
-        int convolution3d_cuda_16bit(const CudaMat& in, CudaMat& out, const Option& opt) const;
+        int convolution3d_cuda_16bit(const CudaMat& in, CudaMat& out, CudaCompute& cmd, const Option& opt) const;
 
-        mutable Storage weight_storage;
-        mutable CudaMat weight_blob;
+        Storage weight_storage;
+        CudaMat weight_blob;
         CudaMat bias_blob;
-        mutable CudaMat columns16;
-        mutable CudaMat workspace_blob;
         mutable CudaMat weight_winograd_blob;
+        mutable cudaEvent_t weight_ready;
         mutable std::mutex submission_mutex;
         void* cublas_handle;
     };

@@ -26,6 +26,8 @@ namespace ncnn {
 
     int ConvolutionDepthWise1D_cuda::load_model(const ModelBin& mb)
     {
+        weight_blob.release();
+        bias_blob.release();
         if (dynamic_weight)
             return 0;
 
@@ -35,31 +37,45 @@ namespace ncnn {
 
         if (weight_data.elemsize != sizeof(float) || (bias_term && bias_data.elemsize != sizeof(float)))
         {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  only FP32 weights are supported");
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D load_model failed  only FP32 weights are supported");
             return -100;
-        }
-
-        weight_blob = CudaMat(weight_data);
-        if (weight_blob.empty())
-        {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  weight upload failed");
-            return -100;
-        }
-
-        if (bias_term)
-        {
-            bias_blob = CudaMat(bias_data);
-            if (bias_blob.empty())
-            {
-                NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  bias upload failed");
-                return -100;
-            }
         }
 
         return 0;
     }
 
-    int ConvolutionDepthWise1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int ConvolutionDepthWise1D_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        if (dynamic_weight)
+            return 0;
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(weight_data, weight_blob, opt_upload);
+        if (weight_blob.empty())
+        {
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D upload_model failed  weight_data upload failed");
+            return -100;
+        }
+        if (bias_term)
+        {
+            cmd.record_upload(bias_data, bias_blob, opt_upload);
+            if (bias_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+        }
+        return 0;
+    }
+
+    int ConvolutionDepthWise1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         if (dynamic_weight)
         {
@@ -86,10 +102,10 @@ namespace ncnn {
             group,
             activation_type,
             activation_params,
-            output_blob, opt);
+            output_blob, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  convolutiondepthwise1d_cuda returned %d", ret);
             return ret;
         }
 
@@ -104,7 +120,7 @@ namespace ncnn {
         return 0;
     }
 
-    int ConvolutionDepthWise1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int ConvolutionDepthWise1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (!dynamic_weight)
         {
@@ -115,7 +131,7 @@ namespace ncnn {
             }
 
             output_blobs.resize(1);
-            return forward(input_blobs[0], output_blobs[0], opt);
+            return forward(input_blobs[0], output_blobs[0], cmd, opt);
         }
 
         NCNN_LOGE(
@@ -183,10 +199,10 @@ namespace ncnn {
             group,
             activation_type,
             activation_params,
-            output_blobs[0], opt);
+            output_blobs[0], cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  dynamic execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA ConvolutionDepthWise1D forward failed  convolutiondepthwise1d_cuda returned %d", ret);
             return ret;
         }
 

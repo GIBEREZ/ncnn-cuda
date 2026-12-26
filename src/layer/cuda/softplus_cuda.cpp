@@ -16,7 +16,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Softplus_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Softplus_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Softplus inplace");
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -25,7 +25,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = softplus_cuda_inplace(input_blob, opt);
+        const int ret = softplus_cuda_inplace(input_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Softplus inplace failed  softplus_cuda_inplace returned %d", ret);

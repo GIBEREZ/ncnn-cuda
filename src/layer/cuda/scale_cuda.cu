@@ -121,7 +121,7 @@ static bool scale_aligned(const CudaMat& blob, size_t alignment)
 }
 
 template<int Width, bool HasBias, typename T, typename S>
-static int scale_launch_segments(T* data, const S* scale, const float* bias, int segments, int size, size_t stride)
+static int scale_launch_segments(T* data, const S* scale, const float* bias, int segments, int size, size_t stride, cudaStream_t stream)
 {
     const int vectors = 1 + (size - 1) / Width;
     // Let short rows share a block. The grid-stride loop handles >65535 groups.
@@ -132,13 +132,13 @@ static int scale_launch_segments(T* data, const S* scale, const float* bias, int
     const dim3 threads_per_block(lanes, 128 / lanes);
     const unsigned int groups = 1 + (segments - 1) / threads_per_block.y;
     const dim3 blocks_per_grid(1 + (vectors - 1) / lanes, groups < 65535 ? groups : 65535);
-    scale_inplace_segments_kernel<Width, HasBias><<<blocks_per_grid, threads_per_block>>>(
+    scale_inplace_segments_kernel<Width, HasBias><<<blocks_per_grid, threads_per_block, 0, stream>>>(
         data, scale, bias, segments, size, stride);
     return scale_check_launch();
 }
 
 template<bool HasBias, typename T, typename S>
-static int scale_launch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments)
+static int scale_launch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments, cudaStream_t stream)
 {
     T* data = static_cast<T*>(input.gpu_data);
     const S* scale = static_cast<const S*>(scales.gpu_data);
@@ -150,9 +150,9 @@ static int scale_launch(CudaMat& input, const CudaMat& scales, const CudaMat& bi
                              && (!HasBias || scale_aligned(biases, 4 * sizeof(float)));
         const int blocks_per_grid = 1 + (segments - 1) / (threads_per_block * (aligned ? 4 : 1));
         if (aligned)
-            scale_inplace_elements_kernel<4, HasBias><<<blocks_per_grid, threads_per_block>>>(data, scale, bias, segments);
+            scale_inplace_elements_kernel<4, HasBias><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, scale, bias, segments);
         else
-            scale_inplace_elements_kernel<1, HasBias><<<blocks_per_grid, threads_per_block>>>(data, scale, bias, segments);
+            scale_inplace_elements_kernel<1, HasBias><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, scale, bias, segments);
         return scale_check_launch();
     }
 
@@ -164,27 +164,35 @@ static int scale_launch(CudaMat& input, const CudaMat& scales, const CudaMat& bi
     if constexpr (sizeof(T) == 2)
     {
         if (size >= 512 && (aligned_channels || (stride % 8 == 0 && scale_aligned(input, 16))))
-            return scale_launch_segments<8, HasBias>(data, scale, bias, segments, size, stride);
+            return scale_launch_segments<8, HasBias>(data, scale, bias, segments, size, stride, stream);
     }
     if (size >= 4 && (aligned_channels || (stride % 4 == 0 && scale_aligned(input, 4 * sizeof(T)))))
-        return scale_launch_segments<4, HasBias>(data, scale, bias, segments, size, stride);
-    return scale_launch_segments<1, HasBias>(data, scale, bias, segments, size, stride);
+        return scale_launch_segments<4, HasBias>(data, scale, bias, segments, size, stride, stream);
+    return scale_launch_segments<1, HasBias>(data, scale, bias, segments, size, stride, stream);
 }
 
 template<typename T>
-static int scale_dispatch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments, bool has_bias)
+static int scale_dispatch(CudaMat& input, const CudaMat& scales, const CudaMat& biases, int segments, bool has_bias, cudaStream_t stream)
 {
     if (scales.elemsize == sizeof(float))
-        return has_bias ? scale_launch<true, T, float>(input, scales, biases, segments)
-                        : scale_launch<false, T, float>(input, scales, biases, segments);
-    return has_bias ? scale_launch<true, T, T>(input, scales, biases, segments)
-                    : scale_launch<false, T, T>(input, scales, biases, segments);
+        return has_bias ? scale_launch<true, T, float>(input, scales, biases, segments, stream)
+                        : scale_launch<false, T, float>(input, scales, biases, segments, stream);
+    return has_bias ? scale_launch<true, T, T>(input, scales, biases, segments, stream)
+                    : scale_launch<false, T, T>(input, scales, biases, segments, stream);
 }
 
 } // namespace
 
-int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, const Option& opt)
+int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Scale inplace failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.empty() || input_blob.gpu_data == 0 || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         return -100;
     if (input_blob.dims < 1 || input_blob.dims > 4)
@@ -211,10 +219,10 @@ int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const Cud
     }
 
     if (input_blob.elemsize == sizeof(float))
-        return scale_dispatch<float>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
+        return scale_dispatch<float>(input_blob, scale_data, bias_data, required_scale_count, has_bias, stream);
     if (opt.use_bf16_storage)
-        return scale_dispatch<ScaleStorage16<true>>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
-    return scale_dispatch<ScaleStorage16<false>>(input_blob, scale_data, bias_data, required_scale_count, has_bias);
+        return scale_dispatch<ScaleStorage16<true>>(input_blob, scale_data, bias_data, required_scale_count, has_bias, stream);
+    return scale_dispatch<ScaleStorage16<false>>(input_blob, scale_data, bias_data, required_scale_count, has_bias, stream);
 }
 
 } // namespace ncnn

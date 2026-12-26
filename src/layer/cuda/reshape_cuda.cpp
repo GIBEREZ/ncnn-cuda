@@ -37,10 +37,10 @@ namespace ncnn {
         return Mat();
     }
 
-    int Reshape_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Reshape_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Reshape forward  w=%d h=%d d=%d c=%d expr=%s", w, h, d, c, shape_expr.c_str());
-        const int ret = forward_impl(&input_blob, 1, output_blob, opt);
+        const int ret = forward_impl(&input_blob, 1, output_blob, cmd, opt);
         if (ret != 0)
             return ret;
 
@@ -49,7 +49,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Reshape_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Reshape_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Reshape forward  w=%d h=%d d=%d c=%d expr=%s", w, h, d, c, shape_expr.c_str());
         if (input_blobs.empty() || output_blobs.empty())
@@ -59,7 +59,7 @@ namespace ncnn {
         }
 
         CudaMat& output_blob = output_blobs[0];
-        const int ret = forward_impl(&input_blobs[0], input_blobs.size(), output_blob, opt);
+        const int ret = forward_impl(&input_blobs[0], input_blobs.size(), output_blob, cmd, opt);
         if (ret != 0)
             return ret;
 
@@ -68,7 +68,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Reshape_cuda::forward_impl(const CudaMat* input_blobs, size_t input_count, CudaMat& output_blob, const Option& opt) const
+    int Reshape_cuda::forward_impl(const CudaMat* input_blobs, size_t input_count, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         const CudaMat& input_blob = input_blobs[0];
         if (input_blob.empty() || !input_blob.gpu_data || !input_blob.elemsize)
@@ -275,7 +275,7 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = reshape_cuda(input_blob, output_blob, rank, outw, outh, outd, outc, opt);
+        const int ret = reshape_cuda(input_blob, output_blob, rank, outw, outh, outd, outc, cmd, opt);
         if (ret != 0)
             return ret;
         if (output_blob.empty() || !output_blob.gpu_data)
@@ -287,7 +287,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Reshape_cuda::reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, const Option& opt) const
+    int Reshape_cuda::reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, int rank, int outw, int outh, int outd, int outc, CudaCompute& cmd, const Option& opt) const
     {
         const size_t elemsize = input_blob.elemsize;
         const size_t in_plane = (size_t)input_blob.w * input_blob.h * input_blob.d;
@@ -348,7 +348,7 @@ namespace ncnn {
             }
         }
 
-        const int ret = ncnn::reshape_cuda(input_blob, output);
+        const int ret = ncnn::reshape_cuda(input_blob, output, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Reshape forward failed  reshape_cuda returned %d", ret);

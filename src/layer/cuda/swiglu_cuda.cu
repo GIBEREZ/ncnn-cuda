@@ -74,7 +74,7 @@ static __global__ void swiglu_channel_kernel(const T* gate, const T* up, T* outp
 
 template<typename T, bool bf16>
 static int swiglu_launch(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, int channel_size,
-                         float sigmoid_scale, float up_offset, float limit)
+                         float sigmoid_scale, float up_offset, float limit, cudaStream_t stream)
 {
     // Only full tensors with matching layouts can safely include the alignment gaps.
     const size_t stride = alignSize((size_t)channel_size * sizeof(T), 16) / sizeof(T);
@@ -90,16 +90,16 @@ static int swiglu_launch(const CudaMat& gate, const CudaMat& up, CudaMat& output
         const int threads_per_block = count < 16384 ? 64 : 128;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
         if (sigmoid_scale == 1.f && up_offset == 0.f && limit <= 0.f)
-            swiglu_contiguous_kernel<bf16, true><<<blocks_per_grid, threads_per_block>>>(g, u, dst, count, sigmoid_scale, up_offset, limit);
+            swiglu_contiguous_kernel<bf16, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(g, u, dst, count, sigmoid_scale, up_offset, limit);
         else
-            swiglu_contiguous_kernel<bf16, false><<<blocks_per_grid, threads_per_block>>>(g, u, dst, count, sigmoid_scale, up_offset, limit);
+            swiglu_contiguous_kernel<bf16, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(g, u, dst, count, sigmoid_scale, up_offset, limit);
     }
     else
     {
         // External buffers and subviews need only scalar alignment and may end at the last valid element.
         const int threads_per_block = 128;
         const dim3 blocks_per_grid(1 + (channel_size - 1) / threads_per_block, gate.c < 65535 ? gate.c : 65535);
-        swiglu_channel_kernel<bf16><<<blocks_per_grid, threads_per_block>>>(
+        swiglu_channel_kernel<bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(gate.gpu_data), static_cast<const T*>(up.gpu_data), static_cast<T*>(output_blob.gpu_data),
             channel_size, gate.c, gate.cstep, up.cstep, output_blob.cstep, sigmoid_scale, up_offset, limit);
     }
@@ -114,8 +114,16 @@ static int swiglu_launch(const CudaMat& gate, const CudaMat& up, CudaMat& output
     return 0;
 }
 
-int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit, const Option& opt)
+int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, float sigmoid_scale, float up_offset, float activation_limit, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA SwiGLU forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     const int channel_size = gate.w * gate.h * gate.d;
     if (channel_size <= 0 || gate.c <= 0 || gate.cstep < (size_t)channel_size
         || up.cstep < (size_t)channel_size || output_blob.cstep < (size_t)channel_size)
@@ -125,10 +133,10 @@ int swiglu_cuda(const CudaMat& gate, const CudaMat& up, CudaMat& output_blob, fl
     }
 
     if (gate.elemsize == 4u)
-        return swiglu_launch<float, false>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit);
+        return swiglu_launch<float, false>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit, stream);
     if (opt.use_bf16_storage)
-        return swiglu_launch<unsigned short, true>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit);
-    return swiglu_launch<unsigned short, false>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit);
+        return swiglu_launch<unsigned short, true>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit, stream);
+    return swiglu_launch<unsigned short, false>(gate, up, output_blob, channel_size, sigmoid_scale, up_offset, activation_limit, stream);
 }
 
 } // namespace ncnn

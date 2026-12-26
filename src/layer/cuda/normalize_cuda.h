@@ -17,17 +17,19 @@ namespace ncnn {
 
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Normalize::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
 
     private:
-        int normalize_cuda_inplace(CudaMat& input_blob, const Option& opt) const;
+        int normalize_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const;
 
         template<class T>
-        int normalize_cuda_launch(CudaMat& input_blob) const;
+        int normalize_cuda_launch(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const;
 
         CudaMat scale_data_cuda;
-        mutable CudaMat coeff_cuda;
     };
 
 } // namespace ncnn

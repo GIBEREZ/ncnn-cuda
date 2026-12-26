@@ -18,18 +18,18 @@ namespace ncnn {
         return 0;
     }
 
-    static int requantize_cuda_create_output(const CudaMat& input_blob, CudaMat& output_blob)
+    static int requantize_cuda_create_output(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
     {
-        if (output_blob.empty())
+        if (output_blob.empty() || output_blob.allocator != opt.blob_cudaallocator)
         {
             if (input_blob.dims == 1)
-                output_blob.create(input_blob.w, (size_t)1u);
+                output_blob.create(input_blob.w, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 2)
-                output_blob.create(input_blob.w, input_blob.h, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 3)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.c, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, input_blob.c, (size_t)1u, opt.blob_cudaallocator);
             if (input_blob.dims == 4)
-                output_blob.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, (size_t)1u);
+                output_blob.create(input_blob.w, input_blob.h, input_blob.d, input_blob.c, (size_t)1u, opt.blob_cudaallocator);
         }
 
         if (output_blob.empty() || output_blob.gpu_data == 0)
@@ -72,40 +72,48 @@ namespace ncnn {
         activation_param0 = activation_params.w > 0 ? activation_params[0] : 0.f;
         activation_param1 = activation_params.w > 1 ? activation_params[1] : 0.f;
 
-        if (scale_in_data_size > 1)
-        {
-            scale_in_data_gpu = CudaMat(scale_in_data);
-            if (scale_in_data_gpu.empty() || scale_in_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA Requantize load_model failed to allocate scale_in_data");
-                return -100;
-            }
-        }
-
-        if (scale_out_data_size > 1)
-        {
-            scale_out_data_gpu = CudaMat(scale_out_data);
-            if (scale_out_data_gpu.empty() || scale_out_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA Requantize load_model failed to allocate scale_out_data");
-                return -100;
-            }
-        }
-
-        if (bias_data_size > 1)
-        {
-            bias_data_gpu = CudaMat(bias_data);
-            if (bias_data_gpu.empty() || bias_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA Requantize load_model failed to allocate bias_data");
-                return -100;
-            }
-        }
-
+        scale_in_data_gpu.release();
+        scale_out_data_gpu.release();
+        bias_data_gpu.release();
         return 0;
     }
 
-    int Requantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& /*opt*/) const
+    int Requantize_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        if (scale_in_data_size > 1)
+        {
+            cmd.record_upload(scale_in_data, scale_in_data_gpu, opt_upload);
+            if (scale_in_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Requantize upload_model failed  scale_in_data upload failed");
+                return -100;
+            }
+        }
+        if (scale_out_data_size > 1)
+        {
+            cmd.record_upload(scale_out_data, scale_out_data_gpu, opt_upload);
+            if (scale_out_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Requantize upload_model failed  scale_out_data upload failed");
+                return -100;
+            }
+        }
+        if (bias_data_size > 1)
+        {
+            cmd.record_upload(bias_data, bias_data_gpu, opt_upload);
+            if (bias_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Requantize upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        return 0;
+    }
+
+    int Requantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Requantize forward  scale_in_data_size=%d scale_out_data_size=%d bias_data_size=%d activation_type=%d",
                   scale_in_data_size, scale_out_data_size, bias_data_size, activation_type);
@@ -154,7 +162,7 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = requantize_cuda_create_output(input_blob, output_blob);
+        int ret = requantize_cuda_create_output(input_blob, output_blob, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Requantize forward failed  could not create or validate output_blob");
@@ -186,10 +194,10 @@ namespace ncnn {
                               scale_in_data_size, scale_out_data_size, bias_data_size,
                               scale_in_value, scale_out_value, bias_value,
                               activation_type, activation_param0, activation_param1,
-                              segment_count, segment_size, input_stride, output_stride);
+                              segment_count, segment_size, input_stride, output_stride, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Requantize forward failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA Requantize forward failed  requantize_cuda returned %d", ret);
             return ret;
         }
 

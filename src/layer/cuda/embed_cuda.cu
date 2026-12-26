@@ -29,8 +29,16 @@ namespace ncnn {
     }
 
     int embed_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weights,
-                   const CudaMat& bias, int input_dim, float weight_scale)
+                   const CudaMat& bias, int input_dim, float weight_scale, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Embed forward failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
         const int count = output_blob.w * output_blob.h;
         const int threads_per_block = 256;
         const int blocks_per_grid = (count - 1) / threads_per_block + 1;
@@ -39,13 +47,19 @@ namespace ncnn {
         const float* offsets = static_cast<const float*>(bias.gpu_data);
 #if NCNN_INT8
         if (weights.elemsize == 1u)
-            embed_kernel<<<blocks_per_grid, threads_per_block>>>(indices, output, static_cast<const signed char*>(weights.gpu_data),
+            embed_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(indices, output, static_cast<const signed char*>(weights.gpu_data),
                                                                   offsets, input_dim, output_blob.w, count, weight_scale);
         else
 #endif
-            embed_kernel<<<blocks_per_grid, threads_per_block>>>(indices, output, static_cast<const float*>(weights.gpu_data),
+            embed_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(indices, output, static_cast<const float*>(weights.gpu_data),
                                                                   offsets, input_dim, output_blob.w, count, weight_scale);
-        return (int)cudaGetLastError();
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Embed forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
     }
 
 } // namespace ncnn

@@ -35,20 +35,28 @@ namespace ncnn {
             data[offset] = y;
     }
 
-    int softplus_cuda_inplace(CudaMat& input_blob, const Option& opt)
+    int softplus_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Softplus inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         const int channel_size = input_blob.w * input_blob.h * input_blob.d;
         const int count = channel_size * input_blob.c;
         const int threads_per_block = 256;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
         if (input_blob.elemsize == sizeof(float))
-            softplus_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<float*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
+            softplus_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<float*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
         else if (input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
         {
             if (opt.use_bf16_storage)
-                softplus_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<unsigned short*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
+                softplus_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<unsigned short*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
             else
-                softplus_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<__half*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
+                softplus_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<__half*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
         }
         else
         {

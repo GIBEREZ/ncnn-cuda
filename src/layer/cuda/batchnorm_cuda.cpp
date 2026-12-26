@@ -26,24 +26,30 @@ namespace ncnn {
             return ret;
         }
 
-        a_data_gpu = CudaMat(a_data);
-        if (a_data_gpu.empty() || !a_data_gpu.gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA BatchNorm load_model failed  a_data upload failed");
-            return -100;
-        }
-
-        b_data_gpu = CudaMat(b_data);
-        if (b_data_gpu.empty() || !b_data_gpu.gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA BatchNorm load_model failed  b_data upload failed");
-            return -100;
-        }
-
         return 0;
     }
 
-    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int BatchNorm_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(a_data, a_data_gpu, opt_upload);
+        if (a_data_gpu.empty())
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm upload_model failed  a_data upload failed");
+            return -100;
+        }
+        cmd.record_upload(b_data, b_data_gpu, opt_upload);
+        if (b_data_gpu.empty())
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm upload_model failed  b_data upload failed");
+            return -100;
+        }
+        return 0;
+    }
+
+    int BatchNorm_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA BatchNorm inplace  channels=%d eps=%g", channels, eps);
         if (input_blob.empty() || !input_blob.gpu_data || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
@@ -66,7 +72,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = batchnorm_cuda_inplace(input_blob, a_data_gpu, b_data_gpu, opt);
+        const int ret = batchnorm_cuda_inplace(input_blob, a_data_gpu, b_data_gpu, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BatchNorm inplace failed  batchnorm_cuda_inplace returned %d", ret);

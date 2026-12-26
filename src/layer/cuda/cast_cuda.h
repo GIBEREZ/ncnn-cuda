@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int cast_cuda(const CudaMat& input_blob, CudaMat& output_blob, int type_from, int type_to);
+    int cast_cuda(const CudaMat& input_blob, CudaMat& output_blob, int type_from, int type_to, CudaCompute& cmd, const Option& opt);
 
     class Cast_cuda : public Layer
     {
@@ -19,7 +19,7 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
     public:
         // CUDA element type

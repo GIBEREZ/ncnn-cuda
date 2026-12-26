@@ -148,32 +148,32 @@ static __global__ void rmsnorm_vec4_kernel(float* data, size_t cstep, int group_
 
 template<int block_size>
 static void rmsnorm_launch(float* data, size_t cstep, int groups, int group_size, int groups_per_channel,
-                           float eps, const float* gamma)
+                           float eps, const float* gamma, cudaStream_t stream)
 {
     if (group_size % 4 == 0)
-        rmsnorm_vec4_kernel<block_size><<<groups, block_size>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_vec4_kernel<block_size><<<groups, block_size, 0, stream>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
     else
-        rmsnorm_kernel<block_size><<<groups, block_size>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_kernel<block_size><<<groups, block_size, 0, stream>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
 }
 
 // FP16 arithmetic is a permission. Statistics and affine stay in FP32 for both settings.
 template<int block_size, typename T>
 static void rmsnorm_launch(T* data, size_t cstep, int groups, int group_size, int groups_per_channel,
-                           float eps, const float* gamma)
+                           float eps, const float* gamma, cudaStream_t stream)
 {
-    rmsnorm_kernel<block_size><<<groups, block_size>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
+    rmsnorm_kernel<block_size><<<groups, block_size, 0, stream>>>(data, cstep, group_size, groups_per_channel, eps, gamma);
 }
 
 template<typename T>
 static void rmsnorm_dispatch(T* data, size_t cstep, int groups, int group_size, int groups_per_channel,
-                             float eps, const float* gamma)
+                             float eps, const float* gamma, cudaStream_t stream)
 {
     if (group_size <= 32)
-        rmsnorm_launch<32>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_launch<32>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, stream);
     else if (group_size <= 128)
-        rmsnorm_launch<128>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_launch<128>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, stream);
     else
-        rmsnorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, stream);
 }
 
 template<typename T, int pack>
@@ -270,7 +270,7 @@ static __global__ void rmsnorm_inplace_cached_kernel(T* data, int groups, int wi
 }
 
 template<typename T>
-static void rmsnorm_dispatch16(const CudaMat& input_blob, int groups, int width, int groups_per_channel, float eps, const float* gamma)
+static void rmsnorm_dispatch16(const CudaMat& input_blob, int groups, int width, int groups_per_channel, float eps, const float* gamma, cudaStream_t stream)
 {
     T* data = static_cast<T*>(input_blob.gpu_data);
     // A dense sequence of complete vectors needs no per-row channel division.
@@ -282,22 +282,22 @@ static void rmsnorm_dispatch16(const CudaMat& input_blob, int groups, int width,
         const dim3 threads_per_block(32, 4);
         const int blocks_per_grid = (groups - 1) / 4 + 1;
         if (width == 64)
-            rmsnorm_inplace_cached_kernel<T, 2, 1><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+            rmsnorm_inplace_cached_kernel<T, 2, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, groups, width, eps, gamma);
         else
-            rmsnorm_inplace_cached_kernel<T, 4, 1><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+            rmsnorm_inplace_cached_kernel<T, 4, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, groups, width, eps, gamma);
     }
     else if (dense && aligned && groups >= 128 && width % 256 == 0 && width <= 16 * 256)
     {
         const int threads_per_block = 128;
         const int blocks_per_grid = groups;
         if (width <= 8 * 256)
-            rmsnorm_inplace_cached_kernel<T, 2, 8><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+            rmsnorm_inplace_cached_kernel<T, 2, 8><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, groups, width, eps, gamma);
         else
-            rmsnorm_inplace_cached_kernel<T, 2, 16><<<blocks_per_grid, threads_per_block>>>(data, groups, width, eps, gamma);
+            rmsnorm_inplace_cached_kernel<T, 2, 16><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, groups, width, eps, gamma);
     }
     else
     {
-        rmsnorm_dispatch(data, input_blob.cstep, groups, width, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch(data, input_blob.cstep, groups, width, groups_per_channel, eps, gamma, stream);
     }
 }
 
@@ -418,7 +418,7 @@ static __global__ void rmsnorm_adaln_kernel(const T* input, const T* residual, c
 
 template<typename T, int pack>
 static void launch_adaln(const CudaMat& input, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
-                         const CudaMat& bias, int branch, CudaMat& output, float eps, const float* gamma)
+                         const CudaMat& bias, int branch, CudaMat& output, float eps, const float* gamma, cudaStream_t stream)
 {
     const T* x = static_cast<const T*>(input.gpu_data);
     const T* weights = static_cast<const T*>(selector.gpu_data);
@@ -428,16 +428,24 @@ static void launch_adaln(const CudaMat& input, const CudaMat* residual, const Cu
     const int blocks_per_grid = input.h;
     const int threads_per_block = 256;
     if (residual)
-        rmsnorm_adaln_kernel<T, pack, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        rmsnorm_adaln_kernel<T, pack, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             x, static_cast<const T*>(residual->gpu_data), weights, params, add, y, input.w, selector.w, eps, gamma);
     else
-        rmsnorm_adaln_kernel<T, pack, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        rmsnorm_adaln_kernel<T, pack, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             x, 0, weights, params, add, y, input.w, selector.w, eps, gamma);
 }
 
 int RMSNorm_cuda::rmsnorm_adaln_cuda(const CudaMat& input_blob, const CudaMat* residual, const CudaMat& selector, const CudaMat& table,
-                                     const CudaMat& bias, int branch, CudaMat& output_blob, const Option& opt) const
+                                     const CudaMat& bias, int branch, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA RMSNorm forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
     // The tiled executor can pass non-owning views with an offset.
     const auto aligned = [](const CudaMat& x) { return x.refcount || (uintptr_t)x.gpu_data % 8 == 0; };
@@ -445,16 +453,16 @@ int RMSNorm_cuda::rmsnorm_adaln_cuda(const CudaMat& input_blob, const CudaMat* r
     if (opt.use_bf16_storage)
     {
         if (vectorized)
-            launch_adaln<RMSNormBFloat16, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+            launch_adaln<RMSNormBFloat16, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma, stream);
         else
-            launch_adaln<RMSNormBFloat16, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+            launch_adaln<RMSNormBFloat16, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma, stream);
     }
     else
     {
         if (vectorized)
-            launch_adaln<__half, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+            launch_adaln<__half, 4>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma, stream);
         else
-            launch_adaln<__half, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma);
+            launch_adaln<__half, 1>(input_blob, residual, selector, table, bias, branch, output_blob, eps, gamma, stream);
     }
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)
@@ -462,8 +470,29 @@ int RMSNorm_cuda::rmsnorm_adaln_cuda(const CudaMat& input_blob, const CudaMat* r
     return 0;
 }
 
-int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
+int RMSNorm_cuda::rmsnorm_cuda(const CudaMat& source, CudaMat& input_blob, const char* path, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA RMSNorm %s failed  get_stream returned %d", path, stream_ret);
+        return stream_ret;
+    }
+
+    if (&source != &input_blob)
+    {
+        const size_t channel_bytes = (size_t)source.w * source.h * source.d * source.elemsize;
+        const cudaError_t copy_err = cudaMemcpy2DAsync(input_blob.gpu_data, input_blob.cstep * input_blob.elemsize,
+                                                       source.gpu_data, source.cstep * source.elemsize,
+                                                       channel_bytes, source.c, cudaMemcpyDeviceToDevice, stream);
+        if (copy_err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA RMSNorm forward failed  input copy failed  %s", cudaGetErrorString(copy_err));
+            return -1;
+        }
+    }
+
     if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return rmsnorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (affine && !gamma_data_cuda.gpu_data)
@@ -531,11 +560,11 @@ int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, c
     const float* gamma = affine ? static_cast<const float*>(gamma_data_cuda.gpu_data) : 0;
 
     if (input_blob.elemsize == 4u)
-        rmsnorm_dispatch(static_cast<float*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch(static_cast<float*>(input_blob.gpu_data), input_blob.cstep, groups, group_size, groups_per_channel, eps, gamma, stream);
     else if (opt.use_bf16_storage)
-        rmsnorm_dispatch16<RMSNormBFloat16>(input_blob, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch16<RMSNormBFloat16>(input_blob, groups, group_size, groups_per_channel, eps, gamma, stream);
     else
-        rmsnorm_dispatch16<__half>(input_blob, groups, group_size, groups_per_channel, eps, gamma);
+        rmsnorm_dispatch16<__half>(input_blob, groups, group_size, groups_per_channel, eps, gamma, stream);
 
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)
@@ -544,4 +573,5 @@ int RMSNorm_cuda::rmsnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, c
 }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

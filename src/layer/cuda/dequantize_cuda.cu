@@ -106,7 +106,7 @@ __global__ void dequantize_dims2_kernel(const int* input, float* output, const f
 }
 
 template<int SCALE_MODE, int BIAS_MODE>
-static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, float scale_value, const CudaMat& bias_blob, float bias_value, int inner_size, int rows)
+static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, float scale_value, const CudaMat& bias_blob, float bias_value, int inner_size, int rows, cudaStream_t stream)
 {
     const float* scale_data = SCALE_MODE == 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
     const float* bias_data = BIAS_MODE == 2 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
@@ -114,7 +114,7 @@ static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& outp
     const int threads_per_block = 256;
     const int total_count = inner_size * rows;
     const int blocks_per_grid = (total_count + threads_per_block - 1) / threads_per_block;
-    dequantize_dims2_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
+    dequantize_dims2_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block, 0, stream>>>(
         static_cast<const int*>(input_blob.gpu_data),
         static_cast<float*>(output_blob.gpu_data),
         scale_data, bias_data, scale_value, bias_value,
@@ -131,7 +131,7 @@ static int launch_dequantize_cuda_dims2(const CudaMat& input_blob, CudaMat& outp
 }
 
 template<int SCALE_MODE, int BIAS_MODE>
-static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, float scale_value, const CudaMat& bias_blob, float bias_value, int inner_size, int channels, int in_cstep, int out_cstep)
+static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, float scale_value, const CudaMat& bias_blob, float bias_value, int inner_size, int channels, int in_cstep, int out_cstep, cudaStream_t stream)
 {
     const float* scale_data = SCALE_MODE == 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
     const float* bias_data = BIAS_MODE == 2 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
@@ -142,7 +142,7 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
         const int vec_count = (inner_size + 3) / 4;
         const int total_count = vec_count * channels;
         const int blocks_per_grid = (total_count + threads_per_block - 1) / threads_per_block;
-        dequantize_linear_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
+        dequantize_linear_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -155,7 +155,7 @@ static int launch_dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blo
         const int block_count_y = std::min(channels, 65535);
         const int block_count_z = (channels + block_count_y - 1) / block_count_y;
         const dim3 blocks_per_grid(block_count_x, block_count_y, block_count_z);
-        dequantize_channel_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block>>>(
+        dequantize_channel_kernel<SCALE_MODE, BIAS_MODE><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const int*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             scale_data, bias_data, scale_value, bias_value,
@@ -187,8 +187,16 @@ __global__ static void dequantize_storage_kernel(const int* input, unsigned shor
                                           : __half_as_ushort(__float2half_rn(value));
 }
 
-int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value, bool bf16)
+int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& scale_blob, int scale_data_size, float scale_value, const CudaMat& bias_blob, int bias_data_size, float bias_value, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Dequantize forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     const int dims = input_blob.dims;
     if (dims < 1 || dims > 4)
     {
@@ -241,11 +249,11 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
         const float* scales = scale_data_size > 1 ? static_cast<const float*>(scale_blob.gpu_data) : nullptr;
         const float* offsets = bias_data_size > 1 ? static_cast<const float*>(bias_blob.gpu_data) : nullptr;
         unsigned short* output = static_cast<unsigned short*>(output_blob.gpu_data);
-        if (bf16)
-            dequantize_storage_kernel<true><<<blocks_per_grid, threads_per_block>>>(
+        if (opt.use_bf16_storage)
+            dequantize_storage_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, scales, offsets, scale_value, bias_value, count, inner_size, in_cstep, out_cstep);
         else
-            dequantize_storage_kernel<false><<<blocks_per_grid, threads_per_block>>>(
+            dequantize_storage_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, scales, offsets, scale_value, bias_value, count, inner_size, in_cstep, out_cstep);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -262,33 +270,33 @@ int dequantize_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaM
         if (scale_data_size == 1)
         {
             if (bias_data_size == 0)
-                return launch_dequantize_cuda_dims2<0, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
+                return launch_dequantize_cuda_dims2<0, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
             if (bias_data_size == 1)
-                return launch_dequantize_cuda_dims2<0, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
-            return launch_dequantize_cuda_dims2<0, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
+                return launch_dequantize_cuda_dims2<0, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
+            return launch_dequantize_cuda_dims2<0, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
         }
 
         if (bias_data_size == 0)
-            return launch_dequantize_cuda_dims2<1, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
+            return launch_dequantize_cuda_dims2<1, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
         if (bias_data_size == 1)
-            return launch_dequantize_cuda_dims2<1, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
-        return launch_dequantize_cuda_dims2<1, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows);
+            return launch_dequantize_cuda_dims2<1, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
+        return launch_dequantize_cuda_dims2<1, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, rows, stream);
     }
 
     if (scale_data_size == 1)
     {
         if (bias_data_size == 0)
-            return launch_dequantize_cuda<0, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
+            return launch_dequantize_cuda<0, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
         if (bias_data_size == 1)
-            return launch_dequantize_cuda<0, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
-        return launch_dequantize_cuda<0, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
+            return launch_dequantize_cuda<0, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
+        return launch_dequantize_cuda<0, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
     }
 
     if (bias_data_size == 0)
-        return launch_dequantize_cuda<1, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
+        return launch_dequantize_cuda<1, 0>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
     if (bias_data_size == 1)
-        return launch_dequantize_cuda<1, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
-    return launch_dequantize_cuda<1, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep);
+        return launch_dequantize_cuda<1, 1>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
+    return launch_dequantize_cuda<1, 2>(input_blob, output_blob, scale_blob, scale_value, bias_blob, bias_value, inner_size, channels, in_cstep, out_cstep, stream);
 }
 
 } // namespace ncnn

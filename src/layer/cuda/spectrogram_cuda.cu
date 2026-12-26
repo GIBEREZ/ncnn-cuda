@@ -4,6 +4,7 @@
 #include "spectrogram_cuda.h"
 
 #if NCNN_CUDA
+
 #include <cuda_fp16.h>
 
 namespace ncnn {
@@ -152,7 +153,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static void spectrogram_launch(const CudaMat& input_blob, CudaMat& output_blob, const SpectrogramPlan& p, bool radix2)
+    static void spectrogram_launch(const CudaMat& input_blob, CudaMat& output_blob, const SpectrogramPlan& p, bool radix2, cudaStream_t stream)
     {
         const T* input = static_cast<const T*>(input_blob.gpu_data);
         T* output = static_cast<T*>(output_blob.gpu_data);
@@ -161,18 +162,26 @@ namespace ncnn {
         if (radix2)
         {
             const int blocks_per_grid = p.frames;
-            spectrogram_kernel<<<blocks_per_grid, threads_per_block, p.n_fft * sizeof(float2), cudaStreamLegacy>>>(input, output, p);
+            spectrogram_kernel<<<blocks_per_grid, threads_per_block, p.n_fft * sizeof(float2), stream>>>(input, output, p);
         }
         else
         {
             const int blocks_per_grid = p.frames * ((count + threads_per_block - 1) / threads_per_block);
-            spectrogram_dft_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, output, p);
+            spectrogram_dft_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, p);
         }
     }
 
     int spectrogram_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Spectrogram& params,
-                         const CudaMat& window, const CudaMat& roots, bool bf16)
+                         const CudaMat& window, const CudaMat& roots, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Spectrogram forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         SpectrogramPlan p;
         p.samples = input_blob.w;
         p.n_fft = params.n_fft;
@@ -189,11 +198,11 @@ namespace ncnn {
         const bool radix2 = roots.h == p.n_fft / 2;
 
         if (input_blob.elemsize == 4u)
-            spectrogram_launch<float>(input_blob, output_blob, p, radix2);
-        else if (bf16)
-            spectrogram_launch<SpectrogramBF16>(input_blob, output_blob, p, radix2);
+            spectrogram_launch<float>(input_blob, output_blob, p, radix2, stream);
+        else if (opt.use_bf16_storage)
+            spectrogram_launch<SpectrogramBF16>(input_blob, output_blob, p, radix2, stream);
         else
-            spectrogram_launch<__half>(input_blob, output_blob, p, radix2);
+            spectrogram_launch<__half>(input_blob, output_blob, p, radix2, stream);
 
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -205,4 +214,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

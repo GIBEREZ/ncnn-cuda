@@ -24,7 +24,7 @@ namespace ncnn {
         return 0;
     }
 
-    int HardSwish_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int HardSwish_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA HardSwish forward  alpha=%.4f beta=%.4f", alpha, beta);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -44,7 +44,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = hardswish_cuda(input_blob, output_blob, alpha, beta, opt);
+        const int ret = hardswish_cuda(input_blob, output_blob, alpha, beta, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA HardSwish forward failed  hardswish_cuda returned %d", ret);
@@ -56,7 +56,7 @@ namespace ncnn {
         return 0;
     }
 
-    int HardSwish_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int HardSwish_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA HardSwish inplace  alpha=%.4f beta=%.4f", alpha, beta);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -65,7 +65,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = hardswish_cuda_inplace(input_blob, alpha, beta, opt);
+        const int ret = hardswish_cuda_inplace(input_blob, alpha, beta, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA HardSwish inplace failed  hardswish_cuda_inplace returned %d", ret);

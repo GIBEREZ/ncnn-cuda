@@ -17,11 +17,20 @@ namespace ncnn {
         support_fp16_storage = true;
         support_bf16_storage = true;
         weight_storage = Unprepared;
+        weight_ready = nullptr;
         cublas_handle = 0;
     }
 
     Convolution3D_cuda::~Convolution3D_cuda()
     {
+        if (weight_ready)
+        {
+            const cudaError_t err = cudaEventDestroy(weight_ready);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution3D forward failed  cudaEventDestroy failed  %s", cudaGetErrorString(err));
+            }
+        }
         if (cublas_handle)
         {
             convolution3d_cuda_destroy_cublas_handle(cublas_handle);
@@ -96,14 +105,16 @@ namespace ncnn {
                 return -100;
             }
             bias.cstep = bias.w;
-            bias_blob = CudaMat(bias);
-            if (bias_blob.empty())
-            {
-                NCNN_LOGE("  *  CUDA Convolution3D forward failed  bias upload returned empty");
+            bias_data = bias.refcount ? bias : bias.clone();
+            if (bias_data.empty())
                 return -100;
-            }
         }
-        bias_data.release();
+
+        return 0;
+    }
+
+    int Convolution3D_cuda::create_pipeline(const Option& /*opt*/)
+    {
         if (!cublas_handle)
             cublas_handle = convolution3d_cuda_create_cublas_handle();
         if (!cublas_handle)
@@ -127,9 +138,10 @@ namespace ncnn {
         return WeightFP32;
     }
 
-    int Convolution3D_cuda::prepare_weights(Storage storage) const
+    int Convolution3D_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
-        if (storage == weight_storage)
+        const Storage storage = pipeline_storage(opt);
+        if (weight_storage == storage && !weight_blob.empty() && (!bias_term || !bias_blob.empty()))
             return 0;
         if (weight_data.empty() || (weight_data.elemsize == 2u && (storage == WeightFP32 || weight_storage != Unprepared)))
         {
@@ -137,45 +149,42 @@ namespace ncnn {
             return -1;
         }
 
-        CudaMat weights;
+        // Keep bias in FP32 and preserve the original kernel's filter rounding.
+        Option upload = opt;
+        upload.use_fp16_storage = false;
+        upload.use_bf16_storage = false;
+        Mat filters = weight_data;
         if (storage != WeightFP32 && weight_data.elemsize == sizeof(float))
         {
-            const int ret = convolution3d_cuda_upload_weights16(weight_data, weights, storage == WeightBF16);
+            Mat packed;
+            const int ret = convolution3d_cuda_pack_weights(weight_data, packed, storage == WeightBF16);
             if (ret != 0)
                 return ret;
+            filters = packed;
         }
-        else
+        CudaMat uploaded_weights, uploaded_bias;
+        cmd.record_upload(filters, uploaded_weights, upload);
+        if (bias_term)
+            cmd.record_upload(bias_data, uploaded_bias, upload);
+        if (uploaded_weights.empty() || (bias_term && uploaded_bias.empty()))
         {
-            weights = CudaMat(weight_data);
-            if (weights.empty())
-            {
-                NCNN_LOGE("  *  CUDA Convolution3D forward failed  filter upload returned empty");
-                return -100;
-            }
+            NCNN_LOGE("  *  CUDA Convolution3D forward failed  filter or bias upload failed");
+            return -100;
         }
 
         weight_winograd_blob.release();
-        weight_blob = weights;
+        weight_blob = uploaded_weights;
+        bias_blob = uploaded_bias;
         weight_storage = storage;
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+        }
         return 0;
     }
 
-    int Convolution3D_cuda::create_pipeline(const Option& opt)
-    {
-        const int ret = prepare_weights(pipeline_storage(opt));
-        if (ret != 0)
-            return ret;
-        weight_data.release();
-        return 0;
-    }
-
-    int Convolution3D_cuda::upload_model(const Option& opt)
-    {
-        (void)opt;
-        return 0;
-    }
-
-    int Convolution3D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Convolution3D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE(
             "  *  Running CUDA Convolution3D forward  kernel=%dx%dx%d stride=%dx%dx%d dilation=%dx%dx%d pad=%d,%d,%d,%d,%d,%d bias=%d activation=%d",
@@ -203,17 +212,8 @@ namespace ncnn {
             return -1;
         }
 
-        // Serialize direct weight selection with scratch-buffer submission.
+        // The handle binding and first publication of transformed filters are shared.
         std::lock_guard<std::mutex> lock(submission_mutex);
-        if (!weight_data.empty())
-        {
-            const int ret = prepare_weights(pipeline_storage(opt));
-            if (ret != 0)
-            {
-                NCNN_LOGE("  *  CUDA Convolution3D forward failed  prepare_weights returned %d", ret);
-                return ret;
-            }
-        }
         if (weight_blob.empty() || (bias_term && bias_blob.empty()) || !cublas_handle)
         {
             NCNN_LOGE("  *  CUDA Convolution3D forward failed  model is not ready");
@@ -224,30 +224,21 @@ namespace ncnn {
         const bool narrow = weight_storage == WeightFP16 || weight_storage == WeightBF16;
         if (input_blob.elemsize == 2u || narrow)
         {
-            Option execution = opt;
-            if (narrow)
+            if (narrow && input_blob.elemsize == 2u && opt.use_bf16_storage != (weight_storage == WeightBF16))
             {
-                if (input_blob.elemsize == 2u && opt.use_bf16_storage != (weight_storage == WeightBF16))
-                {
-                    NCNN_LOGE("  *  CUDA Convolution3D forward failed  mismatched 16-bit input and filter types");
-                    return -1;
-                }
-                execution.use_bf16_storage = weight_storage == WeightBF16;
-                execution.use_fp16_storage = weight_storage == WeightFP16;
+                NCNN_LOGE("  *  CUDA Convolution3D forward failed  mismatched 16-bit input and filter types");
+                return -1;
             }
-            ret = convolution3d_cuda_16bit(input_blob, output_blob, execution);
+            ret = convolution3d_cuda_16bit(input_blob, output_blob, cmd, opt);
         }
         else
         {
-            // Only unpooled scratch can be kept beyond the caller's allocator lifetime.
-            CudaMat local_workspace;
-            CudaMat& workspace = opt.workspace_cudaallocator ? local_workspace : workspace_blob;
             ret = convolution3d_cuda(
                 input_blob, weight_blob, bias_blob, cublas_handle, num_output,
                 kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d,
                 stride_w, stride_h, stride_d, pad_left, pad_right, pad_top, pad_bottom,
                 pad_front, pad_behind, pad_value, bias_term, activation_type, activation_params,
-                output_blob, workspace, weight_winograd_blob, opt);
+                output_blob, weight_winograd_blob, weight_ready, cmd, opt);
         }
         if (ret != 0)
         {

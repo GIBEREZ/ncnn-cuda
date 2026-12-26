@@ -45,20 +45,28 @@ namespace ncnn {
             return ret;
         }
 
-        if (scale_data_size > 1)
-        {
-            scale_data_gpu = CudaMat(scale_data);
-            if (scale_data_gpu.empty() || scale_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA Quantize load_model failed to allocate scale data");
-                return -100;
-            }
-        }
-
+        scale_data_gpu.release();
         return 0;
     }
 
-    int Quantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Quantize_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        if (scale_data_size > 1)
+        {
+            cmd.record_upload(scale_data, scale_data_gpu, opt_upload);
+            if (scale_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Quantize upload_model failed  scale_data upload failed");
+                return -100;
+            }
+        }
+        return 0;
+    }
+
+    int Quantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         const float scale_value = scale_data.empty() ? 1.f : scale_data[0];
 
@@ -112,7 +120,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = quantize_cuda(input_blob, output_blob, scale_data_gpu, scale_data_size, scale_value, opt.use_bf16_storage);
+        const int ret = quantize_cuda(input_blob, output_blob, scale_data_gpu, scale_data_size, scale_value, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Quantize forward failed  quantize_cuda returned %d", ret);

@@ -5,8 +5,6 @@
 
 #if NCNN_CUDA
 
-#include <cuda_runtime_api.h>
-
 namespace ncnn {
 
     static Mat cuda_blob_shape(const CudaMat& blob)
@@ -39,7 +37,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Interp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Interp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         int w = input_blob.w;
         int h = input_blob.h;
@@ -67,10 +65,10 @@ namespace ncnn {
             }
         }
 
-        return run(input_blob, output_blob, outw, outh, opt);
+        return run(input_blob, output_blob, outw, outh, cmd, opt);
     }
 
-    int Interp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Interp_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blobs.empty())
         {
@@ -115,7 +113,7 @@ namespace ncnn {
         }
 
         output_blobs.resize(1);
-        return run(input_blob, output_blobs[0], outw, outh, opt);
+        return run(input_blob, output_blobs[0], outw, outh, cmd, opt);
     }
 
     static float interp_compute_scale(int src, int dst, float user_scale, bool explicit_size, int resize_type, int align_corner)
@@ -130,7 +128,7 @@ namespace ncnn {
         return scale;
     }
 
-    int Interp_cuda::run(const CudaMat& bottom, CudaMat& top, int outw, int outh, const Option& opt) const
+    int Interp_cuda::run(const CudaMat& bottom, CudaMat& top, int outw, int outh, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Interp forward  resize_type=%d width_scale=%g height_scale=%g target=%dx%d align_corner=%d",
                   resize_type, width_scale, height_scale, outw, outh, align_corner);
@@ -158,30 +156,18 @@ namespace ncnn {
             const int outdims = dims == 2 ? 2 : 3;
             const int output_h = dims == 2 ? bottom.h : outh;
             const int channels = dims == 1 ? bottom.w : bottom.c;
-            CudaAllocator* allocator = opt.blob_cudaallocator;
-            if (!allocator && opt.use_local_pool_allocator)
-            {
-                int device;
-                const cudaError_t err = cudaGetDevice(&device);
-                if (err != cudaSuccess)
-                {
-                    NCNN_LOGE("  *  CUDA Interp forward failed  cudaGetDevice  %s", cudaGetErrorString(err));
-                    return -1;
-                }
-                allocator = CudaAllocator::get_device_pool(device);
-            }
             const bool reuse = !top.empty() && top.gpu_data && top.gpu_data != bottom.gpu_data
                                && top.dims == outdims && top.w == outw && top.h == output_h
-                               && top.c == channels && top.elemsize == bottom.elemsize && top.allocator == allocator;
+                               && top.c == channels && top.elemsize == bottom.elemsize && top.allocator == opt.blob_cudaallocator;
             // Keep aliased input storage alive until the kernel has been submitted.
             CudaMat fresh;
             CudaMat& output = reuse ? top : fresh;
             if (!reuse)
             {
                 if (outdims == 2)
-                    output.create(outw, output_h, bottom.elemsize, allocator);
+                    output.create(outw, output_h, bottom.elemsize, opt.blob_cudaallocator);
                 else
-                    output.create(outw, output_h, channels, bottom.elemsize, allocator);
+                    output.create(outw, output_h, channels, bottom.elemsize, opt.blob_cudaallocator);
                 if (output.empty() || !output.gpu_data)
                 {
                     NCNN_LOGE("  *  CUDA Interp forward failed  output allocation failed w=%d,h=%d,c=%d", outw, output_h, channels);
@@ -192,11 +178,11 @@ namespace ncnn {
             const bool reference_size = dynamic_target_size || !size_expr.empty();
             const float sx = dims == 1 ? 1.f : interp_compute_scale(bottom.w, outw, width_scale, output_width || reference_size, resize_type, align_corner);
             const float sy = dims != 3 ? 1.f : interp_compute_scale(bottom.h, outh, height_scale, output_height || reference_size, resize_type, align_corner);
-            const int err = interp_cuda(bottom, output, resize_type, sx, sy, align_corner, opt.use_bf16_storage);
-            if (err != 0)
+            const int ret = interp_cuda(bottom, output, resize_type, sx, sy, align_corner, cmd, opt);
+            if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA Interp forward failed  kernel launch failed  %s", cudaGetErrorString(static_cast<cudaError_t>(err)));
-                return -1;
+                NCNN_LOGE("  *  CUDA Interp forward failed  interp_cuda returned %d", ret);
+                return ret;
             }
             if (!reuse)
                 top = fresh;

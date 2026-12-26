@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
-    int erf_cuda_inplace(CudaMat& input_blob, const Option& opt);
+    int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
+    int erf_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt);
 
     class Erf_cuda : public Erf
     {
@@ -19,10 +19,10 @@ namespace ncnn {
         Erf_cuda();
 
         using Erf::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using Erf::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

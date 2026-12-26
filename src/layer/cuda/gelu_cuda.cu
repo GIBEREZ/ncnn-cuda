@@ -71,7 +71,7 @@ namespace ncnn {
     }
 
     template<bool fast, typename T, bool bf16 = false, bool half_math = false>
-    static int gelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path)
+    static int gelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, cudaStream_t stream)
     {
         const int plane = input_blob.w * input_blob.h * input_blob.d;
         const size_t step = alignSize((size_t)plane * sizeof(T), 16) / sizeof(T);
@@ -84,7 +84,7 @@ namespace ncnn {
             const int count = input_blob.total() / 4;
             const int threads_per_block = count <= 4096 ? 32 : 128;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            gelu_kernel<fast, bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+            gelu_kernel<fast, bf16, half_math><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const Vec*>(input_blob.gpu_data), static_cast<Vec*>(output_blob.gpu_data), count);
         }
         else
@@ -98,7 +98,7 @@ namespace ncnn {
             const int count = plane * input_blob.c;
             const int threads_per_block = 128;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            gelu_view_kernel<fast, bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+            gelu_view_kernel<fast, bf16, half_math><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data), count, plane,
                 input_blob.c == 1 ? 0 : input_blob.cstep - plane, input_blob.c == 1 ? 0 : output_blob.cstep - plane);
         }
@@ -113,25 +113,33 @@ namespace ncnn {
     }
 
     template<bool fast>
-    static int gelu_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, const char* path)
+    static int gelu_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, const char* path, cudaStream_t stream)
     {
         if (input_blob.elemsize == 4u)
-            return gelu_launch<fast, float>(input_blob, output_blob, path);
+            return gelu_launch<fast, float>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-            return gelu_launch<fast, unsigned short, true>(input_blob, output_blob, path);
+            return gelu_launch<fast, unsigned short, true>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && opt.use_fp16_storage)
         {
             if (opt.use_fp16_arithmetic)
-                return gelu_launch<fast, unsigned short, false, true>(input_blob, output_blob, path);
-            return gelu_launch<fast, unsigned short>(input_blob, output_blob, path);
+                return gelu_launch<fast, unsigned short, false, true>(input_blob, output_blob, path, stream);
+            return gelu_launch<fast, unsigned short>(input_blob, output_blob, path, stream);
         }
         NCNN_LOGE("  *  CUDA GELU %s failed  unsupported storage type or options", path);
         return -100;
     }
 
-    int gelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, bool fast_gelu, const Option& opt)
+    int gelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, bool fast_gelu, CudaCompute& cmd, const Option& opt)
     {
         const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA GELU %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.empty() || output_blob.empty() || !input_blob.gpu_data || !output_blob.gpu_data
             || input_blob.elemsize != output_blob.elemsize)
         {
@@ -146,8 +154,8 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA GELU %s failed  invalid view dimensions", path);
             return -100;
         }
-        return fast_gelu ? gelu_dispatch<true>(input_blob, output_blob, opt, path)
-                         : gelu_dispatch<false>(input_blob, output_blob, opt, path);
+        return fast_gelu ? gelu_dispatch<true>(input_blob, output_blob, opt, path, stream)
+                         : gelu_dispatch<false>(input_blob, output_blob, opt, path, stream);
     }
 
 } // namespace ncnn

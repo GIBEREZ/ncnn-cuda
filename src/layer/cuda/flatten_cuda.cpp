@@ -19,7 +19,7 @@ namespace ncnn {
         support_int8_storage = true;
     }
 
-    int Flatten_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Flatten_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Flatten forward  dims=%d", input_blob.dims);
 
@@ -78,7 +78,7 @@ namespace ncnn {
                 return -100;
             }
 
-            const int ret = flatten_cuda(input_blob, output_blob);
+            const int ret = flatten_cuda(input_blob, output_blob, cmd, opt);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Flatten forward failed  flatten_cuda returned %d", ret);

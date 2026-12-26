@@ -11,7 +11,7 @@
 namespace ncnn {
 
     int unfold_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Unfold& layer,
-                    int outw, int left, int top, unsigned short pad_value16);
+                    int outw, int left, int top, unsigned short pad_value16, CudaCompute& cmd, const Option& opt);
 
     class Unfold_cuda : public Unfold
     {
@@ -19,7 +19,7 @@ namespace ncnn {
         Unfold_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

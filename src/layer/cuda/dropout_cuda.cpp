@@ -34,7 +34,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Dropout_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Dropout_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Dropout forward  scale=%.4f", scale);
 
@@ -63,10 +63,10 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = dropout_cuda(input_blob, output_blob, scale, opt);
+        const int ret = dropout_cuda(input_blob, output_blob, scale, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  dropout_cuda returned %d", ret);
             return ret;
         }
 
@@ -76,7 +76,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Dropout_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Dropout_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Dropout inplace  scale=%.4f", scale);
 
@@ -93,10 +93,10 @@ namespace ncnn {
 
         if (scale != 1.f)
         {
-            int ret = dropout_cuda_inplace(input_blob, scale, opt);
+            const int ret = dropout_cuda_inplace(input_blob, scale, cmd, opt);
             if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA Dropout inplace failed  kernel launch failed");
+                NCNN_LOGE("  *  CUDA Dropout inplace failed  dropout_cuda_inplace returned %d", ret);
                 return ret;
             }
         }

@@ -17,7 +17,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Mish_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Mish_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Mish forward");
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -37,7 +37,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = mish_cuda(input_blob, output_blob, opt);
+        const int ret = mish_cuda(input_blob, output_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Mish forward failed  mish_cuda returned %d", ret);
@@ -49,7 +49,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Mish_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Mish_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Mish inplace");
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -58,7 +58,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = mish_cuda_inplace(input_blob, opt);
+        const int ret = mish_cuda_inplace(input_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Mish inplace failed  mish_cuda_inplace returned %d", ret);

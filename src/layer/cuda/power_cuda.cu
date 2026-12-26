@@ -77,7 +77,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16>
-    static void launch_power(const CudaMat& input_blob, CudaMat& output_blob, float power, float scale, float shift)
+    static void launch_power(const CudaMat& input_blob, CudaMat& output_blob, float power, float scale, float shift, cudaStream_t stream)
     {
         constexpr int lanes = 16 / sizeof(T);
         const int plane = input_blob.w * input_blob.h * input_blob.d;
@@ -88,7 +88,7 @@ namespace ncnn {
             using Pack = PowerPack<T, lanes>;
             const int count = total / lanes;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            power_kernel<T, bf16, lanes><<<blocks_per_grid, threads_per_block>>>(
+            power_kernel<T, bf16, lanes><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const Pack*>(input_blob.gpu_data), static_cast<Pack*>(output_blob.gpu_data),
                 count, plane, 0, 0, power, scale, shift);
         }
@@ -97,20 +97,28 @@ namespace ncnn {
             // Map only logical elements. Leave inter-channel gaps and adjoining views untouched.
             using Scalar = PowerPack<T, 1>;
             const int blocks_per_grid = 1 + (total - 1) / threads_per_block;
-            power_kernel<T, bf16, 1><<<blocks_per_grid, threads_per_block>>>(
+            power_kernel<T, bf16, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const Scalar*>(input_blob.gpu_data), static_cast<Scalar*>(output_blob.gpu_data),
                 total, plane, (int)input_blob.cstep, (int)output_blob.cstep, power, scale, shift);
         }
     }
 
-    int power_cuda(const CudaMat& input_blob, CudaMat& output_blob, float power, float scale, float shift, const Option& opt)
+    int power_cuda(const CudaMat& input_blob, CudaMat& output_blob, float power, float scale, float shift, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Power %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            launch_power<float, false>(input_blob, output_blob, power, scale, shift);
+            launch_power<float, false>(input_blob, output_blob, power, scale, shift, stream);
         else if (opt.use_bf16_storage)
-            launch_power<unsigned short, true>(input_blob, output_blob, power, scale, shift);
+            launch_power<unsigned short, true>(input_blob, output_blob, power, scale, shift, stream);
         else
-            launch_power<unsigned short, false>(input_blob, output_blob, power, scale, shift);
+            launch_power<unsigned short, false>(input_blob, output_blob, power, scale, shift, stream);
 
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

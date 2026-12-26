@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int cumulativesum_cuda_inplace(CudaMat& input_blob, int axis);
+    int cumulativesum_cuda_inplace(CudaMat& input_blob, int axis, CudaCompute& cmd, const Option& opt);
 
     class CumulativeSum_cuda : public Layer
     {
@@ -19,7 +19,7 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
 
     public:
         int axis;

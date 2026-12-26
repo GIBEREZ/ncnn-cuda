@@ -22,12 +22,7 @@ namespace ncnn {
         return 0;
     }
 
-    int ReLU_cuda::upload_model(const Option& opt)
-    {
-        return 0;
-    }
-
-    int ReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int ReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ReLU forward  slope=%.4f", slope);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -47,7 +42,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = relu_cuda(input_blob, output_blob, input_blob.total(), slope, opt);
+        const int ret = relu_cuda(input_blob, output_blob, input_blob.total(), slope, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ReLU forward failed  relu_cuda returned %d", ret);
@@ -59,7 +54,7 @@ namespace ncnn {
         return 0;
     }
 
-    int ReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int ReLU_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ReLU inplace  slope=%.4f", slope);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -68,7 +63,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = relu_cuda(input_blob, input_blob, input_blob.total(), slope, opt);
+        const int ret = relu_cuda(input_blob, input_blob, input_blob.total(), slope, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ReLU inplace failed  relu_cuda returned %d", ret);

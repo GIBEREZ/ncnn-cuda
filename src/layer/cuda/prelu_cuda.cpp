@@ -51,20 +51,28 @@ namespace ncnn {
 
         slope_value = slope_data[0];
 
-        if (num_slope > 1)
-        {
-            slope_data_gpu = CudaMat(slope_data);
-            if (slope_data_gpu.empty() || slope_data_gpu.gpu_data == 0)
-            {
-                NCNN_LOGE("  *  CUDA PReLU load_model failed to allocate slope_data");
-                return -100;
-            }
-        }
-
+        slope_data_gpu.release();
         return 0;
     }
 
-    int PReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int PReLU_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        if (num_slope > 1)
+        {
+            cmd.record_upload(slope_data, slope_data_gpu, opt_upload);
+            if (slope_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA PReLU upload_model failed  slope_data upload failed");
+                return -100;
+            }
+        }
+        return 0;
+    }
+
+    int PReLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA PReLU forward  num_slope=%d", num_slope);
 
@@ -114,10 +122,10 @@ namespace ncnn {
             }
         }
 
-        int ret = prelu_cuda(input_blob, output_blob, slope_data_gpu, num_slope, slope_value, opt);
+        int ret = prelu_cuda(input_blob, output_blob, slope_data_gpu, num_slope, slope_value, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA PReLU forward failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA PReLU forward failed  prelu_cuda returned %d", ret);
             return ret;
         }
 
@@ -127,7 +135,7 @@ namespace ncnn {
         return 0;
     }
 
-    int PReLU_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int PReLU_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA PReLU inplace  num_slope=%d", num_slope);
 
@@ -153,10 +161,10 @@ namespace ncnn {
             }
         }
 
-        int ret = prelu_cuda(input_blob, input_blob, slope_data_gpu, num_slope, slope_value, opt);
+        int ret = prelu_cuda(input_blob, input_blob, slope_data_gpu, num_slope, slope_value, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA PReLU inplace failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA PReLU inplace failed  prelu_cuda returned %d", ret);
             return ret;
         }
 

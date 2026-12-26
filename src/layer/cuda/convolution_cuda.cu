@@ -30,24 +30,31 @@ static int convolution_check_launch()
 
 void* convolution_cuda_create_cublas_handle()
 {
-    if (cudaSetDevice(0) != cudaSuccess)
-        return 0;
-
     cublasHandle_t handle = 0;
     if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
         return 0;
-    if (cublasSetStream(handle, 0) != CUBLAS_STATUS_SUCCESS)
-    {
-        cublasDestroy(handle);
-        return 0;
-    }
     return (void*)handle;
 }
 
 void convolution_cuda_destroy_cublas_handle(void* handle)
 {
     if (handle)
-        cublasDestroy((cublasHandle_t)handle);
+    {
+        const cublasStatus_t status = cublasDestroy((cublasHandle_t)handle);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            NCNN_LOGE("  *  CUDA Convolution forward failed  cublasDestroy returned %d", (int)status);
+    }
+}
+
+static int convolution_bind_stream(void* handle, cudaStream_t stream)
+{
+    const cublasStatus_t status = cublasSetStream((cublasHandle_t)handle, stream);
+    if (status != CUBLAS_STATUS_SUCCESS)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  cublasSetStream returned %d", (int)status);
+        return -233;
+    }
+    return 0;
 }
 
 static __device__ __forceinline__ float convolution_cuda_activation(float v, int activation_type, float param0, float param1)
@@ -1019,8 +1026,16 @@ static __global__ void convolution_scalar_int8_kernel(const T* input, const sign
     }
 }
 
-int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& output, const Option& opt) const
+int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& output, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (!opt.use_int8_inference || input.empty() || (input.elemsize != 1u && input.elemsize != 4u) ||
         weight_blob.empty() || weight_blob.elemsize != 1u || descale_blob.empty() ||
         input.d != 1 || num_output <= 0 || kernel_w <= 0 || kernel_h <= 0 || stride_w <= 0 || stride_h <= 0 ||
@@ -1065,24 +1080,27 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
     if (!opt.use_int8_arithmetic || !opt.use_int8_storage)
     {
         if (input.elemsize == 1u)
-            convolution_scalar_int8_kernel<<<grid, 128>>>((const signed char*)input.gpu_data, weights, g, input_scale, out);
+            convolution_scalar_int8_kernel<<<grid, 128, 0, stream>>>((const signed char*)input.gpu_data, weights, g, input_scale, out);
         else
-            convolution_scalar_int8_kernel<<<grid, 128>>>((const float*)input.gpu_data, weights, g, input_scale, out);
+            convolution_scalar_int8_kernel<<<grid, 128, 0, stream>>>((const float*)input.gpu_data, weights, g, input_scale, out);
     }
     else if (input.elemsize == 4u && input.c == 3 && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1 &&
              num_output % 32 == 0 && num_output / 32 <= 65535)
     {
-        convolution_rgb3x3_int8_kernel<<<dim3((spatial - 1) / 32 + 1, num_output / 32), dim3(32, 4)>>>(
+        convolution_rgb3x3_int8_kernel<<<dim3((spatial - 1) / 32 + 1, num_output / 32), dim3(32, 4), 0, stream>>>(
             (const float*)input.gpu_data, (const int*)weights, g, input_scale, out);
     }
     else
     {
         MutexLockGuard guard(forward_mutex);
-        CudaMat local_cols, local_sums;
-        CudaMat& cols = opt.workspace_cudaallocator ? local_cols : workspace_blob;
-        CudaMat& sums = opt.workspace_cudaallocator ? local_sums : winograd_output_blob;
+        const int bind_ret = convolution_bind_stream(cublas_handle, stream);
+        if (bind_ret != 0)
+            return bind_ret;
+        CudaMat cols, sums;
+        CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
         const int ld = (spatial + 3) / 4 * 4;
-        const bool direct = input.elemsize == 1u && kernel_w == 1 && kernel_h == 1 && stride_w == 1 && stride_h == 1 &&
+        // INT8 GEMM reads complete four-byte groups. Pad an incomplete tail in im2col.
+        const bool direct = input.elemsize == 1u && spatial % 4 == 0 && kernel_w == 1 && kernel_h == 1 && stride_w == 1 && stride_h == 1 &&
                             input.w == outw && input.h == outh && left == 0 && top == 0 && aligned_k == K;
         const signed char* columns = (const signed char*)input.gpu_data;
         int column_stride = (int)input.cstep;
@@ -1094,8 +1112,7 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
                 return -100;
             }
             const int size = aligned_k * ld;
-            if (cols.empty() || cols.w != size || cols.elemsize != 1u)
-                cols.create(size, (size_t)1u, opt.workspace_cudaallocator);
+            cols.create(size, (size_t)1u, allocator);
             if (cols.empty())
             {
                 NCNN_LOGE("  *  CUDA Convolution forward failed  INT8 patch allocation failed");
@@ -1106,13 +1123,13 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
                 dilation_w == 1 && dilation_h == 1 && left == 1 && top == 1 && input.w == outw && input.h == outh &&
                 aligned_k == K && ld == spatial && input.c <= 65535 && (outh - 1) / 8 < 65535)
             {
-                convolution_im2col3x3_int8_kernel<<<dim3((outw - 1) / 32 + 1, (outh - 1) / 8 + 1, input.c), dim3(32, 8)>>>(
+                convolution_im2col3x3_int8_kernel<<<dim3((outw - 1) / 32 + 1, (outh - 1) / 8 + 1, input.c), dim3(32, 8), 0, stream>>>(
                     (const float*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
             }
             else if (input.elemsize == 1u)
-                convolution_im2col_int8_kernel<<<patch_grid, 128>>>((const signed char*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
+                convolution_im2col_int8_kernel<<<patch_grid, 128, 0, stream>>>((const signed char*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
             else
-                convolution_im2col_int8_kernel<<<patch_grid, 128>>>((const float*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
+                convolution_im2col_int8_kernel<<<patch_grid, 128, 0, stream>>>((const float*)input.gpu_data, (signed char*)cols.gpu_data, g, input_scale, ld);
             const cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess)
             {
@@ -1125,7 +1142,7 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
         if (out.requantize && spatial % 32 == 0 && column_stride % 32 == 0 && num_output % 32 == 0 && num_output / 32 <= 65535 &&
             kernel_w == 3 && kernel_h == 3 && K >= 128 && K <= 1024)
         {
-            convolution_gemm_requant_int8_kernel<<<dim3(spatial / 32, num_output / 32), dim3(32, 4)>>>(
+            convolution_gemm_requant_int8_kernel<<<dim3(spatial / 32, num_output / 32), dim3(32, 4), 0, stream>>>(
                 columns, weights, column_stride, g, out);
             const cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess)
@@ -1144,8 +1161,7 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
                 return -100;
             }
             const int size = ld * num_output;
-            if (sums.empty() || sums.w != size || sums.elemsize != 4u)
-                sums.create(size, (size_t)4u, opt.workspace_cudaallocator);
+            sums.create(size, (size_t)4u, allocator);
             if (sums.empty())
             {
                 NCNN_LOGE("  *  CUDA Convolution forward failed  INT32 accumulator allocation failed");
@@ -1163,7 +1179,7 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
             NCNN_LOGE("  *  CUDA Convolution forward failed  INT8 cuBLAS GEMM status %d", (int)status);
             return -1;
         }
-        convolution_finish_int8_kernel<<<grid, 128>>>(accum, ld, g, out);
+        convolution_finish_int8_kernel<<<grid, 128, 0, stream>>>(accum, ld, g, out);
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
@@ -1372,14 +1388,14 @@ static bool use_stride2(const CudaMat& input, const CudaMat& output, int kw, int
 }
 
 template<int K, typename T>
-static int convolution_stride2(const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
+static int convolution_stride2(cudaStream_t stream, const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
                                int left, int top, float pad, int activation, float param0, float param1, bool bf16)
 {
     constexpr int width = K == 7 ? 16 : 8;
     constexpr int channels = K == 7 ? 32 : 16;
     const dim3 threads_per_block(width * 8, K == 7 ? 1 : 4);
     const dim3 blocks_per_grid((output.w - 1) / width + 1, (output.h - 1) / 4 + 1, (output.c - 1) / channels + 1);
-    convolution_stride2_kernel<K><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+    convolution_stride2_kernel<K><<<blocks_per_grid, threads_per_block, 0, stream>>>(
         (const T*)input.gpu_data, (const T*)weights.gpu_data, (const float*)bias.gpu_data, (T*)output.gpu_data,
         input.w, input.h, output.w, output.h, input.cstep, output.cstep, input.c, output.c,
         left, top, pad, activation, param0, param1, bf16);
@@ -1492,8 +1508,8 @@ static __global__ void convolution_direct16_kernel(const void* in, const void* w
     }
 }
 
-static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
-                     const ConvolutionGeometry16& g, cublasHandle_t handle, CudaMat& workspace, const Option& opt)
+static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& weights, const CudaMat& bias, CudaMat& output,
+                     const ConvolutionGeometry16& g, cublasHandle_t handle, CudaAllocator* allocator, const Option& opt)
 {
     const bool bf16 = opt.use_bf16_storage;
     const bool half_arithmetic = !bf16 && opt.use_fp16_arithmetic;
@@ -1504,8 +1520,8 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
         use_stride2(input, output, g.kw, g.kh, g.sw, g.sh, g.dw, g.dh))
     {
         if (g.kw == 7)
-            return convolution_stride2<7, unsigned short>(input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
-        return convolution_stride2<3, unsigned short>(input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
+            return convolution_stride2<7, unsigned short>(stream, input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
+        return convolution_stride2<3, unsigned short>(stream, input, weights, bias, output, g.left, g.top, g.pad, g.activation, g.param0, g.param1, bf16);
     }
 
     // Small convolutions and dynamic filters can fuse bias and activation in one launch.
@@ -1515,8 +1531,7 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
                                !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
         // Bound im2col and accumulation scratch for long audio clips and video volumes.
         const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
-        // Use a single temporary allocation on the legacy stream. A pooled
-        // workspace can fit a larger tile without retaining memory per layer.
+        // Keep the tiled GEMM workspace local to this command.
         const size_t budget = (opt.workspace_cudaallocator ? 8u : 2u) * 1024 * 1024;
         const size_t capacity = budget / bytes_per_position;
         int tile = g.n;
@@ -1529,10 +1544,8 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
             NCNN_LOGE("  *  CUDA Convolution forward failed  workspace size overflow");
             return -100;
         }
-        CudaMat local_workspace;
-        CudaMat& scratch = opt.workspace_cudaallocator ? local_workspace : workspace;
-        if (scratch.empty() || scratch.alloc_bytes < bytes)
-            scratch.create((int)(bytes / sizeof(float)), sizeof(float), opt.workspace_cudaallocator);
+        CudaMat scratch;
+        scratch.create((int)(bytes / sizeof(float)), sizeof(float), allocator);
         if (scratch.empty())
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  workspace allocation failed");
@@ -1552,11 +1565,11 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
             {
                 const dim3 gather(blocks.x, gather_rows ? g.k / g.kw : g.k < 65535 ? g.k : 65535);
                 if (gather_rows && g.kw == 3)
-                    convolution_gather_rows16_kernel<3><<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
+                    convolution_gather_rows16_kernel<3><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
                 else if (gather_rows)
-                    convolution_gather_rows16_kernel<7><<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
+                    convolution_gather_rows16_kernel<7><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
                 else
-                    convolution_im2col16_kernel<<<gather, 128, 0, cudaStreamLegacy>>>(in, columns, g, bf16, start, count);
+                    convolution_im2col16_kernel<<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
                 if (convolution_check_launch() != 0)
                     return -1;
             }
@@ -1590,7 +1603,7 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
                 NCNN_LOGE("  *  CUDA Convolution forward failed  cublasGemmEx status=%d", (int)status);
                 return -1;
             }
-            convolution_finish16_kernel<<<blocks, 128, 0, cudaStreamLegacy>>>(sums, (const float*)bias.gpu_data,
+            convolution_finish16_kernel<<<blocks, 128, 0, stream>>>(sums, (const float*)bias.gpu_data,
                                                          out, g, bf16, start, count);
             if (convolution_check_launch() != 0)
                 return -1;
@@ -1604,21 +1617,35 @@ static int execute16(const CudaMat& input, const CudaMat& weights, const CudaMat
         // Keep FP32 input and output precision when the filter or dynamic
         // bias alone is stored in FP16/BF16.
         if (bf16)
-            convolution_direct16_kernel<true, false, true><<<grid, 128, 0, cudaStreamLegacy>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
+            convolution_direct16_kernel<true, false, true><<<grid, 128, 0, stream>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
         else
-            convolution_direct16_kernel<false, false, true><<<grid, 128, 0, cudaStreamLegacy>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
+            convolution_direct16_kernel<false, false, true><<<grid, 128, 0, stream>>>(input.gpu_data, weights.gpu_data, bias.gpu_data, output.gpu_data, g, weights.elemsize == 4u, bias.elemsize == 4u);
     }
     else if (bf16)
-        convolution_direct16_kernel<true, false><<<grid, 128, 0, cudaStreamLegacy>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
+        convolution_direct16_kernel<true, false><<<grid, 128, 0, stream>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
     else if (half_arithmetic)
-        convolution_direct16_kernel<false, true><<<grid, 128, 0, cudaStreamLegacy>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
+        convolution_direct16_kernel<false, true><<<grid, 128, 0, stream>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
     else
-        convolution_direct16_kernel<false, false><<<grid, 128, 0, cudaStreamLegacy>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
+        convolution_direct16_kernel<false, false><<<grid, 128, 0, stream>>>(in, weights.gpu_data, bias.gpu_data, out, g, weights.elemsize == 4u, bias.elemsize == 4u);
     return convolution_check_launch();
 }
 
-int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& model, const CudaMat& bias, CudaMat& out, const Option& opt) const
+int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& model, const CudaMat& bias, CudaMat& out, CudaCompute& cmd, const Option& options) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
+    Option opt = options;
+    if (!dynamic_weight && (weight_storage == WeightFP16 || weight_storage == WeightBF16))
+    {
+        opt.use_bf16_storage = weight_storage == WeightBF16;
+        opt.use_fp16_storage = weight_storage == WeightFP16;
+    }
     if (in.empty() || model.empty() || (!opt.use_bf16_storage && !opt.use_fp16_storage) || in.dims < 1 || in.dims > 4 ||
         (in.elemsize != 2u && in.elemsize != 4u) || (model.elemsize != 4u && model.elemsize != 2u) ||
         (bias_term && (bias.empty() || (bias.elemsize != 4u && bias.elemsize != 2u))))
@@ -1661,13 +1688,18 @@ int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& m
         vector ? 1 : (int)in.cstep, vector ? 1 : (int)out.cstep, dynamic_weight ? (int)model.cstep : k,
         bias_term ? bias.w * bias.h * bias.d : 1, (int)bias.cstep, activation_type, pad_value,
         activation_params.w > 0 ? activation_params[0] : 0.f, activation_params.w > 1 ? activation_params[1] : 0.f};
-    MutexLockGuard guard(forward_mutex);
+    CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
     if (dynamic_weight)
-        return execute16(in, model, bias, out, g, 0, workspace16, opt);
-    return execute16(in, model, bias, out, g, (cublasHandle_t)cublas_handle, workspace16, opt);
+        return execute16(stream, in, model, bias, out, g, 0, allocator, opt);
+
+    MutexLockGuard guard(forward_mutex);
+    const int bind_ret = convolution_bind_stream(cublas_handle, stream);
+    if (bind_ret != 0)
+        return bind_ret;
+    return execute16(stream, in, model, bias, out, g, (cublasHandle_t)cublas_handle, allocator, opt);
 }
 
-int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, const Option& opt) const
+int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, CudaCompute& cmd, const Option& opt) const
 {
     if (!dynamic_weight || inputs.size() != (bias_term ? 3u : 2u))
     {
@@ -1677,7 +1709,15 @@ int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& input
     const CudaMat& in = inputs[0];
     const CudaMat& weights = inputs[1];
     if (!int8_scale_term && (in.elemsize == 2u || weights.elemsize == 2u || (bias_term && inputs[2].elemsize == 2u)))
-        return convolution_cuda_16bit(in, weights, bias_term ? inputs[2] : CudaMat(), output, opt);
+        return convolution_cuda_16bit(in, weights, bias_term ? inputs[2] : CudaMat(), output, cmd, opt);
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (in.empty() || weights.empty() || in.dims > 3 || in.elemsize != sizeof(float) || weights.elemsize != sizeof(float)
             || weights.d != in.c || dilation_w <= 0 || dilation_h <= 0 || stride_w <= 0 || stride_h <= 0)
     {
@@ -1708,7 +1748,7 @@ int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& input
     }
 
     const int total = outw * outh * weights.c;
-    convolution_dynamic_kernel<<<(total + 127) / 128, 128>>>(
+    convolution_dynamic_kernel<<<(total + 127) / 128, 128, 0, stream>>>(
         static_cast<const float*>(in.gpu_data), static_cast<const float*>(weights.gpu_data),
         bias ? static_cast<const float*>(bias->gpu_data) : 0, static_cast<float*>(output.gpu_data),
         in.w, in.h, in.c, (int)in.cstep, outw, outh, weights.c, (int)output.cstep,
@@ -1726,8 +1766,17 @@ int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& input
 int Convolution_cuda::convolution_cuda(
     const CudaMat& input_blob,
     CudaMat& output_blob,
+    CudaCompute& cmd,
     const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.empty() || input_blob.elemsize != sizeof(float) || weight_blob.empty() || weight_blob.elemsize != sizeof(float))
     {
         NCNN_LOGE("  *  CUDA Convolution forward failed  empty or non-FP32 input or weights (%d)", -100);
@@ -1761,7 +1810,7 @@ int Convolution_cuda::convolution_cuda(
             NCNN_LOGE("  *  CUDA Convolution forward failed  vector output allocation failed (%d)", -100);
             return -100;
         }
-        convolution_vector_kernel<<<(num_output + 127) / 128, 128>>>(
+        convolution_vector_kernel<<<(num_output + 127) / 128, 128, 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
             inch, num_output, activation_type,
@@ -1838,13 +1887,13 @@ int Convolution_cuda::convolution_cuda(
     if (use_stride2(input_blob, output_blob, kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h))
     {
         if (kernel_w == 7)
-            return convolution_stride2<7, float>(input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
-        return convolution_stride2<3, float>(input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
+            return convolution_stride2<7, float>(stream, input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
+        return convolution_stride2<3, float>(stream, input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
     }
 
     if (input_blob.dims == 3 && use_im2col3x3 && stride_w == 2 && inch == 3 && M % 4 == 0 && M <= 32)
     {
-        convolution_rgb3x3s2_kernel<<<dim3((outw + 31) / 32, (outh + 3) / 4, M / 4), dim3(32, 4)>>>(
+        convolution_rgb3x3s2_kernel<<<dim3((outw + 31) / 32, (outh + 3) / 4, M / 4), dim3(32, 4), 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
             inw, inh, outw, outh, in_cstep, out_cstep, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1);
@@ -1865,7 +1914,7 @@ int Convolution_cuda::convolution_cuda(
     {
         const dim3 threads_per_block(16, 8);
         const dim3 blocks_per_grid((N - 1) / 64 + 1, (M - 1) / 32 + 1);
-        convolution_pointwise_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        convolution_pointwise_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
             N, inch, M, in_cstep, out_cstep, activation_type, param0, param1);
@@ -1875,7 +1924,7 @@ int Convolution_cuda::convolution_cuda(
     // Small pointwise convolutions can finish the projection and activation in one launch.
     if (input_blob.dims == 3 && kernel_w == 1 && kernel_h == 1 && no_padding && M <= 512 && K <= 512 && (int64_t)M * N * K <= 32 * 1024 * 1024)
     {
-        convolution_pointwise_kernel<<<dim3((N + 31) / 32, (M + 15) / 16), dim3(32, 8)>>>(
+        convolution_pointwise_kernel<<<dim3((N + 31) / 32, (M + 15) / 16), dim3(32, 8), 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
             inw, outw, N, inch, M, in_cstep, out_cstep, stride_w, stride_h, activation_type, param0, param1);
@@ -1904,21 +1953,32 @@ int Convolution_cuda::convolution_cuda(
     const int winograd_output_size = transforms * M * winograd_block_count;
     const int winograd_weight_size = transforms * M * inch;
 
-    // The cached weights and unpooled scratch are shared by calls to this layer.
-    // Their GPU accesses are ordered on the same legacy stream as pool allocation/free.
+    // Serialize handle rebinding and publishing transformed filters, without waiting on the host.
     MutexLockGuard guard(forward_mutex);
+    const int bind_ret = convolution_bind_stream(cublas_handle, stream);
+    if (bind_ret != 0)
+        return bind_ret;
+    CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
+    CudaMat input_workspace, output_workspace;
     CudaMat& transformed_weights = use_winograd43 ? winograd43_weight_blob : winograd_weight_blob;
-    CudaMat local_input_workspace;
-    CudaMat local_output_workspace;
-    CudaMat& input_workspace = opt.workspace_cudaallocator ? local_input_workspace : workspace_blob;
-    CudaMat& output_workspace = opt.workspace_cudaallocator ? local_output_workspace : winograd_output_blob;
 
     if (use_winograd)
     {
+        cudaEvent_t& ready = use_winograd43 ? winograd43_ready : winograd_ready;
+        if (!ready)
+        {
+            const cudaError_t err = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventCreateWithFlags failed  %s", cudaGetErrorString(err));
+                return -1;
+            }
+        }
         if (transformed_weights.empty() || transformed_weights.elemsize != sizeof(float) ||
                 transformed_weights.total() != winograd_weight_size)
         {
             CudaMat transformed;
+            // Persistent cache is independent of the transfer and compute allocators.
             transformed.create(winograd_weight_size, sizeof(float));
             if (transformed.empty())
             {
@@ -1929,12 +1989,12 @@ int Convolution_cuda::convolution_cuda(
             const int total = winograd_weight_size;
             if (use_winograd43)
             {
-                convolution_winograd43_weight_kernel<<<(M * inch + 255) / 256, 256>>>(
+                convolution_winograd43_weight_kernel<<<(M * inch + 255) / 256, 256, 0, stream>>>(
                     static_cast<const float*>(weight_blob.gpu_data), static_cast<float*>(transformed.gpu_data), M * inch);
             }
             else
             {
-                convolution_winograd23_weight_kernel<<<(total + 255) / 256, 256>>>(
+                convolution_winograd23_weight_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
                     static_cast<const float*>(weight_blob.gpu_data),
                     static_cast<float*>(transformed.gpu_data),
                     inch, M);
@@ -1945,17 +2005,26 @@ int Convolution_cuda::convolution_cuda(
                 NCNN_LOGE("  *  CUDA Convolution forward failed  %s (%d)", cudaGetErrorString(launch), -1);
                 return -1;
             }
+            const cudaError_t err = cudaEventRecord(ready, stream);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventRecord failed  %s", cudaGetErrorString(err));
+                return -1;
+            }
             transformed_weights = transformed;
         }
+        else
+        {
+            const cudaError_t err = cudaStreamWaitEvent(stream, ready, 0);
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaStreamWaitEvent failed  %s", cudaGetErrorString(err));
+                return -1;
+            }
+        }
 
-        if (input_workspace.empty() || input_workspace.elemsize != sizeof(float) || input_workspace.total() != winograd_input_size)
-        {
-            input_workspace.create(winograd_input_size, sizeof(float), opt.workspace_cudaallocator);
-        }
-        if (output_workspace.empty() || output_workspace.elemsize != sizeof(float) || output_workspace.total() != winograd_output_size)
-        {
-            output_workspace.create(winograd_output_size, sizeof(float), opt.workspace_cudaallocator);
-        }
+        input_workspace.create(winograd_input_size, sizeof(float), allocator);
+        output_workspace.create(winograd_output_size, sizeof(float), allocator);
         if (input_workspace.empty() || output_workspace.empty())
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  Winograd workspace allocation failed (%d)", -100);
@@ -1964,10 +2033,7 @@ int Convolution_cuda::convolution_cuda(
     }
     else if (!is_1x1s1d1 || !no_padding)
     {
-        if (input_workspace.empty() || input_workspace.dims != 2 || input_workspace.w != N || input_workspace.h != K || input_workspace.elemsize != sizeof(float))
-        {
-            input_workspace.create(N, K, sizeof(float), opt.workspace_cudaallocator);
-        }
+        input_workspace.create(N, K, sizeof(float), allocator);
         if (input_workspace.empty())
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  im2col workspace allocation failed (%d)", -100);
@@ -1980,21 +2046,22 @@ int Convolution_cuda::convolution_cuda(
 
     for (int b = 0; b < batch; b++)
     {
-        const float* input_b = input_data + (size_t)b * inch * in_cstep;
-        float* output_b = output_data + (size_t)b * M * out_cstep;
+        // Depth planes are contiguous within a channel. cstep already includes depth.
+        const float* input_b = input_data + (size_t)b * inw * inh;
+        float* output_b = output_data + (size_t)b * N;
 
         if (use_winograd)
         {
             const int input_total = inch * winograd_block_count;
             if (use_winograd43)
             {
-                convolution_winograd43_input_kernel<<<(input_total + 127) / 128, 128>>>(
+                convolution_winograd43_input_kernel<<<(input_total + 127) / 128, 128, 0, stream>>>(
                     input_b, static_cast<float*>(input_workspace.gpu_data), inw, inh, in_cstep, inch,
                     winograd_block_count, winograd_block_w, effective_pad_left, effective_pad_top, pad_value);
             }
             else
             {
-                convolution_winograd23_input_kernel<<<(input_total + 255) / 256, 256>>>(
+                convolution_winograd23_input_kernel<<<(input_total + 255) / 256, 256, 0, stream>>>(
                     input_b,
                     static_cast<float*>(input_workspace.gpu_data),
                     inch, inh, inw, in_cstep,
@@ -2027,20 +2094,20 @@ int Convolution_cuda::convolution_cuda(
                                                    transforms);
             if (gemm_status != CUBLAS_STATUS_SUCCESS)
             {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  cuBLAS Winograd GEMM failed (%d)", -233);
+                NCNN_LOGE("  *  CUDA Convolution forward failed  Winograd cublasSgemmStridedBatched returned %d", (int)gemm_status);
                 return -233;
             }
 
             const int output_total = M * winograd_block_count;
             if (use_winograd43)
             {
-                convolution_winograd43_output_kernel<<<(output_total + 127) / 128, 128>>>(
+                convolution_winograd43_output_kernel<<<(output_total + 127) / 128, 128, 0, stream>>>(
                     static_cast<const float*>(output_workspace.gpu_data), bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
                     output_b, outw, outh, out_cstep, M, winograd_block_count, winograd_block_w, activation_type, param0, param1);
             }
             else
             {
-                convolution_winograd23_output_kernel<<<(output_total + 255) / 256, 256>>>(
+                convolution_winograd23_output_kernel<<<(output_total + 255) / 256, 256, 0, stream>>>(
                     static_cast<const float*>(output_workspace.gpu_data),
                     bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
                     output_b,
@@ -2065,7 +2132,7 @@ int Convolution_cuda::convolution_cuda(
         {
             if (use_im2col3x3)
             {
-                convolution_im2col3x3_kernel<<<dim3((N + 127) / 128, inch), 128>>>(
+                convolution_im2col3x3_kernel<<<dim3((N + 127) / 128, inch), 128, 0, stream>>>(
                     input_b, static_cast<float*>(input_workspace.gpu_data), inw, inh, in_cstep,
                     outw, N, stride_w, effective_pad_left, effective_pad_top, pad_value,
                     im2col_bias ? static_cast<const float*>(bias_blob.gpu_data) : 0, output_b, M, out_cstep);
@@ -2074,7 +2141,7 @@ int Convolution_cuda::convolution_cuda(
             {
                 const dim3 block(32, 16);
                 const dim3 grid((N + 255) / 256, (K + 15) / 16);
-                convolution_im2col_vec4_kernel<<<grid, block>>>(
+                convolution_im2col_vec4_kernel<<<grid, block, 0, stream>>>(
                     input_b,
                     static_cast<float*>(input_workspace.gpu_data),
                     inch, inh, inw, in_cstep,
@@ -2107,7 +2174,7 @@ int Convolution_cuda::convolution_cuda(
                                           output_b, out_cstep);
         if (status != CUBLAS_STATUS_SUCCESS)
         {
-            NCNN_LOGE("  *  CUDA Convolution forward failed  cuBLAS GEMM failed (%d)", -233);
+            NCNN_LOGE("  *  CUDA Convolution forward failed  cublasSgemm returned %d", (int)status);
             return -233;
         }
     }
@@ -2116,10 +2183,10 @@ int Convolution_cuda::convolution_cuda(
     {
         const int total = M * N * batch;
         const int threads = 256;
-        convolution_bias_activation_kernel<<<(total + threads - 1) / threads, threads>>>(
+        convolution_bias_activation_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
             output_data,
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0,
-            M, outh, outw, out_cstep,
+            M, outh * batch, outw, out_cstep,
             bias_term, activation_type,
             param0, param1);
 

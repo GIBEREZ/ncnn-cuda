@@ -96,7 +96,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int launch_maskedfill(const CudaMat& data, const CudaMat& mask, CudaMat& output_blob, T fill)
+    static int launch_maskedfill(const CudaMat& data, const CudaMat& mask, CudaMat& output_blob, T fill, cudaStream_t stream)
     {
         const MaskedFillLayout layout = maskedfill_layout(data, mask, output_blob);
         const unsigned int count = output_blob.w * output_blob.h * output_blob.d * output_blob.c;
@@ -105,22 +105,37 @@ namespace ncnn {
         const T* input = static_cast<const T*>(data.gpu_data);
         T* output = static_cast<T*>(output_blob.gpu_data);
         if (mask.elemsize == 1u)
-            maskedfill_kernel<<<blocks_per_grid, threads_per_block>>>(input, static_cast<const unsigned char*>(mask.gpu_data), output, fill, layout, count);
+            maskedfill_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, static_cast<const unsigned char*>(mask.gpu_data), output, fill, layout, count);
         else if (mask.elemsize == 2u)
-            maskedfill_kernel<<<blocks_per_grid, threads_per_block>>>(input, static_cast<const unsigned short*>(mask.gpu_data), output, fill, layout, count);
+            maskedfill_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, static_cast<const unsigned short*>(mask.gpu_data), output, fill, layout, count);
         else
-            maskedfill_kernel<<<blocks_per_grid, threads_per_block>>>(input, static_cast<const unsigned int*>(mask.gpu_data), output, fill, layout, count);
+            maskedfill_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, static_cast<const unsigned int*>(mask.gpu_data), output, fill, layout, count);
 
-        return static_cast<int>(cudaGetLastError());
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA MaskedFill forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
     }
 
-    int maskedfill_cuda(const CudaMat& data, const CudaMat& mask, CudaMat& output_blob, unsigned int fill_bits)
+    int maskedfill_cuda(const CudaMat& data, const CudaMat& mask, CudaMat& output_blob, unsigned int fill_bits, CudaCompute& cmd, const Option& opt)
     {
+        (void)opt;
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA MaskedFill forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (data.elemsize == 1u)
-            return launch_maskedfill(data, mask, output_blob, (unsigned char)fill_bits);
+            return launch_maskedfill(data, mask, output_blob, (unsigned char)fill_bits, stream);
         if (data.elemsize == 2u)
-            return launch_maskedfill(data, mask, output_blob, (unsigned short)fill_bits);
-        return launch_maskedfill(data, mask, output_blob, fill_bits);
+            return launch_maskedfill(data, mask, output_blob, (unsigned short)fill_bits, stream);
+        return launch_maskedfill(data, mask, output_blob, fill_bits, stream);
     }
 
 } // namespace ncnn

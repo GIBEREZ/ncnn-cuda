@@ -8,10 +8,13 @@
 
 #if NCNN_CUDA
 
+#include <mutex>
+
 namespace ncnn {
 
-    void* deconvolution1d_cuda_create_cublas_handle();
+    int deconvolution1d_cuda_create_cublas_handle(void*& dst);
     void deconvolution1d_cuda_destroy_cublas_handle(void* handle);
+
     int deconvolution1d_cuda(
         const CudaMat& input_blob,
         const CudaMat& weight_data,
@@ -30,9 +33,8 @@ namespace ncnn {
         float activation_param1,
         bool dynamic_weight,
         void* cublas_handle,
-        CudaMat& col_blob,
-        CudaMat& output_blob,
-        const Option& opt);
+        std::mutex& cublas_mutex,
+        CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
 
     class Deconvolution1D_cuda : public Deconvolution1D
     {
@@ -43,14 +45,17 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Deconvolution1D::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         CudaMat weight_blob;
         CudaMat bias_blob;
-        mutable CudaMat col_blob;
+        mutable std::mutex cublas_mutex;
         void* cublas_handle;
     };
 

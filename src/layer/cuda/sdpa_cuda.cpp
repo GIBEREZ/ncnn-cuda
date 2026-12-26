@@ -31,7 +31,7 @@ namespace ncnn {
         return ret;
     }
 
-    int SDPA_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int SDPA_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA SDPA forward  attn_mask=%d scale=%.6f kv_cache=%d int8_scale_term=%d", attn_mask, scale, kv_cache, int8_scale_term);
 
@@ -79,9 +79,12 @@ namespace ncnn {
         const int out_embed_dim = input_blobs[2].w;
         const int src_seqlen = input_blobs[0].h;
         const int num_heads = input_blobs[0].c;
-        const bool reuse_output = output_blob.gpu_data && output_blob.dims == 3 && output_blob.w == out_embed_dim
+        bool reuse_output = output_blob.gpu_data && output_blob.dims == 3 && output_blob.w == out_embed_dim
                                   && output_blob.h == src_seqlen && output_blob.c == num_heads
-                                  && output_blob.elemsize == elemsize && output_blob.allocator == opt.blob_cudaallocator;
+                                  && output_blob.elemsize == elemsize && output_blob.allocator == opt.blob_cudaallocator
+                                  && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1;
+        for (size_t i = 0; reuse_output && i < input_blobs.size(); i++)
+            reuse_output = output_blob.gpu_data != input_blobs[i].gpu_data;
         if (!reuse_output)
         {
             CudaMat output;
@@ -93,15 +96,10 @@ namespace ncnn {
             }
             output_blob = output;
         }
-        int ret;
-        {
-            // Queue each series of workspace writes and reads together on the legacy stream.
-            std::lock_guard<std::mutex> lock(submission_mutex);
-            ret = sdpa_cuda(input_blobs, output_blobs, opt);
-        }
+        const int ret = sdpa_cuda(input_blobs, output_blobs, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA SDPA forward failed  CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA SDPA forward failed  sdpa_cuda returned %d", ret);
             return ret;
         }
 

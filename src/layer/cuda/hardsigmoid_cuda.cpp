@@ -29,7 +29,7 @@ namespace ncnn {
         return HardSigmoid::load_param(pd);
     }
 
-    int HardSigmoid_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int HardSigmoid_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA HardSigmoid forward  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
 
@@ -63,10 +63,10 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = hardsigmoid_cuda(input_blob, output_blob, alpha, beta, lower, upper, opt);
+        const int ret = hardsigmoid_cuda(input_blob, output_blob, alpha, beta, lower, upper, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA HardSigmoid forward failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA HardSigmoid forward failed  hardsigmoid_cuda returned %d", ret);
             return ret;
         }
 
@@ -76,7 +76,7 @@ namespace ncnn {
         return 0;
     }
 
-    int HardSigmoid_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int HardSigmoid_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA HardSigmoid inplace  alpha=%.4f beta=%.4f lower=%.4f upper=%.4f", alpha, beta, lower, upper);
 
@@ -91,10 +91,10 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = hardsigmoid_cuda(input_blob, input_blob, alpha, beta, lower, upper, opt);
+        const int ret = hardsigmoid_cuda(input_blob, input_blob, alpha, beta, lower, upper, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  kernel launch failed");
+            NCNN_LOGE("  *  CUDA HardSigmoid inplace failed  hardsigmoid_cuda returned %d", ret);
             return ret;
         }
 

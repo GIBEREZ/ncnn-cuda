@@ -43,7 +43,7 @@ __global__ void tile_repeat_kernel(const T* __restrict__ input_blob, T* __restri
 }
 
 template<typename T>
-int tile_repeat_contiguous(const CudaMat& input_blob, CudaMat& output_blob, size_t count_bytes, size_t span_bytes, unsigned repeats)
+int tile_repeat_contiguous(const CudaMat& input_blob, CudaMat& output_blob, size_t count_bytes, size_t span_bytes, unsigned repeats, cudaStream_t stream)
 {
     // CudaMat bounds the total element count by INT_MAX.
     const unsigned count = (unsigned)(count_bytes / sizeof(T));
@@ -54,7 +54,7 @@ int tile_repeat_contiguous(const CudaMat& input_blob, CudaMat& output_blob, size
     // enough blocks, reuse each load for up to four stores in the usual case.
     const unsigned splits = blocks_x < 128 ? repeats : (repeats + 3) / 4;
     const dim3 blocks_per_grid(blocks_x, splits > 65535 ? 65535 : splits);
-    tile_repeat_kernel<T><<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
+    tile_repeat_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const T*>(input_blob.gpu_data),
                                                                  static_cast<T*>(output_blob.gpu_data), count, span, repeats);
     return tile_check_launch();
 }
@@ -144,7 +144,7 @@ bool tile_cuda_use_vector(const CudaMat& input_blob, const CudaMat& output_blob)
 }
 
 template<typename T>
-int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d)
+int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, cudaStream_t stream)
 {
     const int vector_width = (int)(sizeof(T) / input_blob.elemsize);
     const int in_w = input_blob.w / vector_width;
@@ -163,7 +163,7 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     if (rows <= 65535 && output_blob.c <= 65535)
     {
         const dim3 blocks_per_grid(blocks_x, rows, output_blob.c);
-        tile_copy_kernel<T><<<blocks_per_grid, threads_per_block>>>(src, dst,
+        tile_copy_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst,
                                                   in_w, input_blob.h, input_blob.d, input_blob.c, in_cstep,
                                                   out_w, output_blob.h, output_blob.d, out_cstep,
                                                   repeat_w, repeat_h, repeat_d);
@@ -172,7 +172,7 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     {
         const unsigned total = (unsigned)out_w * rows * output_blob.c;
         const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
-        tile_copy_flat_kernel<T><<<blocks_per_grid, threads_per_block>>>(src, dst,
+        tile_copy_flat_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst,
                                                            in_w, input_blob.h, input_blob.d, input_blob.c, in_cstep,
                                                            out_w, output_blob.h, output_blob.d, out_cstep,
                                                            repeat_w, repeat_h, repeat_d, total);
@@ -184,10 +184,21 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
 
 } // namespace
 
-int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c)
+int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int repeat_h, int repeat_d, int repeat_c, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Tile forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (input_blob.gpu_data == 0 || output_blob.gpu_data == 0)
+    {
+        NCNN_LOGE("  *  CUDA Tile forward failed  input or output storage is missing");
         return -1;
+    }
 
     const size_t plane = (size_t)input_blob.w * input_blob.h * input_blob.d;
     const size_t out_plane = (size_t)output_blob.w * output_blob.h * output_blob.d;
@@ -211,12 +222,12 @@ int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int
         // repeated span must allow the chosen vector load and store.
         const uintptr_t alignment = (uintptr_t)input_blob.gpu_data | (uintptr_t)output_blob.gpu_data | span_bytes;
         if ((alignment & 15) == 0)
-            return tile_repeat_contiguous<uint4>(input_blob, output_blob, count_bytes, span_bytes, repeats);
+            return tile_repeat_contiguous<uint4>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
         if ((alignment & 7) == 0)
-            return tile_repeat_contiguous<uint2>(input_blob, output_blob, count_bytes, span_bytes, repeats);
+            return tile_repeat_contiguous<uint2>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
         if ((alignment & 3) == 0)
-            return tile_repeat_contiguous<unsigned>(input_blob, output_blob, count_bytes, span_bytes, repeats);
-        return tile_repeat_contiguous<unsigned short>(input_blob, output_blob, count_bytes, span_bytes, repeats);
+            return tile_repeat_contiguous<unsigned>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
+        return tile_repeat_contiguous<unsigned short>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
     }
 
     // Mixed axes and pitched channels gather each valid output directly.
@@ -225,12 +236,12 @@ int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int
     if (input_blob.elemsize == 2u)
     {
         if (vectorized)
-            return tile_cuda_launch<ushort4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
-        return tile_cuda_launch<unsigned short>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
+            return tile_cuda_launch<ushort4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
+        return tile_cuda_launch<unsigned short>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
     }
     if (vectorized)
-        return tile_cuda_launch<float4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
-    return tile_cuda_launch<float>(input_blob, output_blob, repeat_w, repeat_h, repeat_d);
+        return tile_cuda_launch<float4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
+    return tile_cuda_launch<float>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
 }
 
 } // namespace ncnn

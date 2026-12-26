@@ -33,7 +33,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Erf_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Erf_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Erf forward");
 
@@ -52,10 +52,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = erf_cuda(input_blob, output_blob, opt);
+        const int ret = erf_cuda(input_blob, output_blob, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Erf forward failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA Erf forward failed  erf_cuda returned %d", ret);
             return ret;
         }
 
@@ -65,7 +65,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Erf_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Erf_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Erf inplace");
 
@@ -75,10 +75,10 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = erf_cuda_inplace(input_blob, opt);
+        const int ret = erf_cuda_inplace(input_blob, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Erf inplace failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA Erf inplace failed  erf_cuda_inplace returned %d", ret);
             return ret;
         }
 

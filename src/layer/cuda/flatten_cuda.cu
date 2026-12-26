@@ -57,7 +57,7 @@ __global__ void flatten_channel_copy_kernel(const T* __restrict__ bottom_blob_da
 }
 
 template<typename T, typename Vec4>
-static int flatten_copy_cuda(const CudaMat& input_blob, CudaMat& output_blob)
+static int flatten_copy_cuda(const CudaMat& input_blob, CudaMat& output_blob, cudaStream_t stream)
 {
     const T* input = static_cast<const T*>(input_blob.gpu_data);
     T* output = static_cast<T*>(output_blob.gpu_data);
@@ -68,14 +68,14 @@ static int flatten_copy_cuda(const CudaMat& input_blob, CudaMat& output_blob)
         const int channels_per_block = block_size / channel_size;
         const dim3 threads_per_block(channel_size, channels_per_block);
         const int blocks_per_grid = (input_blob.c - 1) / channels_per_block + 1;
-        flatten_short_channels_kernel<<<blocks_per_grid, threads_per_block>>>(input, output, input_blob.cstep, input_blob.c);
+        flatten_short_channels_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, input_blob.cstep, input_blob.c);
     }
     else
     {
         const int threads_per_block = block_size;
         const int vector_count = channel_size >> 2;
         const dim3 blocks_per_grid((vector_count + threads_per_block - 1) / threads_per_block, std::min(input_blob.c, 65535));
-        flatten_channel_copy_kernel<T, Vec4><<<blocks_per_grid, threads_per_block>>>(input, output, channel_size, input_blob.cstep, input_blob.c);
+        flatten_channel_copy_kernel<T, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, channel_size, input_blob.cstep, input_blob.c);
     }
 
     const cudaError_t err = cudaGetLastError();
@@ -88,13 +88,21 @@ static int flatten_copy_cuda(const CudaMat& input_blob, CudaMat& output_blob)
     return 0;
 }
 
-int flatten_cuda(const CudaMat& input_blob, CudaMat& output_blob)
+int flatten_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Flatten forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (input_blob.elemsize == 4u)
-        return flatten_copy_cuda<float, float4>(input_blob, output_blob);
+        return flatten_copy_cuda<float, float4>(input_blob, output_blob, stream);
     if (input_blob.elemsize == 2u)
-        return flatten_copy_cuda<unsigned short, ushort4>(input_blob, output_blob);
-    return flatten_copy_cuda<unsigned char, uchar4>(input_blob, output_blob);
+        return flatten_copy_cuda<unsigned short, ushort4>(input_blob, output_blob, stream);
+    return flatten_copy_cuda<unsigned char, uchar4>(input_blob, output_blob, stream);
 }
 
 } // namespace ncnn

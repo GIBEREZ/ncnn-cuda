@@ -43,7 +43,7 @@ namespace ncnn {
         if (data.empty())
             return deconvolutiondepthwise_cuda_error(-100, "flattening model data failed");
 
-        // A ModelBin view may expire before create_pipeline. Its final element
+        // A ModelBin view may expire before upload_model. Its final element
         // can be at the end of a mapping, with no readable alignment padding.
         if (!data.refcount)
         {
@@ -134,7 +134,7 @@ namespace ncnn {
         return float32_to_float16(value);
     }
 
-    static int upload_model_data(const Mat& data, CudaMat& device, bool narrow, bool bf16)
+    static int upload_model_data(const Mat& data, CudaMat& device, bool narrow, bool bf16, CudaTransfer& cmd, const Option& opt)
     {
         if (data.empty() || (!narrow && data.elemsize != 4u))
             return deconvolutiondepthwise_cuda_error(-1, "missing or incompatible model storage");
@@ -149,52 +149,44 @@ namespace ncnn {
             for (int i = 0; i < data.w; i++)
                 dst[i] = bf16 ? float32_to_bfloat16(data[i]) : deconvolutiondepthwise_fp16_weight(data[i]);
         }
-        host.cstep = host.w;
-        device = CudaMat(host);
+        cmd.record_upload(host, device, opt);
         if (device.empty() || !device.gpu_data)
             return deconvolutiondepthwise_cuda_error(-100, "model upload failed");
         return 0;
     }
 
-    int DeconvolutionDepthWise_cuda::prepare_model(Storage storage) const
+    int DeconvolutionDepthWise_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
-        if (weight_storage == storage)
+        if (dynamic_weight)
             return 0;
-        if (weight_storage != Unprepared && (weight_data.empty() || weight_data.elemsize == 2u || bias_data.elemsize == 2u))
+        const Storage storage = pipeline_storage(opt);
+        if (weight_storage != Unprepared && weight_storage != storage && (weight_data.elemsize == 2u || bias_data.elemsize == 2u))
             return deconvolutiondepthwise_cuda_error(-1, "reload the model to change its weight storage");
 
+        // FP16/BF16 filters have already been explicitly converted on the host.
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
         CudaMat weights;
         CudaMat bias;
-        int ret = upload_model_data(weight_data, weights, storage != WeightFP32, storage == WeightBF16);
+        int ret = upload_model_data(weight_data, weights, storage != WeightFP32, storage == WeightBF16, cmd, opt_upload);
         if (ret == 0 && bias_term)
-            ret = upload_model_data(bias_data, bias, storage != WeightFP32, storage == WeightBF16);
+            ret = upload_model_data(bias_data, bias, storage != WeightFP32, storage == WeightBF16, cmd, opt_upload);
         if (ret != 0)
             return ret;
 
         weight_blob = weights;
         bias_blob = bias;
         weight_storage = storage;
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+        }
         return 0;
     }
 
-    int DeconvolutionDepthWise_cuda::create_pipeline(const Option& opt)
-    {
-        if (dynamic_weight)
-            return 0;
-        const int ret = prepare_model(pipeline_storage(opt));
-        if (ret != 0)
-            return ret;
-        weight_data.release();
-        bias_data.release();
-        return 0;
-    }
-
-    int DeconvolutionDepthWise_cuda::upload_model(const Option& opt)
-    {
-        return create_pipeline(opt);
-    }
-
-    int DeconvolutionDepthWise_cuda::run(const CudaMat& input_blob, const CudaMat& weights, const CudaMat& bias, CudaMat& output_blob, const Option& opt) const
+    int DeconvolutionDepthWise_cuda::run(const CudaMat& input_blob, const CudaMat& weights, const CudaMat& bias, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         if ((activation_type == 2 && activation_params.w < 1) || ((activation_type == 3 || activation_type == 6) && activation_params.w < 2))
             return deconvolutiondepthwise_cuda_error(-1, "missing activation parameters");
@@ -278,7 +270,8 @@ namespace ncnn {
                 return deconvolutiondepthwise_cuda_error(-100, "output allocation failed");
         }
 
-        const int ret = deconvolutiondepthwise_cuda(*this, input_blob, weights, bias, output, crop_left, crop_top, opt);
+        const bool weight_bf16 = dynamic_weight ? opt.use_bf16_storage : weight_storage == WeightBF16;
+        const int ret = deconvolutiondepthwise_cuda(*this, input_blob, weights, bias, output, crop_left, crop_top, weight_bf16, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed  deconvolutiondepthwise_cuda returned %d", ret);
@@ -297,7 +290,7 @@ namespace ncnn {
                && (input_blob.elemsize == 4u || (input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)));
     }
 
-    int DeconvolutionDepthWise_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int DeconvolutionDepthWise_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA DeconvolutionDepthWise forward  kernel=%dx%d dilation=%dx%d stride=%dx%d group=%d activation=%d",
                   kernel_w, kernel_h, dilation_w, dilation_h, stride_w, stride_h, group, activation_type);
@@ -312,40 +305,15 @@ namespace ncnn {
             || (size_t)weight_data_size != (size_t)(inch / group) * num_output * kernel_w * kernel_h)
             return deconvolutiondepthwise_cuda_error(-100, "filter does not match the input channels");
 
-        // Direct callers can omit create_pipeline. Keep the selected data alive
-        // across concurrent calls that request a different precision.
-        if (!weight_data.empty())
-        {
-            CudaMat weights;
-            CudaMat bias;
-            {
-                MutexLockGuard guard(weight_mutex);
-                const int ret = prepare_model(pipeline_storage(opt));
-                if (ret != 0)
-                    return ret;
-                weights = weight_blob;
-                bias = bias_blob;
-            }
-            return run(input_blob, weights, bias, output_blob, opt);
-        }
-
         if (weight_storage == Unprepared || weight_blob.empty() || (bias_term && bias_blob.empty()))
             return deconvolutiondepthwise_cuda_error(-100, "weights or bias unavailable");
-        if (weight_storage != WeightFP32)
-        {
-            if (input_blob.elemsize == 2u && opt.use_bf16_storage != (weight_storage == WeightBF16))
-                return deconvolutiondepthwise_cuda_error(-1, "incompatible pipeline and input storage");
+        if (weight_storage != WeightFP32 && input_blob.elemsize == 2u && opt.use_bf16_storage != (weight_storage == WeightBF16))
+            return deconvolutiondepthwise_cuda_error(-1, "incompatible pipeline and input storage");
 
-            Option execution = opt;
-            execution.use_bf16_storage = weight_storage == WeightBF16;
-            execution.use_fp16_storage = weight_storage == WeightFP16;
-            return run(input_blob, weight_blob, bias_blob, output_blob, execution);
-        }
-
-        return run(input_blob, weight_blob, bias_blob, output_blob, opt);
+        return run(input_blob, weight_blob, bias_blob, output_blob, cmd, opt);
     }
 
-    int DeconvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int DeconvolutionDepthWise_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (!dynamic_weight)
         {
@@ -353,7 +321,7 @@ namespace ncnn {
                 return deconvolutiondepthwise_cuda_error(-100, "missing input");
 
             output_blobs.resize(1);
-            return forward(input_blobs[0], output_blobs[0], opt);
+            return forward(input_blobs[0], output_blobs[0], cmd, opt);
         }
 
         NCNN_LOGE("  *  Running CUDA DeconvolutionDepthWise forward  dynamic=1 dilation=%dx%d stride=%dx%d group=%d activation=%d",
@@ -377,7 +345,7 @@ namespace ncnn {
             return deconvolutiondepthwise_cuda_error(-100, "invalid dynamic bias dimensions or storage");
 
         output_blobs.resize(1);
-        return run(input, weights, bias, output_blobs[0], opt);
+        return run(input, weights, bias, output_blobs[0], cmd, opt);
     }
 
 } // namespace ncnn

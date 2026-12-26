@@ -64,8 +64,17 @@ namespace ncnn {
         }
     }
 
-    int bnll_cuda_inplace(CudaMat& input_blob)
+    int bnll_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
+        (void)opt;
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA BNLL inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         int size = input_blob.total();
 
         int threads_per_block = 256;
@@ -73,7 +82,7 @@ namespace ncnn {
         int total_threads_needed = (size + vec_size - 1) / vec_size;
         int blocks_per_grid = (total_threads_needed + threads_per_block - 1) / threads_per_block;
 
-        bnll_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<float*>(input_blob.gpu_data), size);
+        bnll_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<float*>(input_blob.gpu_data), size);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {

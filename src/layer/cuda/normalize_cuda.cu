@@ -328,7 +328,7 @@ static __global__ void normalize_global_kernel(T* data, const float* scale, floa
     }
 }
 
-int Normalize_cuda::normalize_cuda_inplace(CudaMat& input_blob, const Option& opt) const
+int Normalize_cuda::normalize_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
 {
     if (input_blob.empty() || !input_blob.gpu_data || input_blob.cstep < (size_t)input_blob.w * input_blob.h * input_blob.d)
     {
@@ -351,15 +351,23 @@ int Normalize_cuda::normalize_cuda_inplace(CudaMat& input_blob, const Option& op
     }
 
     if (input_blob.elemsize == sizeof(float))
-        return normalize_cuda_launch<float>(input_blob);
+        return normalize_cuda_launch<float>(input_blob, cmd, opt);
     if (opt.use_bf16_storage)
-        return normalize_cuda_launch<NormalizeStorage16<true>>(input_blob);
-    return normalize_cuda_launch<NormalizeStorage16<false>>(input_blob);
+        return normalize_cuda_launch<NormalizeStorage16<true>>(input_blob, cmd, opt);
+    return normalize_cuda_launch<NormalizeStorage16<false>>(input_blob, cmd, opt);
 }
 
 template<class T>
-int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
+int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Normalize inplace failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     int size = input_blob.w * input_blob.h * input_blob.d;
     int channels = input_blob.c;
     size_t cstep = input_blob.cstep;
@@ -374,15 +382,15 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
     {
         constexpr int threads_per_block = 256;
         if (size <= 128)
-            normalize_spatial_channel_kernel<32><<<channels, 32>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
+            normalize_spatial_channel_kernel<32><<<channels, 32, 0, stream>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
         else if (vectorized && size <= threads_per_block * 4)
-            normalize_spatial_cached_kernel<1><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+            normalize_spatial_cached_kernel<1><<<channels, threads_per_block, 0, stream>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
         else if (vectorized && size <= threads_per_block * 8)
-            normalize_spatial_cached_kernel<2><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+            normalize_spatial_cached_kernel<2><<<channels, threads_per_block, 0, stream>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
         else if (vectorized && size <= threads_per_block * 16)
-            normalize_spatial_cached_kernel<4><<<channels, threads_per_block>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
+            normalize_spatial_cached_kernel<4><<<channels, threads_per_block, 0, stream>>>(data, scale, cstep, size, eps, eps_mode, channel_shared);
         else
-            normalize_spatial_channel_kernel<threads_per_block><<<channels, threads_per_block>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
+            normalize_spatial_channel_kernel<threads_per_block><<<channels, threads_per_block, 0, stream>>>(data, data, scale, cstep, size, eps, eps_mode, channel_shared);
     }
     else if (!across_spatial && across_channel)
     {
@@ -391,13 +399,13 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
         constexpr int rows = threads_per_block / columns;
         const int blocks_per_grid = (size - 1) / columns + 1;
         if (channels <= 8)
-            normalize_channel_tile_kernel<threads_per_block, 8><<<(size - 1) / threads_per_block + 1, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+            normalize_channel_tile_kernel<threads_per_block, 8><<<(size - 1) / threads_per_block + 1, threads_per_block, 0, stream>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
         else if (channels <= rows * 4)
-            normalize_channel_tile_kernel<columns, 4><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+            normalize_channel_tile_kernel<columns, 4><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
         else if (channels <= rows * 8)
-            normalize_channel_tile_kernel<columns, 8><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+            normalize_channel_tile_kernel<columns, 8><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
         else
-            normalize_channel_tile_kernel<columns, 0><<<blocks_per_grid, threads_per_block>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
+            normalize_channel_tile_kernel<columns, 0><<<blocks_per_grid, threads_per_block, 0, stream>>>(data, scale, cstep, channels, size, eps, eps_mode, channel_shared);
     }
     else
     {
@@ -405,19 +413,22 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
         const size_t count = (size_t)(vectorized ? size / 4 : size) * channels;
         if (count <= threads_per_block * 2)
         {
-            normalize_global_kernel<NormalizePhase::Single><<<1, threads_per_block>>>(
+            normalize_global_kernel<NormalizePhase::Single><<<1, threads_per_block, 0, stream>>>(
                 data, scale, nullptr, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
         }
         else
         {
+            CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
+            if (!allocator)
+            {
+                NCNN_LOGE("  *  CUDA Normalize inplace failed  no stream workspace allocator");
+                return -100;
+            }
+            CudaMat coeff_cuda(threads_per_block, sizeof(float), allocator);
             if (coeff_cuda.empty())
             {
-                coeff_cuda.create(threads_per_block);
-                if (coeff_cuda.empty())
-                {
-                    NCNN_LOGE("  *  CUDA Normalize inplace failed  FP32 partial sum allocation failed");
-                    return -100;
-                }
+                NCNN_LOGE("  *  CUDA Normalize inplace failed  FP32 partial sum allocation failed");
+                return -100;
             }
             float* partials = static_cast<float*>(coeff_cuda.gpu_data);
             // Bound the partials by one block, so every block can reduce
@@ -463,7 +474,7 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
                 void* args[] = {&data, &scale, &partials, &cstep, &channels, &size, &eps_arg, &mode, &shared, &vectorized};
                 error = cudaLaunchCooperativeKernel(
                     reinterpret_cast<void*>(normalize_global_kernel<NormalizePhase::Cooperative, T>),
-                    dim3(blocks_per_grid), dim3(threads_per_block), args, 0, cudaStreamLegacy);
+                    dim3(blocks_per_grid), dim3(threads_per_block), args, 0, stream);
                 if (error != cudaSuccess)
                 {
                     NCNN_LOGE("  *  CUDA Normalize inplace failed  cooperative kernel launch failed  %s", cudaGetErrorString(error));
@@ -472,7 +483,7 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
             }
             else
             {
-                normalize_global_kernel<NormalizePhase::Sum><<<blocks_per_grid, threads_per_block>>>(
+                normalize_global_kernel<NormalizePhase::Sum><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     data, scale, partials, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
                 error = cudaGetLastError();
                 if (error != cudaSuccess)
@@ -480,7 +491,7 @@ int Normalize_cuda::normalize_cuda_launch(CudaMat& input_blob) const
                     NCNN_LOGE("  *  CUDA Normalize inplace failed  sum kernel launch failed  %s", cudaGetErrorString(error));
                     return -1;
                 }
-                normalize_global_kernel<NormalizePhase::Apply><<<blocks_per_grid, threads_per_block>>>(
+                normalize_global_kernel<NormalizePhase::Apply><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     data, scale, partials, cstep, channels, size, eps, eps_mode, channel_shared, vectorized);
             }
         }

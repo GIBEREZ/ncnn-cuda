@@ -4,6 +4,7 @@
 #include "gridsample_cuda.h"
 
 #if NCNN_CUDA
+
 namespace ncnn {
 
     GridSample_cuda::GridSample_cuda()
@@ -13,7 +14,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int GridSample_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int GridSample_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GridSample forward  sample_type=%d padding_mode=%d align_corner=%d permute_fusion=%d",
                   sample_type, padding_mode, align_corner, permute_fusion);
@@ -63,7 +64,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = gridsample_cuda(input_blob, grid, output_blob, sample_type, padding_mode, align_corner, permute_fusion, opt.use_bf16_storage);
+        const int ret = gridsample_cuda(input_blob, grid, output_blob, sample_type, padding_mode, align_corner, permute_fusion, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA GridSample forward failed  gridsample_cuda returned %d", ret);
@@ -78,4 +79,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

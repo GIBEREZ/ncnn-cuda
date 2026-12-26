@@ -74,7 +74,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16, bool vectorized>
-    static void log_launch(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv)
+    static void log_launch(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv, cudaStream_t stream)
     {
         constexpr unsigned width = vectorized ? 16 / sizeof(T) : 1;
         const unsigned plane = (unsigned)input_blob.w * input_blob.h * input_blob.d;
@@ -84,20 +84,28 @@ namespace ncnn {
         const unsigned count = dense ? groups : groups * input_blob.c;
         const unsigned threads_per_block = 256;
         const unsigned blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
-        log_kernel<T, bf16, vectorized><<<blocks_per_grid, threads_per_block>>>(
+        log_kernel<T, bf16, vectorized><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
             count, groups, span, input_blob.cstep, output_blob.cstep, scale, shift, log_base_inv);
     }
 
     template<bool vectorized>
-    static int log_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv, const Option& opt, const char* path)
+    static int log_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv, const char* path, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Log %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            log_launch<float, false, vectorized>(input_blob, output_blob, scale, shift, log_base_inv);
+            log_launch<float, false, vectorized>(input_blob, output_blob, scale, shift, log_base_inv, stream);
         else if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-            log_launch<unsigned short, true, vectorized>(input_blob, output_blob, scale, shift, log_base_inv);
+            log_launch<unsigned short, true, vectorized>(input_blob, output_blob, scale, shift, log_base_inv, stream);
         else if (input_blob.elemsize == 2u && opt.use_fp16_storage)
-            log_launch<unsigned short, false, vectorized>(input_blob, output_blob, scale, shift, log_base_inv);
+            log_launch<unsigned short, false, vectorized>(input_blob, output_blob, scale, shift, log_base_inv, stream);
         else
         {
             NCNN_LOGE("  *  CUDA Log %s failed  expected FP32, FP16 or BF16 with matching storage options", path);
@@ -113,18 +121,18 @@ namespace ncnn {
         return 0;
     }
 
-    int log_cuda(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv, const Option& opt)
+    int log_cuda(const CudaMat& input_blob, CudaMat& output_blob, float scale, float shift, float log_base_inv, CudaCompute& cmd, const Option& opt)
     {
         if (log_vector_aligned(input_blob) && log_vector_aligned(output_blob))
-            return log_dispatch<true>(input_blob, output_blob, scale, shift, log_base_inv, opt, "forward");
-        return log_dispatch<false>(input_blob, output_blob, scale, shift, log_base_inv, opt, "forward");
+            return log_dispatch<true>(input_blob, output_blob, scale, shift, log_base_inv, "forward", cmd, opt);
+        return log_dispatch<false>(input_blob, output_blob, scale, shift, log_base_inv, "forward", cmd, opt);
     }
 
-    int log_cuda_inplace(CudaMat& input_blob, float scale, float shift, float log_base_inv, const Option& opt)
+    int log_cuda_inplace(CudaMat& input_blob, float scale, float shift, float log_base_inv, CudaCompute& cmd, const Option& opt)
     {
         if (log_vector_aligned(input_blob))
-            return log_dispatch<true>(input_blob, input_blob, scale, shift, log_base_inv, opt, "inplace");
-        return log_dispatch<false>(input_blob, input_blob, scale, shift, log_base_inv, opt, "inplace");
+            return log_dispatch<true>(input_blob, input_blob, scale, shift, log_base_inv, "inplace", cmd, opt);
+        return log_dispatch<false>(input_blob, input_blob, scale, shift, log_base_inv, "inplace", cmd, opt);
     }
 
 } // namespace ncnn

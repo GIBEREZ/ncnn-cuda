@@ -36,7 +36,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Unfold_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Unfold_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Unfold forward  kernel=%dx%d dilation=%dx%d stride=%dx%d pad=%d,%d,%d,%d",
                   kernel_w, kernel_h, dilation_w, dilation_h, stride_w, stride_h, pad_left, pad_right, pad_top, pad_bottom);
@@ -78,7 +78,7 @@ namespace ncnn {
         }
 
         const unsigned short pad_value16 = use16 ? (opt.use_bf16_storage ? float32_to_bfloat16(pad_value) : float32_to_float16(pad_value)) : 0;
-        const int ret = unfold_cuda(input_blob, output_blob, *this, outw, left, top, pad_value16);
+        const int ret = unfold_cuda(input_blob, output_blob, *this, outw, left, top, pad_value16, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Unfold forward failed  unfold_cuda returned %d", ret);

@@ -40,6 +40,11 @@ namespace ncnn {
 
     int InnerProduct_cuda::load_model(const ModelBin& mb)
     {
+        weight_blob.release();
+        bias_blob.release();
+        if (num_output <= 0 || weight_data_size <= 0 || weight_data_size % num_output != 0)
+            return -1;
+
         Mat weights = mb.load(weight_data_size, 0);
         if (weights.empty())
             return -100;
@@ -53,7 +58,8 @@ namespace ncnn {
         }
 
 #if NCNN_INT8
-        CudaMat device_descales;
+        descale_blob.release();
+        descale_data.release();
         float scale = 1.f;
         if (int8_scale_term)
         {
@@ -84,29 +90,58 @@ namespace ncnn {
                 return -100;
             for (int p = 0; p < num_output; p++)
                 descales[p] = scales[p] == 0.f ? 0.f : 1.f / (scale * scales[p]);
-            device_descales = CudaMat(descales);
-            if (device_descales.empty())
-                return -100;
+            descale_data = descales;
         }
-#endif
-        // Serialized 1-D arrays are padded to four bytes, whereas CudaMat aligns to sixteen.
-        // Limit the upload to the logical array even when the model reader returns a view.
-        weights.cstep = weights.w;
-        bias.cstep = bias.w;
-        const CudaMat device_weights(weights);
-        const CudaMat device_bias(bias);
-        if (device_weights.empty() || (bias_term && device_bias.empty()))
-            return -100;
-        weight_blob = device_weights;
-        bias_blob = device_bias;
-#if NCNN_INT8
-        descale_blob = device_descales;
         input_scale = scale;
 #endif
+        weight_data = weights;
+        bias_data = bias;
         return 0;
     }
 
-    int InnerProduct_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int InnerProduct_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(weight_data, weight_blob, opt_upload);
+        if (weight_blob.empty())
+        {
+            NCNN_LOGE("  *  CUDA InnerProduct upload_model failed  weight_data upload failed");
+            return -100;
+        }
+        if (bias_term)
+        {
+            cmd.record_upload(bias_data, bias_blob, opt_upload);
+            if (bias_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+#if NCNN_INT8
+        if (int8_scale_term)
+        {
+            cmd.record_upload(descale_data, descale_blob, opt_upload);
+            if (descale_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct upload_model failed  descale_data upload failed");
+                return -100;
+            }
+        }
+#endif
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+#if NCNN_INT8
+            descale_data.release();
+#endif
+        }
+        return 0;
+    }
+
+    int InnerProduct_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA InnerProduct forward  num_output=%d bias=%d activation=%d weight_bits=%d", num_output, bias_term, activation_type, (int)(weight_blob.elemsize * 8));
         if (input_blob.empty() || weight_blob.empty() || (bias_term && bias_blob.empty()))
@@ -156,44 +191,26 @@ namespace ncnn {
 
         const float param0 = activation_params.w > 0 ? activation_params[0] : 0.f;
         const float param1 = activation_params.w > 1 ? activation_params[1] : 0.f;
-        int err;
 #if NCNN_INT8
         if (int8)
         {
-            const int spatial = input_blob.w * input_blob.h * input_blob.d;
-            CudaMat packed = input_blob;
-            if (input_blob.elemsize != 1u || (input_blob.c > 1 && input_blob.cstep != (size_t)spatial))
+            const int ret = innerproduct_cuda_int8(input_blob, output_blob, weight_blob, bias_blob, descale_blob, num_input,
+                                                   input_scale, activation_type, param0, param1, cmd, opt);
+            if (ret != 0)
             {
-                CudaAllocator* allocator = opt.workspace_cudaallocator;
-                if (!allocator && opt.use_local_pool_allocator)
-                {
-                    int device;
-                    if (cudaGetDevice(&device) == cudaSuccess)
-                        allocator = CudaAllocator::get_device_pool(device);
-                }
-                packed.create(num_input * rows, (size_t)1u, allocator);
-                if (packed.empty())
-                {
-                    NCNN_LOGE("  *  CUDA InnerProduct forward failed  quantized input allocation failed");
-                    return -100;
-                }
-                err = innerproduct_cuda_pack_input(input_blob, packed, input_scale);
-                if (err != cudaSuccess)
-                {
-                    NCNN_LOGE("  *  CUDA InnerProduct forward failed  input packing: %s", cudaGetErrorString((cudaError_t)err));
-                    return -1;
-                }
+                NCNN_LOGE("  *  CUDA InnerProduct forward failed  innerproduct_cuda_int8 returned %d", ret);
+                return ret;
             }
-            err = innerproduct_cuda_int8(packed, output_blob, weight_blob, bias_blob, descale_blob, num_input,
-                                         opt.use_int8_arithmetic && opt.use_int8_storage, activation_type, param0, param1);
         }
         else
 #endif
-            err = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, num_input, activation_type, param0, param1, opt);
-        if (err != cudaSuccess)
         {
-            NCNN_LOGE("  *  CUDA InnerProduct forward failed  kernel launch: %s", cudaGetErrorString((cudaError_t)err));
-            return -1;
+            const int ret = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, num_input, activation_type, param0, param1, cmd, opt);
+            if (ret != 0)
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct forward failed  innerproduct_cuda returned %d", ret);
+                return ret;
+            }
         }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);

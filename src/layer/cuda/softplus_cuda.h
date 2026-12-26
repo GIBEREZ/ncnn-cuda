@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int softplus_cuda_inplace(CudaMat& input_blob, const Option& opt);
+    int softplus_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt);
 
     class Softplus_cuda : public Softplus
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         Softplus_cuda();
 
         using Softplus::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

@@ -10,7 +10,8 @@
 
 namespace ncnn {
 
-    int crop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset);
+    int crop_cuda_read_params(const CudaMat& reference_blob, int required, int* param_data, CudaCompute& cmd, const Option& opt);
+    int crop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, CudaCompute& cmd, const Option& opt);
 
     class Crop_cuda : public Crop
     {
@@ -18,11 +19,11 @@ namespace ncnn {
         Crop_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
-        int forward_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaAllocator* allocator) const;
+        int forward_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaCompute& cmd, const Option& opt) const;
     };
 
 } // namespace ncnn

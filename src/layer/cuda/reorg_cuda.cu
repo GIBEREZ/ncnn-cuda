@@ -188,12 +188,12 @@ namespace ncnn {
         }
 
         template<typename T>
-        static int reorg_launch_generic(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
+        static int reorg_launch_generic(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode, cudaStream_t stream)
         {
             const size_t total = (size_t)output_blob.w * output_blob.h * output_blob.c;
             const int threads_per_block = 256;
             const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
-            reorg_generic_kernel<<<blocks_per_grid, threads_per_block>>>(
+            reorg_generic_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data),
                 static_cast<T*>(output_blob.gpu_data),
                 input_blob.w,
@@ -211,7 +211,7 @@ namespace ncnn {
     } // namespace
 
     template<typename T, typename Vec2, typename Vec4>
-    static int launch_reorg(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
+    static int launch_reorg(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode, cudaStream_t stream)
     {
         const T* bottom = static_cast<const T*>(input_blob.gpu_data);
         T* top = static_cast<T*>(output_blob.gpu_data);
@@ -220,10 +220,10 @@ namespace ncnn {
         {
             const size_t width = (size_t)input_blob.w * input_blob.h * sizeof(T);
             const cudaError_t err = cudaMemcpy2DAsync(top, output_blob.cstep * sizeof(T), bottom, input_blob.cstep * sizeof(T),
-                                                      width, input_blob.c, cudaMemcpyDeviceToDevice, 0);
+                                                      width, input_blob.c, cudaMemcpyDeviceToDevice, stream);
             if (err != cudaSuccess)
             {
-                NCNN_LOGE("  *  CUDA Reorg forward failed  CUDA device copy failed: %s", cudaGetErrorString(err));
+                NCNN_LOGE("  *  CUDA Reorg forward failed  cudaMemcpy2DAsync failed  %s", cudaGetErrorString(err));
                 return -1;
             }
             return 0;
@@ -238,13 +238,13 @@ namespace ncnn {
             const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
             if (mode == 0)
             {
-                reorg_stride2_kernel<0, Vec2, Vec4><<<blocks_per_grid, threads_per_block>>>(
+                reorg_stride2_kernel<0, Vec2, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
-                reorg_stride2_kernel<1, Vec2, Vec4><<<blocks_per_grid, threads_per_block>>>(
+                reorg_stride2_kernel<1, Vec2, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
@@ -256,13 +256,13 @@ namespace ncnn {
             const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
             if (mode == 0)
             {
-                reorg_stride4_kernel<0, Vec4><<<blocks_per_grid, threads_per_block>>>(
+                reorg_stride4_kernel<0, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
             else
             {
-                reorg_stride4_kernel<1, Vec4><<<blocks_per_grid, threads_per_block>>>(
+                reorg_stride4_kernel<1, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     bottom, top, input_blob.w, output_blob.w, output_blob.h, input_blob.c,
                     input_blob.cstep, output_blob.cstep, total);
             }
@@ -270,18 +270,26 @@ namespace ncnn {
         }
         else
         {
-            ret = reorg_launch_generic<T>(input_blob, output_blob, stride, mode);
+            ret = reorg_launch_generic<T>(input_blob, output_blob, stride, mode, stream);
         }
 
         return ret;
     }
 
-    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode)
+    int reorg_cuda(const CudaMat& input_blob, CudaMat& output_blob, int stride, int mode, CudaCompute& cmd, const Option& opt)
     {
-        if (input_blob.elemsize == 2u)
-            return launch_reorg<unsigned short, ushort2, ushort4>(input_blob, output_blob, stride, mode);
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Reorg forward failed  get_stream returned %d", ret);
+            return ret;
+        }
 
-        return launch_reorg<float, float2, float4>(input_blob, output_blob, stride, mode);
+        if (input_blob.elemsize == 2u)
+            return launch_reorg<unsigned short, ushort2, ushort4>(input_blob, output_blob, stride, mode, stream);
+
+        return launch_reorg<float, float2, float4>(input_blob, output_blob, stride, mode, stream);
     }
 
 } // namespace ncnn

@@ -12,6 +12,18 @@
 
 namespace ncnn {
 
+    static int innerproduct_check_launch()
+    {
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA InnerProduct forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+
     // Storage only. Match NCNN BF16 rounding, including halfway values.
     template<bool bf16>
     struct InnerProductStorage16
@@ -226,16 +238,16 @@ namespace ncnn {
     }
 
     template<int rows, typename T>
-    static int launch_innerproduct_small_matrix(const T* input, const float* weights, T* output, int n, int k, InnerProductEpilogue epilogue)
+    static int launch_innerproduct_small_matrix(const T* input, const float* weights, T* output, int n, int k, InnerProductEpilogue epilogue, cudaStream_t stream)
     {
         // The final reduction assigns one warp to each input row.
         const int threads_per_block = rows <= 4 && k < 8192 ? 128 : 256;
         const int blocks_per_grid = n;
         if (k % 4 == 0 && (uintptr_t)input % alignof(InnerProductInput4<T>) == 0 && (uintptr_t)weights % alignof(float4) == 0)
-            innerproduct_small_matrix_kernel<rows, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, weights, output, n, k, epilogue);
+            innerproduct_small_matrix_kernel<rows, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, output, n, k, epilogue);
         else
-            innerproduct_small_matrix_kernel<rows, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, weights, output, n, k, epilogue);
-        return cudaGetLastError();
+            innerproduct_small_matrix_kernel<rows, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, output, n, k, epilogue);
+        return innerproduct_check_launch();
     }
 
     // Matrix inputs reuse each tile of weights across 16 input rows.
@@ -282,17 +294,17 @@ namespace ncnn {
             packed[i] = (signed char)roundf(fminf(127.f, fmaxf(-127.f, input[pos] * scale)));
     }
 
-    int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale)
+    static int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale, cudaStream_t stream)
     {
         const int spatial = input.w * input.h * input.d;
         const int cstep = input.c == 1 ? spatial : (int)input.cstep;
         const int blocks = (packed.w - 1) / 256 + 1;
         signed char* dst = static_cast<signed char*>(packed.gpu_data);
         if (input.elemsize == 1u)
-            innerproduct_pack_input_kernel<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+            innerproduct_pack_input_kernel<<<blocks, 256, 0, stream>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
         else
-            innerproduct_pack_input_kernel<<<blocks, 256, 0, cudaStreamLegacy>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
-        return cudaGetLastError();
+            innerproduct_pack_input_kernel<<<blocks, 256, 0, stream>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+        return innerproduct_check_launch();
     }
 
     template<bool packed_dot>
@@ -342,9 +354,39 @@ namespace ncnn {
     }
 
     int innerproduct_cuda_int8(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                               const CudaMat& descales, int num_input, bool packed_dot, int activation_type, float param0, float param1)
+                               const CudaMat& descales, int num_input, float input_scale, int activation_type, float param0, float param1, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA InnerProduct forward failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
+        const int spatial = input.w * input.h * input.d;
+        CudaMat packed;
         const signed char* x = static_cast<const signed char*>(input.gpu_data);
+        if (input.elemsize != 1u || (input.c > 1 && input.cstep != (size_t)spatial))
+        {
+            CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
+            if (!allocator)
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct forward failed  no stream workspace allocator");
+                return -100;
+            }
+            packed.create(num_input * output.h, (size_t)1u, allocator);
+            if (packed.empty())
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct forward failed  quantized input allocation failed");
+                return -100;
+            }
+            const int ret = innerproduct_cuda_pack_input(input, packed, input_scale, stream);
+            if (ret != 0)
+                return ret;
+            x = static_cast<const signed char*>(packed.gpu_data);
+        }
+        const bool packed_dot = opt.use_int8_arithmetic && opt.use_int8_storage;
         const signed char* w = static_cast<const signed char*>(weights.gpu_data);
         float* y = static_cast<float*>(output.gpu_data);
         const float* scales = static_cast<const float*>(descales.gpu_data);
@@ -353,17 +395,17 @@ namespace ncnn {
         if (packed_dot && num_input % 16 == 0)
         {
             const int threads = num_input <= 2048 ? 64 : 256;
-            innerproduct_dot_int8_kernel<true><<<blocks, threads, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
+            innerproduct_dot_int8_kernel<true><<<blocks, threads, 0, stream>>>(x, w, y, scales, num_input, output.w, epilogue);
         }
         else
-            innerproduct_dot_int8_kernel<false><<<blocks, 128, 0, cudaStreamLegacy>>>(x, w, y, scales, num_input, output.w, epilogue);
-        return cudaGetLastError();
+            innerproduct_dot_int8_kernel<false><<<blocks, 128, 0, stream>>>(x, w, y, scales, num_input, output.w, epilogue);
+        return innerproduct_check_launch();
     }
 #endif
 
     template<typename T>
     static int launch_innerproduct(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1, const Option& opt)
+                          int num_input, int activation_type, float param0, float param1, const Option& opt, cudaStream_t stream)
     {
         const T* x = static_cast<const T*>(input.gpu_data);
         const float* w = static_cast<const float*>(weights.gpu_data);
@@ -382,60 +424,72 @@ namespace ncnn {
                 CudaMat compact;
                 compact.create(num_input, sizeof(T), opt.workspace_cudaallocator);
                 if (compact.empty())
-                    return cudaErrorMemoryAllocation;
+                {
+                    NCNN_LOGE("  *  CUDA InnerProduct forward failed  compact input allocation failed");
+                    return -100;
+                }
 
                 T* dense = static_cast<T*>(compact.gpu_data);
                 const int blocks_per_grid = (num_input - 1) / threads_per_block + 1;
-                innerproduct_compact_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(x, dense, num_input, spatial, cstep - spatial);
-                const cudaError_t err = cudaGetLastError();
-                if (err != cudaSuccess)
-                    return err;
-                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(dense, w, y, num_input, num_input, num_input, epilogue);
-                return cudaGetLastError();
+                innerproduct_compact_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(x, dense, num_input, spatial, cstep - spatial);
+                const int ret = innerproduct_check_launch();
+                if (ret != 0)
+                    return ret;
+                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, stream>>>(dense, w, y, num_input, num_input, num_input, epilogue);
+                return innerproduct_check_launch();
             }
             if (num_input % 4 == 0 && spatial == cstep && num_input >= 4096 && (size_t)output.w * num_input >= 4 * 1024 * 1024)
-                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else if (num_input % 4 == 0 && (spatial == cstep || spatial == 1))
-                innerproduct_vector_kernel<true><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<true><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else
-                innerproduct_vector_kernel<false><<<output.w, threads_per_block, 0, cudaStreamLegacy>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                innerproduct_vector_kernel<false><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
         }
         else if (output.h == 2)
-            return launch_innerproduct_small_matrix<2>(x, w, y, output.w, num_input, epilogue);
+            return launch_innerproduct_small_matrix<2>(x, w, y, output.w, num_input, epilogue, stream);
         else if (output.h == 3)
-            return launch_innerproduct_small_matrix<3>(x, w, y, output.w, num_input, epilogue);
+            return launch_innerproduct_small_matrix<3>(x, w, y, output.w, num_input, epilogue, stream);
         else if (output.h == 4)
-            return launch_innerproduct_small_matrix<4>(x, w, y, output.w, num_input, epilogue);
+            return launch_innerproduct_small_matrix<4>(x, w, y, output.w, num_input, epilogue, stream);
         else if (output.h <= 8 && num_input >= 512)
         {
             if (output.h == 5)
-                return launch_innerproduct_small_matrix<5>(x, w, y, output.w, num_input, epilogue);
+                return launch_innerproduct_small_matrix<5>(x, w, y, output.w, num_input, epilogue, stream);
             if (output.h == 6)
-                return launch_innerproduct_small_matrix<6>(x, w, y, output.w, num_input, epilogue);
+                return launch_innerproduct_small_matrix<6>(x, w, y, output.w, num_input, epilogue, stream);
             if (output.h == 7)
-                return launch_innerproduct_small_matrix<7>(x, w, y, output.w, num_input, epilogue);
-            return launch_innerproduct_small_matrix<8>(x, w, y, output.w, num_input, epilogue);
+                return launch_innerproduct_small_matrix<7>(x, w, y, output.w, num_input, epilogue, stream);
+            return launch_innerproduct_small_matrix<8>(x, w, y, output.w, num_input, epilogue, stream);
         }
         else
         {
             const dim3 block(16, 16);
             const int column_tiles = (output.w - 1) / 16 + 1;
             const int blocks = column_tiles * ((output.h - 1) / 16 + 1);
-            innerproduct_matrix_kernel<<<blocks, block, 0, cudaStreamLegacy>>>(x, w, y, output.h, output.w, num_input, column_tiles, epilogue);
+            innerproduct_matrix_kernel<<<blocks, block, 0, stream>>>(x, w, y, output.h, output.w, num_input, column_tiles, epilogue);
         }
-        return cudaGetLastError();
+        return innerproduct_check_launch();
     }
 
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1, const Option& opt)
+                          int num_input, int activation_type, float param0, float param1, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA InnerProduct forward failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
         if (input.elemsize == 4u)
-            return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
+            return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1, opt, stream);
         if (input.elemsize == 2u && opt.use_bf16_storage)
-            return launch_innerproduct<InnerProductStorage16<true>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
+            return launch_innerproduct<InnerProductStorage16<true>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt, stream);
         if (input.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
-            return launch_innerproduct<InnerProductStorage16<false>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt);
-        return (int)cudaErrorInvalidValue;
+            return launch_innerproduct<InnerProductStorage16<false>>(input, output, weights, bias, num_input, activation_type, param0, param1, opt, stream);
+        NCNN_LOGE("  *  CUDA InnerProduct forward failed  invalid input storage");
+        return -1;
     }
 } // namespace ncnn
 

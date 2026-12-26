@@ -246,7 +246,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16, bool half_math>
-    static int binaryop_launch(const CudaMat& a, const CudaMat* b, float scalar, CudaMat& output_blob, int op_type)
+    static int binaryop_launch(const CudaMat& a, const CudaMat* b, float scalar, CudaMat& output_blob, int op_type, cudaStream_t stream)
     {
         const T* ap = static_cast<const T*>(a.gpu_data);
         const T* bp = b ? static_cast<const T*>(b->gpu_data) : nullptr;
@@ -281,12 +281,12 @@ namespace ncnn {
             if (sizeof(T) == 2 && !half_math && bp && op_type == wide_op && extent % 8 == 0
                 && (((uintptr_t)ap | (uintptr_t)bp | (uintptr_t)out) % alignof(BinaryOpPack8)) == 0)
             {
-                binaryop_vector8_kernel<bf16, wide_op><<<blocks_per_grid, threads_per_block / 2>>>(
+                binaryop_vector8_kernel<bf16, wide_op><<<blocks_per_grid, threads_per_block / 2, 0, stream>>>(
                     reinterpret_cast<const BinaryOpPack8*>(ap), reinterpret_cast<const BinaryOpPack8*>(bp),
                     reinterpret_cast<BinaryOpPack8*>(out), (int)extent / 8);
             }
             else
-                binaryop_vector_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block>>>(
+                binaryop_vector_kernel<bf16, half_math><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     reinterpret_cast<const Vec*>(ap), reinterpret_cast<const Vec*>(bp), reinterpret_cast<Vec*>(out), scalar, op_type, (int)extent / 4);
         }
         else if (width >= 64)
@@ -302,9 +302,9 @@ namespace ncnn {
             const int threads_per_block = cols <= 32 ? 32 : cols <= 64 ? 64 : 128;
             const dim3 blocks_per_grid((cols - 1) / threads_per_block + 1, plane / width, os.c);
             if (vectorize)
-                binaryop_broadcast_kernel<bf16, half_math, 4><<<blocks_per_grid, threads_per_block>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
+                binaryop_broadcast_kernel<bf16, half_math, 4><<<blocks_per_grid, threads_per_block, 0, stream>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
             else
-                binaryop_broadcast_kernel<bf16, half_math, 1><<<blocks_per_grid, threads_per_block>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
+                binaryop_broadcast_kernel<bf16, half_math, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(x, y, out, op_type, width, os.cstep, bstep, row_scalar);
         }
         else
         {
@@ -313,9 +313,9 @@ namespace ncnn {
             const int threads_per_block = 256;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
             if (basic)
-                binaryop_kernel<bf16, half_math, true><<<blocks_per_grid, threads_per_block>>>(ap, bp, out, scalar, op_type, as, bs, os, dense, count);
+                binaryop_kernel<bf16, half_math, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(ap, bp, out, scalar, op_type, as, bs, os, dense, count);
             else
-                binaryop_kernel<bf16, half_math, false><<<blocks_per_grid, threads_per_block>>>(ap, bp, out, scalar, op_type, as, bs, os, dense, count);
+                binaryop_kernel<bf16, half_math, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(ap, bp, out, scalar, op_type, as, bs, os, dense, count);
         }
 
         const cudaError_t err = cudaGetLastError();
@@ -327,30 +327,38 @@ namespace ncnn {
         return 0;
     }
 
-    static int binaryop_dispatch(const CudaMat& a, const CudaMat* b, float scalar, CudaMat& output_blob, int op_type, const Option& opt)
+    static int binaryop_dispatch(const CudaMat& a, const CudaMat* b, float scalar, CudaMat& output_blob, int op_type, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA BinaryOp %s failed  get_stream returned %d", a.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+            return ret;
+        }
+
         if (a.elemsize == 4u)
-            return binaryop_launch<float, false, false>(a, b, scalar, output_blob, op_type);
+            return binaryop_launch<float, false, false>(a, b, scalar, output_blob, op_type, stream);
         if (opt.use_bf16_storage)
-            return binaryop_launch<unsigned short, true, false>(a, b, scalar, output_blob, op_type);
+            return binaryop_launch<unsigned short, true, false>(a, b, scalar, output_blob, op_type, stream);
         if (opt.use_fp16_arithmetic)
-            return binaryop_launch<unsigned short, false, true>(a, b, scalar, output_blob, op_type);
-        return binaryop_launch<unsigned short, false, false>(a, b, scalar, output_blob, op_type);
+            return binaryop_launch<unsigned short, false, true>(a, b, scalar, output_blob, op_type, stream);
+        return binaryop_launch<unsigned short, false, false>(a, b, scalar, output_blob, op_type, stream);
     }
 
-    int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& output_blob, int op_type, const Option& opt)
+    int binaryop_cuda(const CudaMat& a, const CudaMat& b, CudaMat& output_blob, int op_type, CudaCompute& cmd, const Option& opt)
     {
-        return binaryop_dispatch(a, &b, 0.f, output_blob, op_type, opt);
+        return binaryop_dispatch(a, &b, 0.f, output_blob, op_type, cmd, opt);
     }
 
-    int binaryop_cuda(const CudaMat& input_blob, float b, CudaMat& output_blob, int op_type, const Option& opt)
+    int binaryop_cuda(const CudaMat& input_blob, float b, CudaMat& output_blob, int op_type, CudaCompute& cmd, const Option& opt)
     {
-        return binaryop_dispatch(input_blob, nullptr, b, output_blob, op_type, opt);
+        return binaryop_dispatch(input_blob, nullptr, b, output_blob, op_type, cmd, opt);
     }
 
-    int binaryop_cuda_inplace(CudaMat& input_blob, float b, int op_type, const Option& opt)
+    int binaryop_cuda_inplace(CudaMat& input_blob, float b, int op_type, CudaCompute& cmd, const Option& opt)
     {
-        return binaryop_dispatch(input_blob, nullptr, b, input_blob, op_type, opt);
+        return binaryop_dispatch(input_blob, nullptr, b, input_blob, op_type, cmd, opt);
     }
 
 } // namespace ncnn

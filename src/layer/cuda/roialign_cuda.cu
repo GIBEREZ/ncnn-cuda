@@ -129,26 +129,34 @@ namespace ncnn {
 
     template<typename T>
     static void launch_roialign(const CudaMat& input_blob, const CudaMat& roi, CudaMat& output_blob,
-                                float scale, int ratio, bool aligned, int version, bool bf16)
+                                float scale, int ratio, bool aligned, int version, bool bf16, cudaStream_t stream)
     {
         const int count = output_blob.w * output_blob.h * output_blob.c;
         const int threads_per_block = 128;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-        roialign_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        roialign_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(input_blob.gpu_data), roi.gpu_data, static_cast<T*>(output_blob.gpu_data),
             input_blob.w, input_blob.h, output_blob.w, output_blob.h, input_blob.cstep, output_blob.cstep,
             count, scale, ratio, aligned, version, roi.elemsize == 2u, bf16);
     }
 
     int roialign_cuda(const CudaMat& input_blob, const CudaMat& roi, CudaMat& output_blob,
-                      float spatial_scale, int sampling_ratio, bool aligned, int version, bool bf16)
+                      float spatial_scale, int sampling_ratio, bool aligned, int version, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA ROIAlign forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            launch_roialign<float>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, bf16);
-        else if (bf16)
-            launch_roialign<ROIAlignBFloat>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, bf16);
+            launch_roialign<float>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, opt.use_bf16_storage, stream);
+        else if (opt.use_bf16_storage)
+            launch_roialign<ROIAlignBFloat>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, opt.use_bf16_storage, stream);
         else
-            launch_roialign<__half>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, bf16);
+            launch_roialign<__half>(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, opt.use_bf16_storage, stream);
 
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

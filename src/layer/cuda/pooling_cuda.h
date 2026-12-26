@@ -9,7 +9,17 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
+    struct PoolingCudaPadding
+    {
+        int left;
+        int right;
+        int top;
+        int bottom;
+        int wtail;
+        int htail;
+    };
+
+    int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const PoolingCudaPadding& padding, CudaCompute& cmd, const Option& opt);
 
     class Pooling_cuda : public Pooling
     {
@@ -17,7 +27,7 @@ namespace ncnn {
         Pooling_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

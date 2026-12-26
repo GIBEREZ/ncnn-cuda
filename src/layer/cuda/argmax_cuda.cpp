@@ -21,7 +21,7 @@ namespace ncnn {
         return 0;
     }
 
-    int ArgMax_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int ArgMax_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ArgMax forward  topk=%d out_max_val=%d", topk, out_max_val);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -30,9 +30,10 @@ namespace ncnn {
             return -100;
         }
 
-        if (input_blob.elemsize != sizeof(float) || topk <= 0 || topk > input_blob.total())
+        const int count = input_blob.w * input_blob.h * input_blob.d * input_blob.c;
+        if (input_blob.elemsize != sizeof(float) || topk <= 0 || topk > count)
         {
-            NCNN_LOGE("  *  CUDA ArgMax forward failed  expected FP32 and 1 <= topk <= %d, got elemsize=%zu topk=%d", input_blob.total(), input_blob.elemsize, topk);
+            NCNN_LOGE("  *  CUDA ArgMax forward failed  expected FP32 and 1 <= topk <= %d, got elemsize=%zu topk=%d", count, input_blob.elemsize, topk);
             return -1;
         }
 
@@ -43,7 +44,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = argmax_cuda(input_blob, output_blob, topk, out_max_val);
+        const int ret = argmax_cuda(input_blob, output_blob, topk, out_max_val, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ArgMax forward failed  argmax_cuda returned %d", ret);

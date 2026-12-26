@@ -23,7 +23,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Concat_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Concat_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Concat forward  axis=%d inputs=%zu", axis, input_blobs.size());
         if (input_blobs.empty() || output_blobs.empty())
@@ -96,11 +96,11 @@ namespace ncnn {
             }
         }
 
-        const int err = concat_cuda(input_blobs, out, slot);
-        if (err != cudaSuccess)
+        const int ret = concat_cuda(input_blobs, out, slot, cmd, opt);
+        if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Concat forward failed  %s", cudaGetErrorString((cudaError_t)err));
-            return -1;
+            NCNN_LOGE("  *  CUDA Concat forward failed  concat_cuda returned %d", ret);
+            return ret;
         }
 
         NCNN_LOGE("  *  forward output_blob[0] w=%d,h=%d,d=%d,c=%d,dims=%d", out.w, out.h, out.d, out.c, out.dims);
@@ -109,4 +109,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

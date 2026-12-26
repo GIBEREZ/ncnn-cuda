@@ -48,12 +48,12 @@ namespace ncnn {
 
         template<typename T, typename V>
         int copy_runs(const T* src, T* dst, size_t in_cstep, size_t out_cstep,
-                      unsigned in_plane, unsigned count, unsigned planes, unsigned channels)
+                      unsigned in_plane, unsigned count, unsigned planes, unsigned channels, cudaStream_t stream)
         {
             const unsigned threads_per_block = 128;
             const unsigned lanes = sizeof(V) / sizeof(T);
             const dim3 blocks_per_grid((count - 1) / (threads_per_block * lanes) + 1, planes, channels);
-            crop_runs_kernel<T, V><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            crop_runs_kernel<T, V><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 src, dst, in_cstep, out_cstep, in_plane, count);
             return check_crop_launch();
         }
@@ -77,7 +77,7 @@ namespace ncnn {
         }
 
         template<typename Word, typename T>
-        int copy_rows(const T* src, T* dst, const CudaMat& input_blob, const CudaMat& output_blob)
+        int copy_rows(const T* src, T* dst, const CudaMat& input_blob, const CudaMat& output_blob, cudaStream_t stream)
         {
             const unsigned lanes = sizeof(Word) / sizeof(T);
             const unsigned in_w = input_blob.w / lanes;
@@ -93,10 +93,10 @@ namespace ncnn {
             const dim3 blocks_per_grid((out_w - 1) / columns + 1, (out_h - 1) / threads_per_block.y + 1, output_blob.c * out_d);
 
             if (out_d == 1)
-                crop_rows_kernel<Word, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                crop_rows_kernel<Word, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     (const Word*)src, (Word*)dst, in_w, input_blob.h, in_cstep, out_w, out_h, out_d, out_cstep);
             else
-                crop_rows_kernel<Word, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+                crop_rows_kernel<Word, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     (const Word*)src, (Word*)dst, in_w, input_blob.h, in_cstep, out_w, out_h, out_d, out_cstep);
             return check_crop_launch();
         }
@@ -122,7 +122,7 @@ namespace ncnn {
         }
 
         template<typename T>
-        int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset)
+        int copy_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, cudaStream_t stream)
         {
             const int dims = input_blob.dims;
             const unsigned in_w = input_blob.w;
@@ -145,7 +145,7 @@ namespace ncnn {
             const unsigned channel_size = out_w * out_h * out_d;
             if (dims == 1 || (dims == 2 && (out_w == in_w || out_h == 1)))
             {
-                const cudaError_t err = cudaMemcpyAsync(dst, src, channel_size * sizeof(T), cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                const cudaError_t err = cudaMemcpyAsync(dst, src, channel_size * sizeof(T), cudaMemcpyDeviceToDevice, stream);
                 if (err != cudaSuccess)
                 {
                     NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpyAsync failed  %s", cudaGetErrorString(err));
@@ -159,7 +159,7 @@ namespace ncnn {
             {
                 const size_t pitch = out_w * sizeof(T);
                 const cudaError_t err = cudaMemcpy2DAsync(dst, pitch, src, in_w * sizeof(T), pitch, out_h,
-                                                          cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                                                          cudaMemcpyDeviceToDevice, stream);
                 if (err != cudaSuccess)
                 {
                     NCNN_LOGE("  *  CUDA Crop forward failed  cudaMemcpy2DAsync failed  %s", cudaGetErrorString(err));
@@ -190,10 +190,10 @@ namespace ncnn {
                 if (planes <= 65535 && channels <= 65535)
                 {
                     if ((alignment & 15) == 0)
-                        return copy_runs<T, uint4>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
+                        return copy_runs<T, uint4>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels, stream);
                     if ((alignment & 7) == 0)
-                        return copy_runs<T, uint2>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
-                    return copy_runs<T, T>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels);
+                        return copy_runs<T, uint2>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels, stream);
+                    return copy_runs<T, T>(src, dst, in_cstep, out_cstep, in_plane, count, planes, channels, stream);
                 }
             }
 
@@ -201,31 +201,72 @@ namespace ncnn {
             {
                 alignment |= (in_w | out_w) * sizeof(T);
                 if ((alignment & 15) == 0)
-                    return copy_rows<uint4>(src, dst, input_blob, output_blob);
+                    return copy_rows<uint4>(src, dst, input_blob, output_blob, stream);
                 if ((alignment & 7) == 0)
-                    return copy_rows<uint2>(src, dst, input_blob, output_blob);
+                    return copy_rows<uint2>(src, dst, input_blob, output_blob, stream);
                 if (sizeof(T) < 4 && (alignment & 3) == 0)
-                    return copy_rows<unsigned>(src, dst, input_blob, output_blob);
-                return copy_rows<T>(src, dst, input_blob, output_blob);
+                    return copy_rows<unsigned>(src, dst, input_blob, output_blob, stream);
+                return copy_rows<T>(src, dst, input_blob, output_blob, stream);
             }
 
             const unsigned total = channel_size * out_c;
             const unsigned threads_per_block = 256;
             const unsigned blocks_per_grid = (total - 1) / threads_per_block + 1;
-            crop_flat_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            crop_flat_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 src, dst, in_w, in_h, in_cstep, out_w, out_h, out_d, out_cstep, channel_size, total);
             return check_crop_launch();
         }
 
     } // namespace
 
-    int crop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset)
+    int crop_cuda_read_params(const CudaMat& reference_blob, int required, int* param_data, CudaCompute& cmd, const Option& opt)
     {
+        if (!reference_blob.gpu_data || reference_blob.elemsize != sizeof(int) || (size_t)reference_blob.w * reference_blob.h * reference_blob.d < (size_t)required)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  expected %d contiguous int32 crop parameters", required);
+            return -1;
+        }
+
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
+        cudaError_t err = cudaMemcpyAsync(param_data, reference_blob.gpu_data, (size_t)required * sizeof(int), cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  parameter download failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+
+        // The host needs these offsets and sizes before allocating the output.
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  waiting for crop parameters failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
+    }
+
+    int crop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, CudaCompute& cmd, const Option& opt)
+    {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == 2u)
-            return copy_crop<unsigned short>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
+            return copy_crop<unsigned short>(input_blob, output_blob, woffset, hoffset, doffset, coffset, stream);
         if (input_blob.elemsize == 1u)
-            return copy_crop<unsigned char>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
-        return copy_crop<unsigned>(input_blob, output_blob, woffset, hoffset, doffset, coffset);
+            return copy_crop<unsigned char>(input_blob, output_blob, woffset, hoffset, doffset, coffset, stream);
+        return copy_crop<unsigned>(input_blob, output_blob, woffset, hoffset, doffset, coffset, stream);
     }
 
 } // namespace ncnn

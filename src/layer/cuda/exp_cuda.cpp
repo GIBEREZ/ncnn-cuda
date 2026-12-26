@@ -23,7 +23,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Exp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Exp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Exp forward  base=%.4f scale=%.4f shift=%.4f", base, scale, shift);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -43,7 +43,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = exp_cuda(input_blob, output_blob, base, scale, shift);
+        const int ret = exp_cuda(input_blob, output_blob, base, scale, shift, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Exp forward failed  exp_cuda returned %d", ret);
@@ -55,7 +55,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Exp_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int Exp_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Exp inplace  base=%.4f scale=%.4f shift=%.4f", base, scale, shift);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -64,7 +64,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = exp_cuda_inplace(input_blob, base, scale, shift);
+        const int ret = exp_cuda_inplace(input_blob, base, scale, shift, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Exp inplace failed  exp_cuda_inplace returned %d", ret);

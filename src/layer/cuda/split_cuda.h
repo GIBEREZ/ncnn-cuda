@@ -15,8 +15,8 @@ namespace ncnn {
     public:
         Split_cuda();
 
-        using Split::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        using Layer::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

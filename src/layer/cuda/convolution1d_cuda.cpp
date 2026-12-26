@@ -15,6 +15,11 @@ namespace ncnn {
         cublas_handle = 0;
     }
 
+    Convolution1D_cuda::~Convolution1D_cuda()
+    {
+        convolution1d_cuda_destroy_cublas_handle(cublas_handle);
+    }
+
     int Convolution1D_cuda::load_param(const ParamDict& pd)
     {
         int ret = Convolution1D::load_param(pd);
@@ -27,6 +32,8 @@ namespace ncnn {
 
     int Convolution1D_cuda::load_model(const ModelBin& mb)
     {
+        weight_blob.release();
+        bias_blob.release();
         if (dynamic_weight)
             return 0;
 
@@ -34,27 +41,47 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        if (weight_data.elemsize != sizeof(float))
-            return -100;
-
-        weight_blob = CudaMat(weight_data);
-        if (weight_blob.empty())
-            return -100;
-
-        if (bias_term)
+        if (weight_data.elemsize != sizeof(float) || (bias_term && bias_data.elemsize != sizeof(float)))
         {
-            if (bias_data.elemsize != sizeof(float))
-                return -100;
-
-            bias_blob = CudaMat(bias_data);
-            if (bias_blob.empty())
-                return -100;
+            NCNN_LOGE("  *  CUDA Convolution1D load_model failed  expected FP32 weights and bias");
+            return -100;
         }
-
         return 0;
     }
 
-    int Convolution1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Convolution1D_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        const int ret = convolution1d_cuda_create_cublas_handle(cublas_handle);
+        if (ret != 0 || dynamic_weight)
+            return ret;
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(weight_data, weight_blob, opt_upload);
+        if (weight_blob.empty())
+        {
+            NCNN_LOGE("  *  CUDA Convolution1D upload_model failed  weight_data upload failed");
+            return -100;
+        }
+        if (bias_term)
+        {
+            cmd.record_upload(bias_data, bias_blob, opt_upload);
+            if (bias_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA Convolution1D upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+        }
+        return 0;
+    }
+
+    int Convolution1D_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Convolution1D forward  kernel=%d stride=%d dilation=%d pad=%d,%d out=%d bias=%d activation=%d", kernel_w, stride_w, dilation_w, pad_left, pad_right, num_output, bias_term, activation_type);
         if (dynamic_weight || !support_cuda)
@@ -63,7 +90,7 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = convolution1d_cuda(input_blob, weight_blob, bias_blob, num_output, kernel_w, output_blob, opt);
+        const int ret = convolution1d_cuda(input_blob, weight_blob, bias_blob, num_output, kernel_w, output_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Convolution1D forward failed  convolution1d_cuda returned %d", ret);
@@ -79,7 +106,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Convolution1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Convolution1D_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (!dynamic_weight)
         {
@@ -89,7 +116,7 @@ namespace ncnn {
                 return -100;
             }
             output_blobs.resize(1);
-            return forward(input_blobs[0], output_blobs[0], opt);
+            return forward(input_blobs[0], output_blobs[0], cmd, opt);
         }
 
         NCNN_LOGE("  *  Running CUDA Convolution1D forward  dynamic=1 kernel=%d stride=%d dilation=%d pad=%d,%d bias=%d activation=%d", input_blobs.size() >= 2 ? input_blobs[1].w : 0, stride_w, dilation_w, pad_left, pad_right, bias_term, activation_type);
@@ -118,7 +145,7 @@ namespace ncnn {
 
         output_blobs.resize(1);
         CudaMat& output_blob = output_blobs[0];
-        const int ret = convolution1d_cuda(input_blob, dynamic_weight_blob, dynamic_bias_blob, dynamic_weight_blob.c, dynamic_weight_blob.w, output_blob, opt);
+        const int ret = convolution1d_cuda(input_blob, dynamic_weight_blob, dynamic_bias_blob, dynamic_weight_blob.c, dynamic_weight_blob.w, output_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Convolution1D forward failed  dynamic convolution1d_cuda returned %d", ret);

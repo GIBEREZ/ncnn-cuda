@@ -312,12 +312,12 @@ static __global__ void groupnorm_cached_kernel(T* data, int size, int channels_g
 
 template<typename T>
 static void groupnorm_cached(T* data, int groups, int size, int channels_g, float eps,
-                             const float* gamma, const float* beta)
+                             const float* gamma, const float* beta, cudaStream_t stream)
 {
     if (size * channels_g <= 256 * 16)
-        groupnorm_cached_kernel<16><<<groups, 256>>>(data, size, channels_g, eps, gamma, beta);
+        groupnorm_cached_kernel<16><<<groups, 256, 0, stream>>>(data, size, channels_g, eps, gamma, beta);
     else
-        groupnorm_cached_kernel<64><<<groups, 256>>>(data, size, channels_g, eps, gamma, beta);
+        groupnorm_cached_kernel<64><<<groups, 256, 0, stream>>>(data, size, channels_g, eps, gamma, beta);
 }
 
 // Each block normalizes one group. A dense group can skip all per-element
@@ -377,18 +377,39 @@ static __global__ void groupnorm_16bit_kernel(T* data, size_t cstep, int size, i
 
 template<typename T>
 static void groupnorm_16bit(T* data, size_t cstep, int groups, int size, int channels_g, float eps,
-                            const float* gamma, const float* beta)
+                            const float* gamma, const float* beta, cudaStream_t stream)
 {
     if (cstep == (size_t)size && size % 256 == 0 && size * channels_g <= 256 * 64)
-        groupnorm_cached(data, groups, size, channels_g, eps, gamma, beta);
+        groupnorm_cached(data, groups, size, channels_g, eps, gamma, beta, stream);
     else if (cstep == (size_t)size && size >= 256)
-        groupnorm_16bit_kernel<T, true><<<groups, 256>>>(data, cstep, size, channels_g, eps, gamma, beta);
+        groupnorm_16bit_kernel<T, true><<<groups, 256, 0, stream>>>(data, cstep, size, channels_g, eps, gamma, beta);
     else
-        groupnorm_16bit_kernel<T, false><<<groups, 256>>>(data, cstep, size, channels_g, eps, gamma, beta);
+        groupnorm_16bit_kernel<T, false><<<groups, 256, 0, stream>>>(data, cstep, size, channels_g, eps, gamma, beta);
 }
 
-int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
+int GroupNorm_cuda::groupnorm_cuda(const CudaMat& source, CudaMat& input_blob, const char* path, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA GroupNorm %s failed  get_stream returned %d", path, stream_ret);
+        return stream_ret;
+    }
+
+    if (&source != &input_blob)
+    {
+        const size_t channel_bytes = (size_t)source.w * source.h * source.d * source.elemsize;
+        const cudaError_t copy_err = cudaMemcpy2DAsync(input_blob.gpu_data, input_blob.cstep * input_blob.elemsize,
+                                                       source.gpu_data, source.cstep * source.elemsize,
+                                                       channel_bytes, source.c, cudaMemcpyDeviceToDevice, stream);
+        if (copy_err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA GroupNorm forward failed  input copy failed  %s", cudaGetErrorString(copy_err));
+            return -1;
+        }
+    }
+
     if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return groupnorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (group <= 0 || channels <= 0 || channels % group != 0)
@@ -414,9 +435,9 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
     if (input_blob.elemsize == 2u)
     {
         if (opt.use_bf16_storage)
-            groupnorm_16bit(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit(static_cast<GroupNormBFloat16*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta, stream);
         else
-            groupnorm_16bit(static_cast<__half*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta);
+            groupnorm_16bit(static_cast<__half*>(input_blob.gpu_data), cstep, group, size, channels_g, eps, gamma, beta, stream);
     }
     else if (opt.workspace_cudaallocator && size >= 16384 && channels <= 65535)
     {
@@ -431,17 +452,17 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
 
         GroupNormTile* partials = static_cast<GroupNormTile*>(workspace.gpu_data);
         float2* coeffs = reinterpret_cast<float2*>(partials + tiles * channels);
-        groupnorm_tile_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(input, cstep, size, partials);
+        groupnorm_tile_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, cstep, size, partials);
         cudaError_t status = cudaGetLastError();
         if (status != cudaSuccess)
             return groupnorm_cuda_error(path, cudaGetErrorString(status));
 
-        groupnorm_merge_kernel<threads_per_block><<<group, threads_per_block, 0, cudaStreamLegacy>>>(partials, tiles, size, channels_g, eps, gamma, beta, coeffs);
+        groupnorm_merge_kernel<threads_per_block><<<group, threads_per_block, 0, stream>>>(partials, tiles, size, channels_g, eps, gamma, beta, coeffs);
         status = cudaGetLastError();
         if (status != cudaSuccess)
             return groupnorm_cuda_error(path, cudaGetErrorString(status));
 
-        groupnorm_apply_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(output, cstep, size, coeffs);
+        groupnorm_apply_kernel<threads_per_block, items><<<blocks_per_grid, threads_per_block, 0, stream>>>(output, cstep, size, coeffs);
         status = cudaGetLastError();
         if (status != cudaSuccess)
             return groupnorm_cuda_error(path, cudaGetErrorString(status));
@@ -451,19 +472,19 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
     {
         const int threads = 256;
         const int blocks = (group + threads - 1) / threads;
-        groupnorm_small_kernel<<<blocks, threads>>>(input, output, cstep, size, channels_g, group, eps, gamma, beta);
+        groupnorm_small_kernel<<<blocks, threads, 0, stream>>>(input, output, cstep, size, channels_g, group, eps, gamma, beta);
     }
     else if (group_area <= 128)
     {
-        groupnorm_kernel<32><<<group, 32>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
+        groupnorm_kernel<32><<<group, 32, 0, stream>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
     }
     else if (group_area <= 1024)
     {
-        groupnorm_kernel<128><<<group, 128>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
+        groupnorm_kernel<128><<<group, 128, 0, stream>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
     }
     else
     {
-        groupnorm_kernel<256><<<group, 256>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
+        groupnorm_kernel<256><<<group, 256, 0, stream>>>(input, output, cstep, size, channels_g, eps, gamma, beta);
     }
 
     const cudaError_t status = cudaGetLastError();
@@ -473,4 +494,5 @@ int GroupNorm_cuda::groupnorm_cuda_inplace(CudaMat& input_blob, const Option& op
 }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

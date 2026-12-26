@@ -70,7 +70,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int sigmoid_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path)
+    static int sigmoid_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, cudaStream_t stream)
     {
         // Only full CudaMat allocations own the aligned padding in every channel.
         if (input_blob.refcount && output_blob.refcount && input_blob.cstep == output_blob.cstep)
@@ -79,7 +79,7 @@ namespace ncnn {
             const int count = input_blob.total() / Vector::lanes;
             const int threads_per_block = count < 8192 ? 64 : 128;
             const int blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
-            sigmoid_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const Vector*>(input_blob.gpu_data),
+            sigmoid_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const Vector*>(input_blob.gpu_data),
                                                                    static_cast<Vector*>(output_blob.gpu_data), count);
         }
         else
@@ -89,7 +89,7 @@ namespace ncnn {
             const int count = channel_size * input_blob.c;
             const int threads_per_block = 256;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            sigmoid_view_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
+            sigmoid_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const T*>(input_blob.gpu_data),
                                                                         static_cast<T*>(output_blob.gpu_data), count, channel_size,
                                                                         input_blob.cstep, output_blob.cstep);
         }
@@ -103,30 +103,38 @@ namespace ncnn {
         return 0;
     }
 
-    static int sigmoid_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, const char* path)
+    static int sigmoid_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Sigmoid %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float) && output_blob.elemsize == sizeof(float))
-            return sigmoid_launch<float>(input_blob, output_blob, path);
+            return sigmoid_launch<float>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
         {
             if (opt.use_bf16_storage)
-                return sigmoid_launch<unsigned short>(input_blob, output_blob, path);
+                return sigmoid_launch<unsigned short>(input_blob, output_blob, path, stream);
             if (opt.use_fp16_storage)
-                return sigmoid_launch<__half>(input_blob, output_blob, path);
+                return sigmoid_launch<__half>(input_blob, output_blob, path, stream);
         }
 
         NCNN_LOGE("  *  CUDA Sigmoid %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
         return -1;
     }
 
-    int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+    int sigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
     {
-        return sigmoid_dispatch(input_blob, output_blob, opt, "forward");
+        return sigmoid_dispatch(input_blob, output_blob, "forward", cmd, opt);
     }
 
-    int sigmoid_cuda_inplace(CudaMat& input_blob, const Option& opt)
+    int sigmoid_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
-        return sigmoid_dispatch(input_blob, input_blob, opt, "inplace");
+        return sigmoid_dispatch(input_blob, input_blob, "inplace", cmd, opt);
     }
 
 } // namespace ncnn

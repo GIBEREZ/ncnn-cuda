@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, const Option& opt);
+    int scale_cuda_inplace(CudaMat& input_blob, const CudaMat& scale_data, const CudaMat& bias_data, CudaCompute& cmd, const Option& opt);
 
     class Scale_cuda : public Scale
     {
@@ -20,9 +20,12 @@ namespace ncnn {
 
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
-        int forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward_inplace(std::vector<CudaMat>& input_blobs, CudaCompute& cmd, const Option& opt) const override;
 
         CudaMat scale_data_gpu;
         CudaMat bias_data_gpu;

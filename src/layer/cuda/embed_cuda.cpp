@@ -10,9 +10,9 @@
 
 namespace ncnn {
 
-    static int embed_error(const char* path, const char* reason, int code = -1, const char* detail = "")
+    static int embed_error(const char* path, const char* reason, int code = -1)
     {
-        NCNN_LOGE("  *  CUDA Embed %s failed  %s%s", path, reason, detail);
+        NCNN_LOGE("  *  CUDA Embed %s failed  %s", path, reason);
         return code;
     }
 
@@ -25,6 +25,8 @@ namespace ncnn {
 
     int Embed_cuda::load_param(const ParamDict& pd)
     {
+        weight_data.release();
+        bias_data.release();
         weights.release();
         bias.release();
         weight_data_size = 0;
@@ -62,6 +64,8 @@ namespace ncnn {
 
     int Embed_cuda::load_model(const ModelBin& mb)
     {
+        weight_data.release();
+        bias_data.release();
         weights.release();
         bias.release();
         weight_scale = 1.f;
@@ -90,21 +94,40 @@ namespace ncnn {
         }
 #endif
 
-        // A serialized model view only guarantees the logical bytes, without CudaMat padding.
-        const CudaMat device_weights(table.range(0, weight_data_size));
-        if (device_weights.empty() || !device_weights.gpu_data)
-            return embed_error("load_model", "weight upload failed", -100);
-        if (bias_term)
-        {
-            bias = CudaMat(offsets.range(0, num_output));
-            if (bias.empty() || !bias.gpu_data)
-                return embed_error("load_model", "bias upload failed", -100);
-        }
-        weights = device_weights;
+        weight_data = table;
+        bias_data = offsets;
         return 0;
     }
 
-    int Embed_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Embed_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(weight_data, weights, opt_upload);
+        if (weights.empty())
+        {
+            NCNN_LOGE("  *  CUDA Embed upload_model failed  weight_data upload failed");
+            return -100;
+        }
+        if (bias_term)
+        {
+            cmd.record_upload(bias_data, bias, opt_upload);
+            if (bias.empty())
+            {
+                NCNN_LOGE("  *  CUDA Embed upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        if (opt.lightmode)
+        {
+            weight_data.release();
+            bias_data.release();
+        }
+        return 0;
+    }
+
+    int Embed_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Embed forward  num_output=%d input_dim=%d bias_term=%d int8_scale_term=%d", num_output, input_dim, bias_term, int8_scale_term);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -129,9 +152,12 @@ namespace ncnn {
         if (output_blob.empty() || !output_blob.gpu_data)
             return embed_error("forward", "output allocation failed", -100);
 
-        const int ret = embed_cuda(input_blob, output_blob, weights, bias, input_dim, weight_scale);
-        if (ret != cudaSuccess)
-            return embed_error("forward", "kernel launch failed  ", -1, cudaGetErrorString((cudaError_t)ret));
+        const int ret = embed_cuda(input_blob, output_blob, weights, bias, input_dim, weight_scale, cmd, opt);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Embed forward failed  embed_cuda returned %d", ret);
+            return ret;
+        }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA Embed forward done");

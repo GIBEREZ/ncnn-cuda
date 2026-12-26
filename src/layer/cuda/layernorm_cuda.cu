@@ -109,35 +109,56 @@ __global__ __launch_bounds__(block_size) void layernorm_kernel(T* data, size_t c
 
 template<int block_size, typename T>
 static void layernorm_launch(T* data, size_t cstep, int groups, int group_size, int groups_per_channel,
-                             float eps, const float* gamma, const float* beta)
+                             float eps, const float* gamma, const float* beta, cudaStream_t stream)
 {
     if (group_size == block_size * 4)
-        layernorm_kernel<block_size, 4><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<block_size, 4><<<groups, block_size, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else if (group_size == block_size * 8)
-        layernorm_kernel<block_size, 8><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<block_size, 8><<<groups, block_size, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else if (group_size == block_size * 16)
-        layernorm_kernel<block_size, 16><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<block_size, 16><<<groups, block_size, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else
-        layernorm_kernel<block_size><<<groups, block_size>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<block_size><<<groups, block_size, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
 }
 
 // Norm statistics and affine use FP32 even when FP16 arithmetic is permitted.
 template<typename T>
 static void layernorm_dispatch(T* data, size_t cstep, int groups, int group_size, int groups_per_channel,
-                               float eps, const float* gamma, const float* beta)
+                               float eps, const float* gamma, const float* beta, cudaStream_t stream)
 {
     if (group_size <= 32)
-        layernorm_kernel<32><<<groups, 32>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<32><<<groups, 32, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else if (group_size <= 128)
-        layernorm_kernel<128><<<groups, 128>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
+        layernorm_kernel<128><<<groups, 128, 0, stream>>>(data, cstep, groups_per_channel, group_size, eps, gamma, beta);
     else if (group_size <= 1024 || groups >= 128)
-        layernorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_launch<256>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta, stream);
     else
-        layernorm_launch<1024>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_launch<1024>(data, cstep, groups, group_size, groups_per_channel, eps, gamma, beta, stream);
 }
 
-int LayerNorm_cuda::layernorm_cuda_inplace(CudaMat& input_blob, const Option& opt, const char* path) const
+int LayerNorm_cuda::layernorm_cuda(const CudaMat& source, CudaMat& input_blob, const char* path, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA LayerNorm %s failed  get_stream returned %d", path, stream_ret);
+        return stream_ret;
+    }
+
+    if (&source != &input_blob)
+    {
+        const size_t channel_bytes = (size_t)source.w * source.h * source.d * source.elemsize;
+        const cudaError_t copy_err = cudaMemcpy2DAsync(input_blob.gpu_data, input_blob.cstep * input_blob.elemsize,
+                                                       source.gpu_data, source.cstep * source.elemsize,
+                                                       channel_bytes, source.c, cudaMemcpyDeviceToDevice, stream);
+        if (copy_err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA LayerNorm forward failed  input copy failed  %s", cudaGetErrorString(copy_err));
+            return -1;
+        }
+    }
+
     if (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage)))
         return layernorm_cuda_error(path, "unsupported element size or disabled 16-bit storage");
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data))
@@ -211,11 +232,11 @@ int LayerNorm_cuda::layernorm_cuda_inplace(CudaMat& input_blob, const Option& op
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
 
     if (input_blob.elemsize == 4u)
-        layernorm_dispatch(static_cast<float*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_dispatch(static_cast<float*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta, stream);
     else if (opt.use_bf16_storage)
-        layernorm_dispatch(static_cast<LayerNormBFloat16*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_dispatch(static_cast<LayerNormBFloat16*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta, stream);
     else
-        layernorm_dispatch(static_cast<__half*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta);
+        layernorm_dispatch(static_cast<__half*>(input_blob.gpu_data), cstep, groups, group_size, groups_per_channel, eps, gamma, beta, stream);
 
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess)
@@ -224,4 +245,5 @@ int LayerNorm_cuda::layernorm_cuda_inplace(CudaMat& input_blob, const Option& op
 }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

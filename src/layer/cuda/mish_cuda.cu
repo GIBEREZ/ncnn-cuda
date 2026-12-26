@@ -73,7 +73,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16>
-    static int mish_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path)
+    static int mish_launch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, cudaStream_t stream)
     {
         const int channel_size = input_blob.w * input_blob.h * input_blob.d;
         // Only full CudaMat allocations own their aligned channel padding.
@@ -84,7 +84,7 @@ namespace ncnn {
             const int count = input_blob.total() / (16 / sizeof(T));
             const int threads_per_block = 128;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            mish_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            mish_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const MishPack<T>*>(input_blob.gpu_data), static_cast<MishPack<T>*>(output_blob.gpu_data), count);
         }
         else
@@ -92,7 +92,7 @@ namespace ncnn {
             const int count = channel_size * input_blob.c;
             const int threads_per_block = 256;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            mish_strided_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            mish_strided_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 count, channel_size, input_blob.cstep, output_blob.cstep);
         }
@@ -106,30 +106,38 @@ namespace ncnn {
         return 0;
     }
 
-    static int mish_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt, const char* path)
+    static int mish_dispatch(const CudaMat& input_blob, CudaMat& output_blob, const char* path, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Mish %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == 4u && output_blob.elemsize == 4u)
-            return mish_launch<float, false>(input_blob, output_blob, path);
+            return mish_launch<float, false>(input_blob, output_blob, path, stream);
         if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
         {
             if (opt.use_bf16_storage)
-                return mish_launch<unsigned short, true>(input_blob, output_blob, path);
+                return mish_launch<unsigned short, true>(input_blob, output_blob, path, stream);
             if (opt.use_fp16_storage)
-                return mish_launch<unsigned short, false>(input_blob, output_blob, path);
+                return mish_launch<unsigned short, false>(input_blob, output_blob, path, stream);
         }
 
         NCNN_LOGE("  *  CUDA Mish %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
         return -1;
     }
 
-    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
     {
-        return mish_dispatch(input_blob, output_blob, opt, "forward");
+        return mish_dispatch(input_blob, output_blob, "forward", cmd, opt);
     }
 
-    int mish_cuda_inplace(CudaMat& input_blob, const Option& opt)
+    int mish_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
-        return mish_dispatch(input_blob, input_blob, opt, "inplace");
+        return mish_dispatch(input_blob, input_blob, "inplace", cmd, opt);
     }
 
 } // namespace ncnn

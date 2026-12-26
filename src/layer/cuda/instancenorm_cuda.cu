@@ -134,7 +134,7 @@ __global__ __launch_bounds__(block_size) void instancenorm_kernel(const T* input
 }
 
 template<typename T>
-static int instancenorm_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float eps, const float* gamma, const float* beta)
+static int instancenorm_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float eps, const float* gamma, const float* beta, cudaStream_t stream)
 {
     const T* input = static_cast<const T*>(input_blob.gpu_data);
     T* output = static_cast<T*>(output_blob.gpu_data);
@@ -144,17 +144,17 @@ static int instancenorm_dispatch(const CudaMat& input_blob, CudaMat& output_blob
     const size_t out_cstep = output_blob.cstep;
 
     if (sizeof(T) == 4 && size <= 128)
-        instancenorm_kernel<32, 4><<<blocks_per_grid, 32>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<32, 4><<<blocks_per_grid, 32, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
     else if (size <= 256)
-        instancenorm_kernel<128, 2><<<blocks_per_grid, 128>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<128, 2><<<blocks_per_grid, 128, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
     else if (size <= 1024)
-        instancenorm_kernel<128, 8><<<blocks_per_grid, 128>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<128, 8><<<blocks_per_grid, 128, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
     else if (size <= 4096)
-        instancenorm_kernel<128, 32><<<blocks_per_grid, 128>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<128, 32><<<blocks_per_grid, 128, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
     else if (size >= 8192)
-        instancenorm_kernel<1024, 0><<<blocks_per_grid, 1024>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<1024, 0><<<blocks_per_grid, 1024, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
     else
-        instancenorm_kernel<128, 0><<<blocks_per_grid, 128>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
+        instancenorm_kernel<128, 0><<<blocks_per_grid, 128, 0, stream>>>(input, output, cstep, out_cstep, size, eps, gamma, beta);
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
@@ -165,8 +165,16 @@ static int instancenorm_dispatch(const CudaMat& input_blob, CudaMat& output_blob
     return 0;
 }
 
-int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA InstanceNorm %s failed  get_stream returned %d", &input_blob == &output_blob ? "inplace" : "forward", stream_ret);
+        return stream_ret;
+    }
+
     if (!input_blob.gpu_data || input_blob.empty() || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
         return -1;
     if (affine && (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data || input_blob.c > channels))
@@ -176,10 +184,10 @@ int InstanceNorm_cuda::instancenorm_cuda(const CudaMat& input_blob, CudaMat& out
     const float* beta = affine ? static_cast<const float*>(beta_data_cuda.gpu_data) : 0;
 
     if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-        return instancenorm_dispatch<InstanceNormStorage16<true> >(input_blob, output_blob, eps, gamma, beta);
+        return instancenorm_dispatch<InstanceNormStorage16<true> >(input_blob, output_blob, eps, gamma, beta, stream);
     if (input_blob.elemsize == 2u)
-        return instancenorm_dispatch<InstanceNormStorage16<false> >(input_blob, output_blob, eps, gamma, beta);
-    return instancenorm_dispatch<float>(input_blob, output_blob, eps, gamma, beta);
+        return instancenorm_dispatch<InstanceNormStorage16<false> >(input_blob, output_blob, eps, gamma, beta, stream);
+    return instancenorm_dispatch<float>(input_blob, output_blob, eps, gamma, beta, stream);
 }
 
 } // namespace ncnn

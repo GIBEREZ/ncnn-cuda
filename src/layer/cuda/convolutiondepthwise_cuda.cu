@@ -58,14 +58,14 @@ static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
     return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
 }
 
-int convolutiondepthwise_prepare_weights16(const Mat& weights, CudaMat& packed, bool bf16)
+int convolutiondepthwise_prepare_weights16(const Mat& weights, Mat& packed, bool bf16)
 {
     // Convert only the logical vector. The host FP16 intrinsic matches the
     // previous device rounding and preserves ModelBin's expanded subnormals.
     Mat staging(weights.w, (size_t)2u);
     if (staging.empty())
     {
-        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  weight conversion allocation failed");
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise upload_model failed  weight conversion allocation failed");
         return -100;
     }
     const float* source = weights;
@@ -73,12 +73,7 @@ int convolutiondepthwise_prepare_weights16(const Mat& weights, CudaMat& packed, 
     for (int i = 0; i < weights.w; i++)
         dest[i] = bf16 ? float32_to_bfloat16(source[i]) : __half_as_ushort(__float2half_rn(source[i]));
 
-    packed = CudaMat(staging);
-    if (packed.empty())
-    {
-        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  16-bit weight upload failed");
-        return -100;
-    }
+    packed = staging;
     return 0;
 }
 
@@ -183,14 +178,14 @@ static __global__ void convolutiondepthwise_group3x3_kernel(const T* input, cons
 }
 
 template<bool BF16, typename T>
-static void launch_group3x3(const T* input, const T* weights, const float* bias, T* output, int outch, const DepthwiseFloatParams& p)
+static void launch_group3x3(const T* input, const T* weights, const float* bias, T* output, int outch, const DepthwiseFloatParams& p, cudaStream_t stream)
 {
     const dim3 threads_per_block(16, 4);
     const dim3 blocks_per_grid((p.outw - 1) / 16 + 1, (p.outh - 1) / 4 + 1, outch / 4);
     if (p.sw == 1)
-        convolutiondepthwise_group3x3_kernel<1, BF16><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, p);
+        convolutiondepthwise_group3x3_kernel<1, BF16><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, p);
     else
-        convolutiondepthwise_group3x3_kernel<2, BF16><<<blocks_per_grid, threads_per_block>>>(input, weights, bias, output, p);
+        convolutiondepthwise_group3x3_kernel<2, BF16><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, p);
 }
 
 // One thread computes two adjacent output rows. The overlapping input rows
@@ -846,8 +841,16 @@ static void convolutiondepthwise_compute_output_size(
 
 int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& input_blob,
                           const CudaMat& weight_blob, const CudaMat& bias_blob, const CudaMat& descale_blob,
-                          CudaMat& output_blob, const Option& opt)
+                          CudaMat& output_blob, bool weight_bf16, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     const int kernel_w = layer.dynamic_weight ? weight_blob.w : layer.kernel_w;
     const int kernel_h = layer.dynamic_weight ? weight_blob.h : layer.kernel_h;
     const int output_channels = layer.dynamic_weight ? weight_blob.c : layer.num_output;
@@ -873,7 +876,8 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         return -1;
     }
     const bool low = !quantized && input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage);
-    const bool narrow_weights = !quantized && weight_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage);
+    const bool narrow_weights = !quantized && weight_blob.elemsize == 2u && (!layer.dynamic_weight || opt.use_fp16_storage || opt.use_bf16_storage);
+    const bool bf16 = narrow_weights ? weight_bf16 : opt.use_bf16_storage;
     if (((low || narrow_weights) && input_blob.dims > 3) || (!low && input_blob.elemsize != sizeof(float) && !(quantized && input_blob.elemsize == 1u))
         || (!narrow_weights && weight_blob.elemsize != (quantized ? 1u : sizeof(float)))
         || (bias_term && bias_blob.elemsize != sizeof(float) && !(low && bias_blob.elemsize == 2u)))
@@ -940,7 +944,8 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
                                 && output_blob.gpu_data != input_blob.gpu_data
                                 && output_blob.gpu_data != weight_blob.gpu_data
                                 && output_blob.gpu_data != bias_blob.gpu_data
-                                && (!low || (output_blob.allocator == opt.blob_cudaallocator && NCNN_XADD(output_blob.refcount, 0) == 1))
+                                && output_blob.allocator == opt.blob_cudaallocator
+                                && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1
                                 && output_blob.dims == 3
                                 && output_blob.elemsize == output_elemsize
                                 && output_blob.w == outw
@@ -979,10 +984,10 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
                           && stride_w == stride_h && (stride_w == 1 || stride_w == 2)
                           && (inch / group) % 4 == 0 && (output_channels / group) % 4 == 0
                           && outw >= 8 && outh >= 4 && outh <= 4 * 65535 && output_channels <= 4 * 65535
-                          && low == narrow_weights && (!low || opt.use_bf16_storage || !opt.use_fp16_arithmetic)
+                          && low == narrow_weights && (!low || bf16 || !opt.use_fp16_arithmetic)
                           && (!bias_term || (bias_blob.elemsize == sizeof(float) && bias_blob.c == 1));
 
-    const bool rows16 = depthwise && low && narrow_weights && (opt.use_bf16_storage || !opt.use_fp16_arithmetic)
+    const bool rows16 = depthwise && low && narrow_weights && (bf16 || !opt.use_fp16_arithmetic)
                         && (!bias_term || (bias_blob.elemsize == sizeof(float) && bias_blob.c == 1))
                         && dilation_w == 1 && dilation_h == 1 && stride_w == stride_h
                         && (stride_w == 1 || stride_w == 2) && output_channels <= 65535 && outh <= 8 * 65535
@@ -1006,9 +1011,9 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         const signed char* weights = static_cast<const signed char*>(weight_blob.gpu_data);
         const float* descales = static_cast<const float*>(descale_blob.gpu_data);
         if (opt.use_int8_storage && opt.use_int8_arithmetic && depthwise && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1)
-            convolutiondepthwise_int8_kernel<true><<<grid, block>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);
+            convolutiondepthwise_int8_kernel<true><<<grid, block, 0, stream>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);
         else
-            convolutiondepthwise_int8_kernel<false><<<grid, block>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);
+            convolutiondepthwise_int8_kernel<false><<<grid, block, 0, stream>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);
     }
     else
 #endif // NCNN_INT8
@@ -1026,11 +1031,11 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         if (group3x3)
         {
             if (!low)
-                launch_group3x3<false>(input_ptr, weight_ptr, bias_ptr, output_ptr, output_channels, p);
-            else if (opt.use_bf16_storage)
-                launch_group3x3<true>(in, (const unsigned short*)weight_blob.gpu_data, bias_ptr, out, output_channels, p);
+                launch_group3x3<false>(input_ptr, weight_ptr, bias_ptr, output_ptr, output_channels, p, stream);
+            else if (bf16)
+                launch_group3x3<true>(in, (const unsigned short*)weight_blob.gpu_data, bias_ptr, out, output_channels, p, stream);
             else
-                launch_group3x3<false>(in, (const unsigned short*)weight_blob.gpu_data, bias_ptr, out, output_channels, p);
+                launch_group3x3<false>(in, (const unsigned short*)weight_blob.gpu_data, bias_ptr, out, output_channels, p, stream);
         }
         else if (rows16)
         {
@@ -1038,21 +1043,21 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
             const unsigned int columns = outw <= 8 ? 8 : outw <= 16 ? 16 : 32;
             const dim3 threads_per_block(columns, 4);
             const dim3 blocks_per_grid((outw - 1) / columns + 1, (outh - 1) / 8 + 1, output_channels);
-            if (opt.use_bf16_storage)
+            if (bf16)
             {
                 if (kernel_w == 5)
-                    convolutiondepthwise_rows16_kernel<5, 1, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                    convolutiondepthwise_rows16_kernel<5, 1, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
                 else if (stride_w == 2)
-                    convolutiondepthwise_rows16_kernel<3, 2, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                    convolutiondepthwise_rows16_kernel<3, 2, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
                 else
-                    convolutiondepthwise_rows16_kernel<3, 1, true><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                    convolutiondepthwise_rows16_kernel<3, 1, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
             }
             else if (kernel_w == 5)
-                convolutiondepthwise_rows16_kernel<5, 1, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                convolutiondepthwise_rows16_kernel<5, 1, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
             else if (stride_w == 2)
-                convolutiondepthwise_rows16_kernel<3, 2, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                convolutiondepthwise_rows16_kernel<3, 2, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
             else
-                convolutiondepthwise_rows16_kernel<3, 1, false><<<blocks_per_grid, threads_per_block>>>(in, filters, bias_ptr, out, p);
+                convolutiondepthwise_rows16_kernel<3, 1, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, filters, bias_ptr, out, p);
         }
         else
         {
@@ -1062,17 +1067,17 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
             {
                 // FP32 activations keep their storage and FP32 arithmetic even
                 // when the pipeline owns a 16-bit filter.
-                if (opt.use_bf16_storage)
-                    convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+                if (bf16)
+                    convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
                 else
-                    convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
+                    convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, weight_blob.gpu_data, bias_blob.gpu_data, output_ptr, output_channels, p);
             }
-            else if (opt.use_bf16_storage)
-                convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+            else if (bf16)
+                convolutiondepthwise_depthwise16_kernel<true, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
             else if (opt.use_fp16_arithmetic)
-                convolutiondepthwise_depthwise16_kernel<false, true><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+                convolutiondepthwise_depthwise16_kernel<false, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
             else
-                convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
+                convolutiondepthwise_depthwise16_kernel<false, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, weight_blob.gpu_data, bias_blob.gpu_data, out, output_channels, p);
         }
     }
     else if (depthwise)
@@ -1087,11 +1092,11 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
             {
                 const dim3 grid(((inw / 4) * outh - 1) / 64 + 1, output_channels);
                 if (stride_w == 1)
-                    convolutiondepthwise_depthwise3x3_columns_kernel<1><<<grid, 64>>>(input_ptr, output_ptr, weight_ptr, bias_ptr,
+                    convolutiondepthwise_depthwise3x3_columns_kernel<1><<<grid, 64, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr,
                         input_blob.cstep, output_blob.cstep, weight_stride, inw, inh, outh, effective_pad_top,
                         pad_value, activation_type, act_param0, act_param1);
                 else
-                    convolutiondepthwise_depthwise3x3_columns_kernel<2><<<grid, 64>>>(input_ptr, output_ptr, weight_ptr, bias_ptr,
+                    convolutiondepthwise_depthwise3x3_columns_kernel<2><<<grid, 64, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr,
                         input_blob.cstep, output_blob.cstep, weight_stride, inw, inh, outh, effective_pad_top,
                         pad_value, activation_type, act_param0, act_param1);
             }
@@ -1100,7 +1105,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
                 const unsigned int tile_w = outw <= 16 ? 16 : 32;
                 const dim3 block(tile_w, 128 / tile_w);
                 const dim3 grid((outw - 1) / block.x + 1, (outh - 1) / (2 * block.y) + 1, output_channels);
-                convolutiondepthwise_depthwise_3x3s1_kernel<<<grid, block>>>(
+                convolutiondepthwise_depthwise_3x3s1_kernel<<<grid, block, 0, stream>>>(
                     input_ptr, output_ptr, weight_ptr, bias_ptr, input_blob.cstep, output_blob.cstep, weight_stride,
                     inw, inh, outw, outh, effective_pad_left, effective_pad_top, pad_value, bias_term, activation_type, act_param0, act_param1);
             }
@@ -1108,7 +1113,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
             {
                 const int block = 128;
                 const dim3 grid((outw * outh - 1) / block + 1, output_channels);
-                convolutiondepthwise_depthwise_3x3s2_kernel<<<grid, block>>>(
+                convolutiondepthwise_depthwise_3x3s2_kernel<<<grid, block, 0, stream>>>(
                     input_ptr, output_ptr, weight_ptr, bias_ptr, input_blob.cstep, output_blob.cstep, weight_stride,
                     inw, inh, outw, outh, effective_pad_left, effective_pad_top, pad_value, bias_term, activation_type, act_param0, act_param1);
             }
@@ -1117,7 +1122,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         {
             const dim3 block(32, 8);
             const dim3 grid((outw + block.x - 1) / block.x, (outh + block.y - 1) / block.y, output_channels);
-            convolutiondepthwise_depthwise_5x5_2d_kernel<<<grid, block>>>(
+            convolutiondepthwise_depthwise_5x5_2d_kernel<<<grid, block, 0, stream>>>(
                 input_ptr,
                 output_ptr,
                 weight_ptr,
@@ -1139,7 +1144,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         }
         else
         {
-            convolutiondepthwise_depthwise_kernel<4><<<blocks, threads>>>(
+            convolutiondepthwise_depthwise_kernel<4><<<blocks, threads, 0, stream>>>(
                 input_ptr,
                 output_ptr,
                 weight_ptr,
@@ -1171,7 +1176,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     {
         const int total = output_channels * outw * outh;
         const int blocks = (total + threads - 1) / threads;
-        convolutiondepthwise_group_kernel<<<blocks, threads>>>(
+        convolutiondepthwise_group_kernel<<<blocks, threads, 0, stream>>>(
             input_ptr,
             output_ptr,
             weight_ptr,
@@ -1204,7 +1209,7 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
     {
-        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  %s", cudaGetErrorString(err));
+        NCNN_LOGE("  *  CUDA ConvolutionDepthWise forward failed  kernel launch failed  %s", cudaGetErrorString(err));
         return -1;
     }
 

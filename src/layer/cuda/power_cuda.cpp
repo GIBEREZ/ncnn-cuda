@@ -76,7 +76,7 @@ namespace ncnn {
         return a <= b ? b - a >= src.alloc_bytes : a - b >= dst.alloc_bytes;
     }
 
-    int Power_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Power_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Power forward  power=%.4f scale=%.4f shift=%.4f", power, scale, shift);
         const int check = check_power_input(input_blob, opt, "forward");
@@ -95,7 +95,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = power_cuda(input_blob, dst, power, scale, shift, opt);
+        const int ret = power_cuda(input_blob, dst, power, scale, shift, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Power forward failed  power_cuda returned %d", ret);
@@ -109,14 +109,14 @@ namespace ncnn {
         return 0;
     }
 
-    int Power_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Power_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Power inplace  power=%.4f scale=%.4f shift=%.4f", power, scale, shift);
         const int check = check_power_input(input_blob, opt, "inplace");
         if (check != 0)
             return check;
 
-        const int ret = power_cuda(input_blob, input_blob, power, scale, shift, opt);
+        const int ret = power_cuda(input_blob, input_blob, power, scale, shift, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Power inplace failed  power_cuda returned %d", ret);

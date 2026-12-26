@@ -41,29 +41,39 @@ namespace ncnn {
             return -1;
         }
 
-        min_sizes_gpu = CudaMat(min_sizes);
+        return 0;
+    }
+
+    int PriorBox_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        // The kernel reads FP32 sizes and ratios even when the output is 16-bit.
+        Option upload_opt = opt;
+        upload_opt.use_fp16_storage = false;
+        upload_opt.use_bf16_storage = false;
+
+        cmd.record_upload(min_sizes, min_sizes_gpu, upload_opt);
         if (min_sizes_gpu.empty())
         {
-            NCNN_LOGE("  *  CUDA PriorBox load_param failed to upload min_sizes");
+            NCNN_LOGE("  *  CUDA PriorBox upload_model failed to upload min_sizes");
             return -100;
         }
 
         if (!max_sizes.empty())
         {
-            max_sizes_gpu = CudaMat(max_sizes);
+            cmd.record_upload(max_sizes, max_sizes_gpu, upload_opt);
             if (max_sizes_gpu.empty())
             {
-                NCNN_LOGE("  *  CUDA PriorBox load_param failed to upload max_sizes");
+                NCNN_LOGE("  *  CUDA PriorBox upload_model failed to upload max_sizes");
                 return -100;
             }
         }
 
         if (!aspect_ratios.empty())
         {
-            aspect_ratios_gpu = CudaMat(aspect_ratios);
+            cmd.record_upload(aspect_ratios, aspect_ratios_gpu, upload_opt);
             if (aspect_ratios_gpu.empty())
             {
-                NCNN_LOGE("  *  CUDA PriorBox load_param failed to upload aspect_ratios");
+                NCNN_LOGE("  *  CUDA PriorBox upload_model failed to upload aspect_ratios");
                 return -100;
             }
         }
@@ -71,7 +81,7 @@ namespace ncnn {
         return 0;
     }
 
-    int PriorBox_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int PriorBox_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blobs.empty() || input_blobs[0].empty())
         {
@@ -212,7 +222,7 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA PriorBox forward failed  could not allocate output_blob");
             return -100;
         }
-        if ((!max_sizes_gpu.empty() && max_sizes_gpu.gpu_data == 0)
+        if ((!max_sizes.empty() && max_sizes_gpu.gpu_data == 0)
             || (!aspect_ratios.empty() && aspect_ratios_gpu.gpu_data == 0))
         {
             NCNN_LOGE("  *  CUDA PriorBox forward failed  auxiliary parameters are not uploaded");
@@ -221,10 +231,10 @@ namespace ncnn {
 
         const int ret = priorbox_cuda(min_sizes_gpu, max_sizes_gpu, aspect_ratios_gpu, output_blob,
                                       w, h, image_w, image_h, resolved_step_w, resolved_step_h, offset, variances,
-                                      flip, clip, center_mmdetection, mxnet_style, opt.use_bf16_storage);
+                                      flip, clip, center_mmdetection, mxnet_style, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA PriorBox forward failed  could not launch kernel ret=%d", ret);
+            NCNN_LOGE("  *  CUDA PriorBox forward failed  priorbox_cuda returned %d", ret);
             return ret;
         }
 

@@ -109,7 +109,7 @@ static bool prelu_vector_aligned(const CudaMat& m)
 }
 
 template<typename T>
-static int prelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, const float* slopes, float slope_value)
+static int prelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, const float* slopes, float slope_value, cudaStream_t stream)
 {
     const T* input = static_cast<const T*>(input_blob.gpu_data);
     T* output = static_cast<T*>(output_blob.gpu_data);
@@ -146,14 +146,14 @@ static int prelu_launch(const CudaMat& input_blob, CudaMat& output_blob, const C
     if (vectorized)
     {
         if (per_element)
-            prelu_kernel<T, true, true><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
+            prelu_kernel<T, true, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
         else
-            prelu_kernel<T, false, true><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
+            prelu_kernel<T, false, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
     }
     else if (per_element)
-        prelu_kernel<T, true, false><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
+        prelu_kernel<T, true, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
     else
-        prelu_kernel<T, false, false><<<blocks_per_grid, threads_per_block>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
+        prelu_kernel<T, false, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, slopes, slope_value, width, segments, input_stride, output_stride);
 
     return prelu_check_launch(input == output ? "inplace" : "forward");
 }
@@ -182,15 +182,21 @@ static bool prelu_cuda_output_shape_matches(const CudaMat& input_blob, const Cud
     return false;
 }
 
-int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value, const Option& opt)
+int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& slope_data, int num_slope, float slope_value, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA PReLU %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.empty() || input_blob.gpu_data == 0)
         return -100;
     if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         return -100;
 
-    if (output_blob.empty())
-        output_blob.create_like(input_blob);
     if (output_blob.empty() || output_blob.gpu_data == 0)
         return -100;
     if (!prelu_cuda_output_shape_matches(input_blob, output_blob))
@@ -214,10 +220,10 @@ int prelu_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& s
     }
 
     if (input_blob.elemsize == sizeof(float))
-        return prelu_launch<float>(input_blob, output_blob, slope_data, slope_ptr, slope_value);
+        return prelu_launch<float>(input_blob, output_blob, slope_data, slope_ptr, slope_value, stream);
     if (opt.use_bf16_storage)
-        return prelu_launch<PReLUStorage16<true> >(input_blob, output_blob, slope_data, slope_ptr, slope_value);
-    return prelu_launch<PReLUStorage16<false> >(input_blob, output_blob, slope_data, slope_ptr, slope_value);
+        return prelu_launch<PReLUStorage16<true> >(input_blob, output_blob, slope_data, slope_ptr, slope_value, stream);
+    return prelu_launch<PReLUStorage16<false> >(input_blob, output_blob, slope_data, slope_ptr, slope_value, stream);
 }
 
 } // namespace ncnn

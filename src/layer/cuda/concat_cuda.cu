@@ -10,7 +10,7 @@ namespace ncnn {
 
 namespace {
 
-const int threads = 128;
+const int threads_per_block = 128;
 
 __global__ void concat_channel_pair_kernel(const float4* first, const float4* second, float4* output, int split, int total)
 {
@@ -70,8 +70,19 @@ bool aligned4(const void* ptr)
 
 } // namespace
 
+static int check_concat_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Concat forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 template<typename Word>
-static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
+static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int slot, cudaStream_t stream)
 {
     Word* output = static_cast<Word*>(out.gpu_data);
     const int lanes = 16 / sizeof(Word);
@@ -90,10 +101,10 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
     {
         const int split = (int)(out.cstep / lanes) * inputs[0].c;
         const int total = (int)(out.cstep / lanes) * out.c;
-        concat_channel_pair_kernel<<<(total - 1) / threads + 1, threads>>>(
+        concat_channel_pair_kernel<<<(total - 1) / threads_per_block + 1, threads_per_block, 0, stream>>>(
             static_cast<const float4*>(inputs[0].gpu_data), static_cast<const float4*>(inputs[1].gpu_data),
             reinterpret_cast<float4*>(output), split, total);
-        return cudaGetLastError();
+        return check_concat_launch();
     }
 
     const int out_run = slot == 0 ? out.w : slot == 1 ? out.w * out.h : plane;
@@ -125,23 +136,31 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
         }
 
         const int work = vectorized ? largest / lanes : largest;
-        const dim3 grid((work - 1) / threads + 1, count);
+        const dim3 blocks_per_grid((work - 1) / threads_per_block + 1, count);
         if (vectorized)
-            concat_regions_kernel<float4, lanes><<<grid, threads>>>(regions);
+            concat_regions_kernel<float4, lanes><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
         else
-            concat_regions_kernel<Word, 1><<<grid, threads>>>(regions);
-        const cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess)
-            return err;
+            concat_regions_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
+        const int ret = check_concat_launch();
+        if (ret != 0)
+            return ret;
     }
 
-    return cudaSuccess;
+    return 0;
 }
 
-int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot)
+int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot, CudaCompute& cmd, const Option& opt)
 {
-    return out.elemsize == 2u ? concat_words<unsigned short>(inputs, out, slot)
-                              : concat_words<float>(inputs, out, slot);
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Concat forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
+    return out.elemsize == 2u ? concat_words<unsigned short>(inputs, out, slot, stream)
+                              : concat_words<float>(inputs, out, slot, stream);
 }
 
 } // namespace ncnn

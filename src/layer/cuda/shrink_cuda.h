@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int shrink_cuda_inplace(CudaMat& input_blob, float bias, float lambd, const Option& opt);
+    int shrink_cuda_inplace(CudaMat& input_blob, float bias, float lambd, CudaCompute& cmd, const Option& opt);
 
     class Shrink_cuda : public Shrink
     {
@@ -18,7 +18,7 @@ namespace ncnn {
         Shrink_cuda();
 
         using Shrink::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

@@ -22,21 +22,21 @@ namespace ncnn {
         int load_model(const ModelBin& mb) override;
         int create_pipeline(const Option& opt) override;
         using Layer::upload_model;
-        int upload_model(const Option& opt) override;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
-        int convolution_cuda_16bit(const CudaMat& in, const CudaMat& weights, const CudaMat& bias, CudaMat& out, const Option& opt) const;
-        int convolution_cuda_dynamic(const std::vector<CudaMat>& input_blobs, CudaMat& output, const Option& opt) const;
-        int convolution_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
+        int convolution_cuda_16bit(const CudaMat& in, const CudaMat& weights, const CudaMat& bias, CudaMat& out, CudaCompute& cmd, const Option& opt) const;
+        int convolution_cuda_dynamic(const std::vector<CudaMat>& input_blobs, CudaMat& output, CudaCompute& cmd, const Option& opt) const;
+        int convolution_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const;
 
 #if NCNN_INT8
-        int convolution_cuda_int8(const CudaMat& input, CudaMat& output, const Option& opt) const;
+        int convolution_cuda_int8(const CudaMat& input, CudaMat& output, CudaCompute& cmd, const Option& opt) const;
 #endif
 
     public:
-        mutable CudaMat weight_blob;
+        CudaMat weight_blob;
         CudaMat bias_blob;
 #if NCNN_INT8
         CudaMat descale_blob;
@@ -63,23 +63,24 @@ namespace ncnn {
         int activation_type;
         Mat activation_params;
 
-        mutable CudaMat workspace16;
-        mutable CudaMat workspace_blob;
         mutable CudaMat winograd_weight_blob;
         mutable CudaMat winograd43_weight_blob;
-        mutable CudaMat winograd_output_blob;
+        mutable cudaEvent_t winograd_ready;
+        mutable cudaEvent_t winograd43_ready;
         void* cublas_handle;
         mutable Mutex forward_mutex;
 
     private:
-        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
+        enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8 };
         static Storage pipeline_storage(const Option& opt);
-        int prepare_weights(Storage storage) const;
-        int forward_prepared(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const;
+        int forward_prepared(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const;
 
         Mat host_weight_data;
-        mutable Storage weight_storage;
-        mutable Mutex weight_mutex;
+        Mat host_bias_data;
+#if NCNN_INT8
+        Mat host_descale_data;
+#endif
+        Storage weight_storage;
     };
 
 } // namespace ncnn

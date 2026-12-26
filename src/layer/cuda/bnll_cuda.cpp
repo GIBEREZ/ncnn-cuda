@@ -14,7 +14,7 @@ namespace ncnn {
         support_cuda = true;
     }
 
-    int BNLL_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int BNLL_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA BNLL inplace");
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -23,7 +23,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = bnll_cuda_inplace(input_blob);
+        const int ret = bnll_cuda_inplace(input_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA BNLL inplace failed  bnll_cuda_inplace returned %d", ret);

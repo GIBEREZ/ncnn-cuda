@@ -17,12 +17,16 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
-        int bias_cuda_inplace(CudaMat& input_blob) const;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
+        int bias_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const;
 
     public:
         int bias_data_size;
+        Mat bias_data;
         CudaMat bias_blob;
     };
 

@@ -83,7 +83,7 @@ namespace ncnn {
     }
 
     template<int from, int to>
-    static void launch_cast(const CudaMat& input_blob, CudaMat& output_blob)
+    static void launch_cast(const CudaMat& input_blob, CudaMat& output_blob, cudaStream_t stream)
     {
         const CastScalar<from>* input = static_cast<const CastScalar<from>*>(input_blob.gpu_data);
         CastScalar<to>* output = static_cast<CastScalar<to>*>(output_blob.gpu_data);
@@ -103,31 +103,39 @@ namespace ncnn {
             // Flatten contiguous tensors. Otherwise select the channel with
             // grid.y so vector threads do not need a variable integer divide.
             const dim3 blocks_per_grid(1 + (channel_size - 1) / (4 * threads_per_block), channels);
-            cast_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+            cast_kernel<from, to><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, channel_size, input_blob.cstep, output_blob.cstep);
         }
         else
         {
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            cast_scalar_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+            cast_scalar_kernel<from, to><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, count, channel_size, input_blob.cstep, output_blob.cstep);
         }
     }
 
-    int cast_cuda(const CudaMat& input_blob, CudaMat& output_blob, int type_from, int type_to)
+    int cast_cuda(const CudaMat& input_blob, CudaMat& output_blob, int type_from, int type_to, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Cast forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (type_from == 1 && type_to == 2)
-            launch_cast<1, 2>(input_blob, output_blob);
+            launch_cast<1, 2>(input_blob, output_blob, stream);
         else if (type_from == 2 && type_to == 1)
-            launch_cast<2, 1>(input_blob, output_blob);
+            launch_cast<2, 1>(input_blob, output_blob, stream);
         else if (type_from == 3 && type_to == 1)
-            launch_cast<3, 1>(input_blob, output_blob);
+            launch_cast<3, 1>(input_blob, output_blob, stream);
         else if (type_from == 1 && type_to == 3)
-            launch_cast<1, 3>(input_blob, output_blob);
+            launch_cast<1, 3>(input_blob, output_blob, stream);
         else if (type_from == 1 && type_to == 4)
-            launch_cast<1, 4>(input_blob, output_blob);
+            launch_cast<1, 4>(input_blob, output_blob, stream);
         else if (type_from == 4 && type_to == 1)
-            launch_cast<4, 1>(input_blob, output_blob);
+            launch_cast<4, 1>(input_blob, output_blob, stream);
         else
         {
             NCNN_LOGE("  *  CUDA Cast forward failed  unsupported conversion %d to %d", type_from, type_to);

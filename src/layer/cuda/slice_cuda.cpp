@@ -64,7 +64,7 @@ namespace ncnn {
         return src <= dst ? dst - src < input_blob.alloc_bytes : src - dst < output_blob.alloc_bytes;
     }
 
-    int Slice_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Slice_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Slice forward  axis=%d outputs=%zu", axis, output_blobs.size());
         if (input_blobs.empty() || output_blobs.empty() || output_blobs.size() > INT_MAX || &input_blobs == &output_blobs)
@@ -148,7 +148,7 @@ namespace ncnn {
             start += slice;
         }
 
-        const int ret = slice_cuda(input_blob, output_blobs, slot);
+        const int ret = slice_cuda(input_blob, output_blobs, slot, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Slice forward failed  slice_cuda returned %d", ret);

@@ -7,10 +7,11 @@
 #include "spectrogram.h"
 
 #if NCNN_CUDA
+
 namespace ncnn {
 
     int spectrogram_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Spectrogram& params,
-                         const CudaMat& window, const CudaMat& roots, bool bf16);
+                         const CudaMat& window, const CudaMat& roots, CudaCompute& cmd, const Option& opt);
 
     class Spectrogram_cuda : public Spectrogram
     {
@@ -19,8 +20,11 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         CudaMat window_cuda;
@@ -28,6 +32,7 @@ namespace ncnn {
     };
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA
 
 #endif // NCNN_SPECTROGRAM_CUDA_H

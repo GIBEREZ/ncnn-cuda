@@ -10,9 +10,9 @@
 
 namespace ncnn {
 
-    static int maskedfill_error(const char* reason, int code = -1, const char* detail = "")
+    static int maskedfill_error(const char* reason, int code = -1)
     {
-        NCNN_LOGE("  *  CUDA MaskedFill forward failed  %s%s", reason, detail);
+        NCNN_LOGE("  *  CUDA MaskedFill forward failed  %s", reason);
         return code;
     }
 
@@ -50,7 +50,7 @@ namespace ncnn {
         return 0;
     }
 
-    int MaskedFill_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int MaskedFill_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA MaskedFill forward  value=%g", value);
 
@@ -123,9 +123,12 @@ namespace ncnn {
                 return maskedfill_error("output allocation failed", -100);
         }
 
-        const int ret = maskedfill_cuda(data, mask, output_blob, fill_bits);
-        if (ret != cudaSuccess)
-            return maskedfill_error("kernel launch failed  ", -1, cudaGetErrorString(static_cast<cudaError_t>(ret)));
+        const int ret = maskedfill_cuda(data, mask, output_blob, fill_bits, cmd, opt);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA MaskedFill forward failed  maskedfill_cuda returned %d", ret);
+            return ret;
+        }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA MaskedFill forward done");

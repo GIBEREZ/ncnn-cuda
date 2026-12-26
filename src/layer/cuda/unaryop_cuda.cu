@@ -104,7 +104,7 @@ static __global__ void unaryop_strided_kernel(const T* input, T* output, int cou
 }
 
 template<int OpType, typename T>
-static void unaryop_launch_typed(const CudaMat& input, CudaMat& output)
+static void unaryop_launch_typed(const CudaMat& input, CudaMat& output, cudaStream_t stream)
 {
     const int threads_per_block = 128;
     const int channel_size = input.w * input.h * input.d;
@@ -118,30 +118,38 @@ static void unaryop_launch_typed(const CudaMat& input, CudaMat& output)
         using Pack = UnaryOpPack<T, lanes>;
         const int count = input.total() / lanes;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-        unaryop_kernel<OpType><<<blocks_per_grid, threads_per_block>>>(static_cast<const Pack*>(input.gpu_data), static_cast<Pack*>(output.gpu_data), count);
+        unaryop_kernel<OpType><<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const Pack*>(input.gpu_data), static_cast<Pack*>(output.gpu_data), count);
     }
     else
     {
         const int count = channel_size * input.c;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-        unaryop_strided_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input.gpu_data), static_cast<T*>(output.gpu_data),
+        unaryop_strided_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const T*>(input.gpu_data), static_cast<T*>(output.gpu_data),
                                                                       count, channel_size, input.cstep - channel_size, output.cstep - channel_size, OpType);
     }
 }
 
 template<int OpType>
-static void unaryop_launch(const CudaMat& input, CudaMat& output, bool bf16)
+static void unaryop_launch(const CudaMat& input, CudaMat& output, bool bf16, cudaStream_t stream)
 {
     if (input.elemsize == sizeof(float))
-        unaryop_launch_typed<OpType, float>(input, output);
+        unaryop_launch_typed<OpType, float>(input, output, stream);
     else if (bf16)
-        unaryop_launch_typed<OpType, unsigned short>(input, output);
+        unaryop_launch_typed<OpType, unsigned short>(input, output, stream);
     else
-        unaryop_launch_typed<OpType, __half>(input, output);
+        unaryop_launch_typed<OpType, __half>(input, output, stream);
 }
 
-int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, const Option& opt)
+int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA UnaryOp %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+        return ret;
+    }
+
     if (input_blob.empty() || output_blob.empty() || !input_blob.gpu_data || !output_blob.gpu_data
         || output_blob.elemsize != input_blob.elemsize
         || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
@@ -151,88 +159,88 @@ int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, c
     switch (op_type)
     {
     case UnaryOp::Operation_ABS:
-        unaryop_launch<UnaryOp::Operation_ABS>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ABS>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_NEG:
-        unaryop_launch<UnaryOp::Operation_NEG>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_NEG>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_FLOOR:
-        unaryop_launch<UnaryOp::Operation_FLOOR>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_FLOOR>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_CEIL:
-        unaryop_launch<UnaryOp::Operation_CEIL>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_CEIL>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_SQUARE:
-        unaryop_launch<UnaryOp::Operation_SQUARE>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_SQUARE>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_SQRT:
-        unaryop_launch<UnaryOp::Operation_SQRT>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_SQRT>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_RSQRT:
-        unaryop_launch<UnaryOp::Operation_RSQRT>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_RSQRT>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_EXP:
-        unaryop_launch<UnaryOp::Operation_EXP>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_EXP>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_LOG:
-        unaryop_launch<UnaryOp::Operation_LOG>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_LOG>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_SIN:
-        unaryop_launch<UnaryOp::Operation_SIN>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_SIN>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_COS:
-        unaryop_launch<UnaryOp::Operation_COS>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_COS>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_TAN:
-        unaryop_launch<UnaryOp::Operation_TAN>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_TAN>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ASIN:
-        unaryop_launch<UnaryOp::Operation_ASIN>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ASIN>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ACOS:
-        unaryop_launch<UnaryOp::Operation_ACOS>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ACOS>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ATAN:
-        unaryop_launch<UnaryOp::Operation_ATAN>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ATAN>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_RECIPROCAL:
-        unaryop_launch<UnaryOp::Operation_RECIPROCAL>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_RECIPROCAL>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_TANH:
-        unaryop_launch<UnaryOp::Operation_TANH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_TANH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_LOG10:
-        unaryop_launch<UnaryOp::Operation_LOG10>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_LOG10>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ROUND:
-        unaryop_launch<UnaryOp::Operation_ROUND>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ROUND>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_TRUNC:
-        unaryop_launch<UnaryOp::Operation_TRUNC>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_TRUNC>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_SIGN:
-        unaryop_launch<UnaryOp::Operation_SIGN>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_SIGN>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_EXPM1:
-        unaryop_launch<UnaryOp::Operation_EXPM1>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_EXPM1>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_SINH:
-        unaryop_launch<UnaryOp::Operation_SINH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_SINH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ASINH:
-        unaryop_launch<UnaryOp::Operation_ASINH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ASINH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_COSH:
-        unaryop_launch<UnaryOp::Operation_COSH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_COSH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ACOSH:
-        unaryop_launch<UnaryOp::Operation_ACOSH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ACOSH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_ATANH:
-        unaryop_launch<UnaryOp::Operation_ATANH>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_ATANH>(input_blob, output_blob, bf16, stream);
         break;
     case UnaryOp::Operation_LOG1P:
-        unaryop_launch<UnaryOp::Operation_LOG1P>(input_blob, output_blob, bf16);
+        unaryop_launch<UnaryOp::Operation_LOG1P>(input_blob, output_blob, bf16, stream);
         break;
     default:
         return -100;
@@ -241,9 +249,9 @@ int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, c
     return unaryop_check_launch(input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
 }
 
-int unaryop_cuda_inplace(CudaMat& input_blob, int op_type, const Option& opt)
+int unaryop_cuda_inplace(CudaMat& input_blob, int op_type, CudaCompute& cmd, const Option& opt)
 {
-    return unaryop_cuda(input_blob, input_blob, op_type, opt);
+    return unaryop_cuda(input_blob, input_blob, op_type, cmd, opt);
 }
 
 } // namespace ncnn

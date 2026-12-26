@@ -37,20 +37,28 @@ namespace ncnn {
             data[offset] = y;
     }
 
-    int celu_cuda_inplace(CudaMat& input_blob, float alpha, const Option& opt)
+    int celu_cuda_inplace(CudaMat& input_blob, float alpha, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA CELU inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         const int channel_size = input_blob.w * input_blob.h * input_blob.d;
         const int count = channel_size * input_blob.c;
         const int threads_per_block = 256;
         const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
         if (input_blob.elemsize == sizeof(float))
-            celu_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<float*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
+            celu_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<float*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
         else if (input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
         {
             if (opt.use_bf16_storage)
-                celu_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<unsigned short*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
+                celu_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<unsigned short*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
             else
-                celu_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<__half*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
+                celu_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<__half*>(input_blob.gpu_data), count, channel_size, input_blob.cstep, alpha);
         }
         else
         {

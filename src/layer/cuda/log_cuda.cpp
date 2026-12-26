@@ -38,7 +38,7 @@ namespace ncnn {
         return blob.cstep >= plane && available >= plane && (available - plane) / blob.cstep >= (size_t)blob.c - 1;
     }
 
-    int Log_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Log_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Log forward  base=%.4f scale=%.4f shift=%.4f", base, scale, shift);
         if (!log_valid_layout(input_blob))
@@ -58,7 +58,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = log_cuda(input_blob, output_blob, scale, shift, log_base_inv, opt);
+        const int ret = log_cuda(input_blob, output_blob, scale, shift, log_base_inv, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Log forward failed  log_cuda returned %d", ret);
@@ -70,7 +70,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Log_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Log_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Log inplace  base=%.4f scale=%.4f shift=%.4f", base, scale, shift);
         if (!log_valid_layout(input_blob))
@@ -79,7 +79,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = log_cuda_inplace(input_blob, scale, shift, log_base_inv, opt);
+        const int ret = log_cuda_inplace(input_blob, scale, shift, log_base_inv, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Log inplace failed  log_cuda_inplace returned %d", ret);

@@ -11,7 +11,7 @@
 namespace ncnn {
 
     // The caller validates the layouts and maps the axis to a w,h,d,c slot.
-    int gatherelements_cuda(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot);
+    int gatherelements_cuda(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot, CudaCompute& cmd, const Option& opt);
 
     class GatherElements_cuda : public Layer
     {
@@ -21,7 +21,7 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
         // Param 0 counts from the outermost dimension. Negative axes count from w.
         int axis;

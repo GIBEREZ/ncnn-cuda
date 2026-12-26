@@ -9,7 +9,7 @@
 #if NCNN_CUDA
 namespace ncnn {
 
-    int glu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int slot, const Option& opt);
+    int glu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int slot, CudaCompute& cmd, const Option& opt);
 
     class GLU_cuda : public GLU
     {
@@ -17,7 +17,7 @@ namespace ncnn {
         GLU_cuda();
 
         using GLU::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

@@ -18,7 +18,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int RotaryEmbed_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int RotaryEmbed_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA RotaryEmbed forward  interleaved=%d", interleaved);
 
@@ -68,10 +68,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = rotaryembed_cuda(input_blob, cos_cache, sin_cache, output_blob, interleaved, opt);
+        const int ret = rotaryembed_cuda(input_blob, cos_cache, sin_cache, output_blob, interleaved, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  rotaryembed_cuda returned %d", ret);
             return ret;
         }
 
@@ -81,7 +81,7 @@ namespace ncnn {
         return 0;
     }
 
-    int RotaryEmbed_cuda::forward_rmsnorm_permute(const RMSNorm_cuda& norm, const CudaMat& input_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& output_blob, const Option& opt) const
+    int RotaryEmbed_cuda::forward_rmsnorm_permute(const RMSNorm_cuda& norm, const CudaMat& input_blob, const CudaMat& cos_cache, const CudaMat& sin_cache, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA RotaryEmbed forward  rmsnorm_permute=1 eps=%g rotary_dim=%d", norm.eps, cos_cache.w);
 
@@ -121,9 +121,12 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = rotaryembed_rmsnorm_cuda(input_blob, norm.gamma_cuda(), norm.eps, cos_cache, sin_cache, result, opt);
+        const int ret = rotaryembed_rmsnorm_cuda(input_blob, norm.gamma_cuda(), norm.eps, cos_cache, sin_cache, result, cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA RotaryEmbed forward failed  rotaryembed_rmsnorm_cuda returned %d", ret);
             return ret;
+        }
 
         output_blob = result;
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);

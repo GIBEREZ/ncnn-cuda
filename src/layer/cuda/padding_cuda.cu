@@ -81,7 +81,7 @@ __global__ static void padding_channels_kernel(const T* input, T* output, unsign
 
 template<typename T, typename P>
 static void launch_padding(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
-                           int type, T value, const P* per_channel_values)
+                           int type, T value, const P* per_channel_values, cudaStream_t stream)
 {
     const PaddingShape in = {input_blob.w, input_blob.h, input_blob.d, input_blob.c, input_blob.cstep};
     const PaddingShape out = {output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.cstep};
@@ -99,30 +99,45 @@ static void launch_padding(const CudaMat& input_blob, CudaMat& output_blob, int 
             && out.w == in.w && out.h == in.h && in.cstep == plane && out.cstep == plane
             && front >= 0 && front <= out.c - in.c)
     {
-        padding_channels_kernel<<<blocks, threads>>>(input, output, (unsigned int)(front * plane),
+        padding_channels_kernel<<<blocks, threads, 0, stream>>>(input, output, (unsigned int)(front * plane),
                                                      (unsigned int)(in.c * plane), (unsigned int)total, static_cast<T>(value));
         return;
     }
 
     if (type == 0)
-        padding_kernel<T, P, 0><<<blocks, threads>>>(input, output, in, out, left, top, pad_depth, pad_channels, value, per_channel_values);
+        padding_kernel<T, P, 0><<<blocks, threads, 0, stream>>>(input, output, in, out, left, top, pad_depth, pad_channels, value, per_channel_values);
     else if (type == 1)
-        padding_kernel<T, P, 1><<<blocks, threads>>>(input, output, in, out, left, top, pad_depth, pad_channels, T(), 0);
+        padding_kernel<T, P, 1><<<blocks, threads, 0, stream>>>(input, output, in, out, left, top, pad_depth, pad_channels, T(), 0);
     else
-        padding_kernel<T, P, 2><<<blocks, threads>>>(input, output, in, out, left, top, pad_depth, pad_channels, T(), 0);
+        padding_kernel<T, P, 2><<<blocks, threads, 0, stream>>>(input, output, in, out, left, top, pad_depth, pad_channels, T(), 0);
 }
 
 int padding_cuda(const CudaMat& input_blob, CudaMat& output_blob, int left, int top, int front,
-                  int type, float value, unsigned short value16, const void* per_channel_values)
+                  int type, float value, unsigned short value16, const void* per_channel_values, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Padding forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.elemsize == sizeof(float))
-        launch_padding<float>(input_blob, output_blob, left, top, front, type, value, static_cast<const float*>(per_channel_values));
+        launch_padding<float>(input_blob, output_blob, left, top, front, type, value, static_cast<const float*>(per_channel_values), stream);
     else if (input_blob.elemsize == 2u)
-        launch_padding<unsigned short>(input_blob, output_blob, left, top, front, type, value16, static_cast<const unsigned short*>(per_channel_values));
+        launch_padding<unsigned short>(input_blob, output_blob, left, top, front, type, value16, static_cast<const unsigned short*>(per_channel_values), stream);
     else
-        launch_padding<signed char>(input_blob, output_blob, left, top, front, type, value, static_cast<const float*>(per_channel_values));
-    return static_cast<int>(cudaGetLastError());
+        launch_padding<signed char>(input_blob, output_blob, left, top, front, type, value, static_cast<const float*>(per_channel_values), stream);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Padding forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

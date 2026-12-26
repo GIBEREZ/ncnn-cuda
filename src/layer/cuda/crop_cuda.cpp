@@ -5,8 +5,6 @@
 
 #if NCNN_CUDA
 
-#include <cuda_runtime_api.h>
-
 namespace ncnn {
 
     static Mat cuda_mat_shape(const CudaMat& m)
@@ -21,19 +19,6 @@ namespace ncnn {
             return Mat(m.w, m.h, m.d, m.c, (void*)0, 4u);
 
         return Mat();
-    }
-
-    static int copy_reference_crop_params(const CudaMat& reference_blob, int required, int* param_data)
-    {
-        if (reference_blob.gpu_data == 0 || reference_blob.elemsize != sizeof(int) || (size_t)reference_blob.w * reference_blob.h * reference_blob.d < (size_t)required)
-            return -1;
-
-        if (cudaMemcpyAsync(param_data, reference_blob.gpu_data, (size_t)required * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess)
-            return -1;
-        if (cudaStreamSynchronize(0) != cudaSuccess)
-            return -1;
-
-        return 0;
     }
 
     static bool supported_crop_storage(const CudaMat& input, const Option& opt)
@@ -52,7 +37,7 @@ namespace ncnn {
         support_int8_storage = true;
     }
 
-    int Crop_cuda::forward_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaAllocator* allocator) const
+    int Crop_cuda::forward_crop(const CudaMat& input_blob, CudaMat& output_blob, int woffset, int hoffset, int doffset, int coffset, int outw, int outh, int outd, int outc, CudaCompute& cmd, const Option& opt) const
     {
         const int dims = input_blob.dims;
 
@@ -89,20 +74,20 @@ namespace ncnn {
                                && output_blob.d == outd
                                && output_blob.c == outc
                                && output_blob.elemsize == input_blob.elemsize
-                               && output_blob.allocator == allocator
+                               && output_blob.allocator == opt.blob_cudaallocator
                                && output_blob.gpu_data != 0
                                && output_blob.gpu_data != input_blob.gpu_data
                                && output_blob.refcount && NCNN_XADD(output_blob.refcount, 0) == 1;
         if (!reuse_top)
         {
             if (dims == 1)
-                output_blob.create(outw, input_blob.elemsize, allocator);
+                output_blob.create(outw, input_blob.elemsize, opt.blob_cudaallocator);
             else if (dims == 2)
-                output_blob.create(outw, outh, input_blob.elemsize, allocator);
+                output_blob.create(outw, outh, input_blob.elemsize, opt.blob_cudaallocator);
             else if (dims == 3)
-                output_blob.create(outw, outh, outc, input_blob.elemsize, allocator);
+                output_blob.create(outw, outh, outc, input_blob.elemsize, opt.blob_cudaallocator);
             else
-                output_blob.create(outw, outh, outd, outc, input_blob.elemsize, allocator);
+                output_blob.create(outw, outh, outd, outc, input_blob.elemsize, opt.blob_cudaallocator);
 
             if (output_blob.empty())
             {
@@ -111,10 +96,16 @@ namespace ncnn {
             }
         }
 
-        return crop_cuda(input_blob, output_blob, woffset, hoffset, doffset, coffset);
+        const int ret = crop_cuda(input_blob, output_blob, woffset, hoffset, doffset, coffset, cmd, opt);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Crop forward failed  crop_cuda returned %d", ret);
+            return ret;
+        }
+        return 0;
     }
 
-    int Crop_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Crop_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blob.empty())
         {
@@ -154,7 +145,7 @@ namespace ncnn {
         NCNN_LOGE("  *  Running CUDA Crop forward  dims=%d woffset=%d hoffset=%d doffset=%d coffset=%d outw=%d outh=%d outd=%d outc=%d",
                   input_blob.dims, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
 
-        const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, opt.blob_cudaallocator);
+        const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, cmd, opt);
         if (ret != 0)
             return ret;
 
@@ -164,7 +155,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Crop_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int Crop_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blobs.empty() || input_blobs[0].empty())
         {
@@ -218,10 +209,11 @@ namespace ncnn {
                                                                : input_blob.dims == 3   ? 6
                                                                                         : 8;
             int crop_params[8];
-            if (copy_reference_crop_params(input_blobs[1], required_params, crop_params) != 0)
+            const int ret = crop_cuda_read_params(input_blobs[1], required_params, crop_params, cmd, opt);
+            if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA Crop forward failed  cannot read crop parameter blob");
-                return -1;
+                NCNN_LOGE("  *  CUDA Crop forward failed  crop_cuda_read_params returned %d", ret);
+                return ret;
             }
 
             resolve_crop_roi(cuda_mat_shape(input_blob), crop_params, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
@@ -240,7 +232,7 @@ namespace ncnn {
         NCNN_LOGE("  *  Running CUDA Crop forward  dims=%d woffset=%d hoffset=%d doffset=%d coffset=%d outw=%d outh=%d outd=%d outc=%d",
                   input_blob.dims, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc);
 
-        const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, opt.blob_cudaallocator);
+        const int ret = forward_crop(input_blob, output_blob, _woffset, _hoffset, _doffset, _coffset, _outw, _outh, _outd, _outc, cmd, opt);
         if (ret != 0)
             return ret;
 

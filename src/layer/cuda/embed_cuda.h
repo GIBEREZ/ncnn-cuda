@@ -11,7 +11,7 @@
 namespace ncnn {
 
     int embed_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weights,
-                   const CudaMat& bias, int input_dim, float weight_scale);
+                   const CudaMat& bias, int input_dim, float weight_scale, CudaCompute& cmd, const Option& opt);
 
     class Embed_cuda : public Layer
     {
@@ -20,8 +20,11 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         int num_output;
@@ -30,6 +33,8 @@ namespace ncnn {
         int weight_data_size;
         int int8_scale_term;
         float weight_scale;
+        Mat weight_data;
+        Mat bias_data;
         CudaMat weights;
         CudaMat bias;
     };

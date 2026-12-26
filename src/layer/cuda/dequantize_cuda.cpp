@@ -22,38 +22,38 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        if (scale_data_size > 1)
-        {
-            scale_data_gpu = CudaMat(scale_data);
-            if (scale_data_gpu.empty() || scale_data_gpu.gpu_data == nullptr)
-            {
-                NCNN_LOGE("  *  CUDA Dequantize load_model error: scale model upload failed");
-                return -100;
-            }
-        }
-        else
-        {
-            scale_data_gpu.release();
-        }
-
-        if (bias_data_size > 1)
-        {
-            bias_data_gpu = CudaMat(bias_data);
-            if (bias_data_gpu.empty() || bias_data_gpu.gpu_data == nullptr)
-            {
-                NCNN_LOGE("  *  CUDA Dequantize load_model error: bias model upload failed");
-                return -100;
-            }
-        }
-        else
-        {
-            bias_data_gpu.release();
-        }
-
+        scale_data_gpu.release();
+        bias_data_gpu.release();
         return 0;
     }
 
-    int Dequantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Dequantize_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        if (scale_data_size > 1)
+        {
+            cmd.record_upload(scale_data, scale_data_gpu, opt_upload);
+            if (scale_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Dequantize upload_model failed  scale_data upload failed");
+                return -100;
+            }
+        }
+        if (bias_data_size > 1)
+        {
+            cmd.record_upload(bias_data, bias_data_gpu, opt_upload);
+            if (bias_data_gpu.empty())
+            {
+                NCNN_LOGE("  *  CUDA Dequantize upload_model failed  bias_data upload failed");
+                return -100;
+            }
+        }
+        return 0;
+    }
+
+    int Dequantize_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Dequantize forward  scale_data_size=%d bias_data_size=%d", scale_data_size, bias_data_size);
 
@@ -96,10 +96,10 @@ namespace ncnn {
         const float bias_value = bias_data_size == 1 ? bias_data[0] : 0.f;
 
         const int ret = dequantize_cuda(input_blob, output_blob, scale_data_gpu, scale_data_size, scale_value,
-                                        bias_data_gpu, bias_data_size, bias_value, opt.use_bf16_storage);
+                                        bias_data_gpu, bias_data_size, bias_value, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Dequantize forward failed  CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Dequantize forward failed  dequantize_cuda returned %d", ret);
             return ret;
         }
 

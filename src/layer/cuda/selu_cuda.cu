@@ -56,11 +56,19 @@ namespace ncnn {
                                               : __half_as_ushort(__float2half_rn(y));
     }
 
-    int selu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float lambda, const Option& opt)
+    int selu_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float lambda, CudaCompute& cmd, const Option& opt)
     {
+        [[maybe_unused]] const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA SELU %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.elemsize != sizeof(float))
         {
-            const char* path = input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward";
             if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
             {
                 NCNN_LOGE("  *  CUDA SELU %s failed  expected FP16 or BF16 tensors with matching storage options", path);
@@ -75,9 +83,9 @@ namespace ncnn {
             const unsigned short* src = static_cast<const unsigned short*>(input_blob.gpu_data);
             unsigned short* dst = static_cast<unsigned short*>(output_blob.gpu_data);
             if (opt.use_bf16_storage)
-                selu_16_kernel<true><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, lambda);
+                selu_16_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, lambda);
             else
-                selu_16_kernel<false><<<blocks_per_grid, threads_per_block>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, lambda);
+                selu_16_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, count, channel_size, input_padding, output_padding, alpha, lambda);
             const cudaError_t err = cudaGetLastError();
             if (err != cudaSuccess)
             {
@@ -93,7 +101,7 @@ namespace ncnn {
         int total_threads = (number + 3) / 4;
         int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
-        selu_kernel<<<blocks_per_grid, threads_per_block>>>(
+        selu_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data),
             static_cast<float*>(output_blob.gpu_data),
             number, alpha, lambda);
@@ -107,10 +115,18 @@ namespace ncnn {
         return 0;
     }
 
-    int selu_cuda_inplace(CudaMat& input_blob, float alpha, float lambda, const Option& opt)
+    int selu_cuda_inplace(CudaMat& input_blob, float alpha, float lambda, CudaCompute& cmd, const Option& opt)
     {
         if (input_blob.elemsize != sizeof(float))
-            return selu_cuda(input_blob, input_blob, alpha, lambda, opt);
+            return selu_cuda(input_blob, input_blob, alpha, lambda, cmd, opt);
+
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA SELU inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
 
         int number = input_blob.total();
         int threads_per_block = 256;
@@ -118,7 +134,7 @@ namespace ncnn {
         int blocks_per_grid = (total_threads + threads_per_block - 1) / threads_per_block;
 
         float* gpu_data = static_cast<float*>(input_blob.gpu_data);
-        selu_kernel<<<blocks_per_grid, threads_per_block>>>(
+        selu_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             gpu_data, gpu_data, number, alpha, lambda);
 
         const cudaError_t err = cudaGetLastError();

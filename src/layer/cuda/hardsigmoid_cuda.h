@@ -11,7 +11,7 @@
 
 namespace ncnn {
 
-    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, const Option& opt);
+    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, CudaCompute& cmd, const Option& opt);
 
     class HardSigmoid_cuda : public HardSigmoid
     {
@@ -21,10 +21,10 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

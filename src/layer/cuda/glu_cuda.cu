@@ -71,7 +71,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16>
-    static void launch_glu(const CudaMat& input_blob, CudaMat& output_blob, const GluLayout& layout)
+    static void launch_glu(const CudaMat& input_blob, CudaMat& output_blob, const GluLayout& layout, cudaStream_t stream)
     {
         const T* src = static_cast<const T*>(input_blob.gpu_data);
         T* dst = static_cast<T*>(output_blob.gpu_data);
@@ -82,13 +82,21 @@ namespace ncnn {
         const unsigned count = vectorized ? layout.count / lanes : layout.count;
         const unsigned blocks_per_grid = (count - 1) / threads_per_block + 1;
         if (vectorized)
-            glu_kernel<T, lanes, bf16><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(src, dst, layout);
+            glu_kernel<T, lanes, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, layout);
         else
-            glu_kernel<T, 1, bf16><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(src, dst, layout);
+            glu_kernel<T, 1, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, layout);
     }
 
-    int glu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int slot, const Option& opt)
+    int glu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int slot, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA GLU forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         const unsigned input_plane = input_blob.w * input_blob.h * input_blob.d;
         const unsigned input_run = slot == 0 ? input_blob.w : slot == 1 ? input_blob.w * input_blob.h : input_plane;
         GluLayout layout = {};
@@ -105,11 +113,11 @@ namespace ncnn {
         }
 
         if (input_blob.elemsize == 4u)
-            launch_glu<float, false>(input_blob, output_blob, layout);
+            launch_glu<float, false>(input_blob, output_blob, layout, stream);
         else if (opt.use_bf16_storage)
-            launch_glu<unsigned short, true>(input_blob, output_blob, layout);
+            launch_glu<unsigned short, true>(input_blob, output_blob, layout, stream);
         else
-            launch_glu<unsigned short, false>(input_blob, output_blob, layout);
+            launch_glu<unsigned short, false>(input_blob, output_blob, layout, stream);
 
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

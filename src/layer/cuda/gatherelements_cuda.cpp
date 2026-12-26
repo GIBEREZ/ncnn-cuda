@@ -9,9 +9,9 @@
 
 namespace ncnn {
 
-    static int gatherelements_error(const char* reason, int code = -1, const char* detail = "")
+    static int gatherelements_error(const char* reason, int code = -1)
     {
-        NCNN_LOGE("  *  CUDA GatherElements forward failed  %s%s", reason, detail);
+        NCNN_LOGE("  *  CUDA GatherElements forward failed  %s", reason);
         return code;
     }
 
@@ -46,7 +46,7 @@ namespace ncnn {
         return 0;
     }
 
-    int GatherElements_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int GatherElements_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GatherElements forward  axis=%d", axis);
         if (input_blobs.size() != 2 || output_blobs.size() != 1)
@@ -98,9 +98,12 @@ namespace ncnn {
         if (output_blob.empty() || !output_blob.gpu_data)
             return gatherelements_error("output allocation failed", -100);
 
-        const int ret = gatherelements_cuda(data, indices, output_blob, slot);
+        const int ret = gatherelements_cuda(data, indices, output_blob, slot, cmd, opt);
         if (ret != 0)
-            return gatherelements_error("kernel launch failed  ", -1, cudaGetErrorString((cudaError_t)ret));
+        {
+            NCNN_LOGE("  *  CUDA GatherElements forward failed  gatherelements_cuda returned %d", ret);
+            return ret;
+        }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA GatherElements forward done");

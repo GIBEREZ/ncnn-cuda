@@ -14,7 +14,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int ROIAlign_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int ROIAlign_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ROIAlign forward  pooled=%dx%d spatial_scale=%g sampling_ratio=%d aligned=%d version=%d",
                   pooled_width, pooled_height, spatial_scale, sampling_ratio, aligned, version);
@@ -60,7 +60,7 @@ namespace ncnn {
             }
         }
 
-        const int ret = roialign_cuda(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, opt.use_bf16_storage);
+        const int ret = roialign_cuda(input_blob, roi, output_blob, spatial_scale, sampling_ratio, aligned, version, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ROIAlign forward failed  roialign_cuda returned %d", ret);

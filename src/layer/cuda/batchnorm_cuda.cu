@@ -97,7 +97,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int batchnorm_launch(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data)
+    static int batchnorm_launch(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, cudaStream_t stream)
     {
         if (input_blob.empty() || !input_blob.gpu_data || input_blob.elemsize != sizeof(T))
             return -100;
@@ -115,7 +115,7 @@ namespace ncnn {
                 return 0;
             const int threads_per_block = 256;
             const int blocks_per_grid = 1 + (input_blob.w - 1) / threads_per_block;
-            batchnorm_inplace_elements_kernel<<<blocks_per_grid, threads_per_block>>>(values, a, b, input_blob.w);
+            batchnorm_inplace_elements_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(values, a, b, input_blob.w);
             return batchnorm_cuda_launch_check();
         }
 
@@ -136,7 +136,7 @@ namespace ncnn {
                 width *= 2;
             const dim3 threads_per_block(width, 128 / width);
             const int blocks_per_grid = 1 + (planes - 1) / threads_per_block.y;
-            batchnorm_inplace_rows_kernel<<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride, planes);
+            batchnorm_inplace_rows_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(values, a, b, size, stride, planes);
             return batchnorm_cuda_launch_check();
         }
 
@@ -148,21 +148,29 @@ namespace ncnn {
         const int tile = threads_per_block * (aligned ? 4 : 1);
         const dim3 blocks_per_grid(1 + (size - 1) / tile, planes);
         if (aligned)
-            batchnorm_inplace_planes_kernel<T, 4><<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride);
+            batchnorm_inplace_planes_kernel<T, 4><<<blocks_per_grid, threads_per_block, 0, stream>>>(values, a, b, size, stride);
         else
-            batchnorm_inplace_planes_kernel<T, 1><<<blocks_per_grid, threads_per_block>>>(values, a, b, size, stride);
+            batchnorm_inplace_planes_kernel<T, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(values, a, b, size, stride);
         return batchnorm_cuda_launch_check();
     }
 
-    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, const Option& opt)
+    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA BatchNorm inplace failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            return batchnorm_launch<float>(input_blob, a_data, b_data);
+            return batchnorm_launch<float>(input_blob, a_data, b_data, stream);
         if (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
             return -100;
         if (opt.use_bf16_storage)
-            return batchnorm_launch<BatchNormStorage16<true>>(input_blob, a_data, b_data);
-        return batchnorm_launch<BatchNormStorage16<false>>(input_blob, a_data, b_data);
+            return batchnorm_launch<BatchNormStorage16<true>>(input_blob, a_data, b_data, stream);
+        return batchnorm_launch<BatchNormStorage16<false>>(input_blob, a_data, b_data, stream);
     }
 
 } // namespace ncnn

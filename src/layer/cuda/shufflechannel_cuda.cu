@@ -44,7 +44,7 @@ __global__ void shufflechannel_kernel(const Vec* __restrict__ bottom,
 
 template<typename Vec, typename T>
 static void launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob,
-                                  unsigned groups, unsigned channels_per_group, unsigned plane)
+                                  unsigned groups, unsigned channels_per_group, unsigned plane, cudaStream_t stream)
 {
     constexpr unsigned lanes = sizeof(Vec) / sizeof(T);
     const unsigned vectors = plane / lanes;
@@ -72,7 +72,7 @@ static void launch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blo
     const dim3 threads_per_block(width, rows);
     const dim3 blocks_per_grid((major + rows - 1) / rows, minor, tiles < 65535 ? tiles : 65535);
 
-    shufflechannel_kernel<Vec, T><<<blocks_per_grid, threads_per_block>>>(
+    shufflechannel_kernel<Vec, T><<<blocks_per_grid, threads_per_block, 0, stream>>>(
         static_cast<const Vec*>(input_blob.gpu_data), static_cast<Vec*>(output_blob.gpu_data),
         major, src_major, src_minor, dst_major, dst_minor, vectors, tail);
 }
@@ -85,7 +85,7 @@ static bool vector_aligned(const CudaMat& blob)
 }
 
 template<typename T>
-static void dispatch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
+static void dispatch_shufflechannel(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse, cudaStream_t stream)
 {
     const unsigned other = input_blob.c / group;
     const unsigned groups = reverse ? other : group;
@@ -93,19 +93,27 @@ static void dispatch_shufflechannel(const CudaMat& input_blob, CudaMat& output_b
     const unsigned plane = (unsigned)input_blob.w * input_blob.h * input_blob.d;
 
     if (plane >= sizeof(uint4) / sizeof(T) && vector_aligned(input_blob) && vector_aligned(output_blob))
-        launch_shufflechannel<uint4, T>(input_blob, output_blob, groups, channels_per_group, plane);
+        launch_shufflechannel<uint4, T>(input_blob, output_blob, groups, channels_per_group, plane, stream);
     else
-        launch_shufflechannel<T, T>(input_blob, output_blob, groups, channels_per_group, plane);
+        launch_shufflechannel<T, T>(input_blob, output_blob, groups, channels_per_group, plane, stream);
 }
 
 } // namespace
 
-int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse)
+int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int group, int reverse, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA ShuffleChannel forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (input_blob.elemsize == 2u)
-        dispatch_shufflechannel<unsigned short>(input_blob, output_blob, group, reverse);
+        dispatch_shufflechannel<unsigned short>(input_blob, output_blob, group, reverse, stream);
     else
-        dispatch_shufflechannel<unsigned int>(input_blob, output_blob, group, reverse);
+        dispatch_shufflechannel<unsigned int>(input_blob, output_blob, group, reverse, stream);
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)

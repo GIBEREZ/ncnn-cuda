@@ -9,9 +9,9 @@
 
 namespace ncnn {
 
-    static int scatteradd_error(const char* reason, int code = -1, const char* detail = "")
+    static int scatteradd_error(const char* reason, int code = -1)
     {
-        NCNN_LOGE("  *  CUDA ScatterAdd forward failed  %s%s", reason, detail);
+        NCNN_LOGE("  *  CUDA ScatterAdd forward failed  %s", reason);
         return code;
     }
 
@@ -47,7 +47,7 @@ namespace ncnn {
         return m.elemsize != 0 && m.alloc_bytes / m.elemsize >= used;
     }
 
-    int ScatterAdd_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int ScatterAdd_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ScatterAdd forward  axis=%d", axis);
         if (input_blobs.size() != 3 || output_blobs.size() != 1)
@@ -93,16 +93,8 @@ namespace ncnn {
         CudaMat workspace;
         if (narrow)
         {
-            // The allocator queues release after the final cast on cudaStreamLegacy.
-            CudaAllocator* pool = opt.workspace_cudaallocator;
-            if (!pool)
-            {
-                int device;
-                const cudaError_t err = cudaGetDevice(&device);
-                if (err != cudaSuccess)
-                    return scatteradd_error("cudaGetDevice  ", -1, cudaGetErrorString(err));
-                pool = CudaAllocator::get_device_pool(device);
-            }
+            // Release the accumulator after conversion on the command's stream.
+            CudaAllocator* pool = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
             if (!pool)
                 return scatteradd_error("FP32 workspace requires a stream-ordered CUDA memory pool", -100);
             workspace.create(data.w * data.h * data.d * data.c, sizeof(float), pool);
@@ -110,9 +102,12 @@ namespace ncnn {
                 return scatteradd_error("FP32 workspace allocation failed", -100);
         }
 
-        const int ret = scatteradd_cuda(input_blobs, output_blob, slot, opt.use_bf16_storage, workspace);
+        const int ret = scatteradd_cuda(input_blobs, output_blob, slot, workspace, cmd, opt);
         if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA ScatterAdd forward failed  scatteradd_cuda returned %d", ret);
             return ret;
+        }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
         NCNN_LOGE("  *  CUDA ScatterAdd forward done");

@@ -4,7 +4,6 @@
 #include "padding_cuda.h"
 
 #if NCNN_CUDA
-#include <cuda_runtime_api.h>
 #include <limits.h>
 
 namespace ncnn {
@@ -41,12 +40,20 @@ namespace ncnn {
             return -100;
         }
 
+        return 0;
+    }
+
+    int Padding_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        if (!per_channel_pad_data_size)
+            return 0;
+
         // Use the CPU scalar encoders, including their handling of ties and subnormals.
         Mat fp16(per_channel_pad_data_size, (size_t)2u);
         Mat bf16(per_channel_pad_data_size, (size_t)2u);
         if (fp16.empty() || bf16.empty())
         {
-            NCNN_LOGE("  *  CUDA Padding load_model error: could not allocate converted values");
+            NCNN_LOGE("  *  CUDA Padding upload_model failed  could not allocate converted values");
             return -100;
         }
         for (int q = 0; q < per_channel_pad_data_size; q++)
@@ -54,21 +61,32 @@ namespace ncnn {
             ((unsigned short*)fp16)[q] = float32_to_float16(per_channel_pad_data[q]);
             ((unsigned short*)bf16)[q] = float32_to_bfloat16(per_channel_pad_data[q]);
         }
-        // Model data may be a view without trailing alignment bytes.
-        CudaMat raw(per_channel_pad_data.range(0, per_channel_pad_data_size));
-        CudaMat half_values(fp16), brain_values(bf16);
-        if (raw.empty() || half_values.empty() || brain_values.empty())
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(per_channel_pad_data, per_channel_values, opt_upload);
+        if (per_channel_values.empty())
         {
-            NCNN_LOGE("  *  CUDA Padding load_model error: could not upload per-channel values");
+            NCNN_LOGE("  *  CUDA Padding upload_model failed  per_channel_pad_data upload failed");
             return -100;
         }
-        per_channel_values = raw;
-        per_channel_fp16 = half_values;
-        per_channel_bf16 = brain_values;
+        cmd.record_upload(fp16, per_channel_fp16, opt_upload);
+        if (per_channel_fp16.empty())
+        {
+            NCNN_LOGE("  *  CUDA Padding upload_model failed  fp16 upload failed");
+            return -100;
+        }
+        cmd.record_upload(bf16, per_channel_bf16, opt_upload);
+        if (per_channel_bf16.empty())
+        {
+            NCNN_LOGE("  *  CUDA Padding upload_model failed  bf16 upload failed");
+            return -100;
+        }
         return 0;
     }
 
-    int Padding_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Padding_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Padding forward  top=%d bottom=%d left=%d right=%d front=%d behind=%d type=%d value=%g per_channel=%d",
                   top, bottom, left, right, front, behind, type, value, per_channel_pad_data_size);
@@ -155,11 +173,11 @@ namespace ncnn {
                                                ? (opt.use_bf16_storage ? float32_to_bfloat16(value) : float32_to_float16(value))
                                                : 0;
             const int result = padding_cuda(input_blob, output_blob, left, dims >= 2 ? top : 0, dims >= 3 ? front : 0,
-                                            type, value, value16, pad_values);
-            if (result != cudaSuccess)
+                                            type, value, value16, pad_values, cmd, opt);
+            if (result != 0)
             {
-                NCNN_LOGE("  *  CUDA Padding forward failed  CUDA launch failed: %s", cudaGetErrorString(static_cast<cudaError_t>(result)));
-                return -1;
+                NCNN_LOGE("  *  CUDA Padding forward failed  padding_cuda returned %d", result);
+                return result;
             }
         }
 
@@ -170,4 +188,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

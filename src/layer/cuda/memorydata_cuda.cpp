@@ -4,10 +4,11 @@
 #include "memorydata_cuda.h"
 
 #if NCNN_CUDA
+
 namespace ncnn {
 
     MemoryData_cuda::MemoryData_cuda()
-        : uploaded_storage(Native), floating_model(false)
+        : floating_model(false)
     {
         support_cuda = true;
         support_fp16_storage = true;
@@ -25,7 +26,6 @@ namespace ncnn {
     int MemoryData_cuda::load_model(const ModelBin& mb)
     {
         data_gpu.release();
-        uploaded_storage = Native;
         const int ret = MemoryData::load_model(mb);
         if (ret != 0)
         {
@@ -33,16 +33,10 @@ namespace ncnn {
             return ret;
         }
 
-        // Keep load_model + forward usable without a pipeline, in the model's native format.
-        return upload_model(Option());
+        return 0;
     }
 
-    int MemoryData_cuda::create_pipeline(const Option& opt)
-    {
-        return upload_model(opt);
-    }
-
-    int MemoryData_cuda::upload_model(const Option& opt)
+    int MemoryData_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
         if (data.empty() || data.elempack != 1 || (data.elemsize != 1u && data.elemsize != 2u && data.elemsize != 4u))
         {
@@ -50,45 +44,21 @@ namespace ncnn {
             return -100;
         }
 
-        Storage storage = Native;
-        if (opt.use_cuda && w != 0 && floating_model && data.elemsize == 4u)
+        // Preserve raw integer tensors and the shape of every model constant.
+        Option opt_upload = opt;
+        const bool convert = opt.use_cuda && w != 0 && floating_model;
+        opt_upload.use_bf16_storage = convert && opt.use_bf16_storage;
+        opt_upload.use_fp16_storage = convert && !opt.use_packing_layout && opt.use_fp16_storage;
+        cmd.record_upload(data, data_gpu, opt_upload, false);
+        if (data_gpu.empty())
         {
-            if (opt.use_bf16_storage)
-                storage = BFloat16;
-            // use_fp16_storage is true in a default Option. This zero-input layer
-            // has no typed activation, so enable its FP16 output in explicit pack1 mode.
-            else if (!opt.use_packing_layout && opt.use_fp16_storage)
-                storage = Float16;
-        }
-        if (!data_gpu.empty() && storage == uploaded_storage)
-            return 0;
-
-        Mat stored;
-        if (storage == BFloat16)
-            cast_float32_to_bfloat16(data, stored, opt);
-        else if (storage == Float16)
-            cast_float32_to_float16(data, stored, opt);
-        else
-            stored = data;
-        if (stored.empty())
-        {
-            NCNN_LOGE("  *  CUDA MemoryData upload_model failed to allocate converted weights");
+            NCNN_LOGE("  *  CUDA MemoryData upload_model failed  data upload failed");
             return -100;
         }
-
-        CudaMat uploaded;
-        const int ret = memorydata_cuda_upload(stored, uploaded);
-        if (ret != 0)
-        {
-            NCNN_LOGE("  *  CUDA MemoryData upload_model failed ret=%d", ret);
-            return ret;
-        }
-        data_gpu = uploaded;
-        uploaded_storage = storage;
         return 0;
     }
 
-    int MemoryData_cuda::forward(const std::vector<CudaMat>& /*input_blobs*/, std::vector<CudaMat>& output_blobs, const Option& /*opt*/) const
+    int MemoryData_cuda::forward(const std::vector<CudaMat>& /*input_blobs*/, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA MemoryData forward  w=%d,h=%d,d=%d,c=%d,dims=%d load_type=%d", data_gpu.w, data_gpu.h, data_gpu.d, data_gpu.c, data_gpu.dims, load_type);
 
@@ -103,10 +73,26 @@ namespace ncnn {
             return -100;
         }
 
-        int ret = memorydata_cuda(data_gpu, output_blobs[0]);
+        CudaMat& output_blob = output_blobs[0];
+        if (output_blob.empty() || output_blob.gpu_data == data_gpu.gpu_data
+            || !output_blob.refcount || NCNN_XADD(output_blob.refcount, 0) != 1
+            || output_blob.allocator != opt.blob_cudaallocator || output_blob.dims != data_gpu.dims
+            || output_blob.w != data_gpu.w || output_blob.h != data_gpu.h || output_blob.d != data_gpu.d
+            || output_blob.c != data_gpu.c || output_blob.elemsize != data_gpu.elemsize || output_blob.cstep != data_gpu.cstep)
+        {
+            output_blob.release();
+            output_blob.create_like(data_gpu, opt.blob_cudaallocator);
+        }
+        if (output_blob.empty())
+        {
+            NCNN_LOGE("  *  CUDA MemoryData forward failed  output allocation failed");
+            return -100;
+        }
+
+        const int ret = memorydata_cuda(data_gpu, output_blob, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA MemoryData forward failed  ret=%d", ret);
+            NCNN_LOGE("  *  CUDA MemoryData forward failed  memorydata_cuda returned %d", ret);
             return ret;
         }
 
@@ -117,4 +103,5 @@ namespace ncnn {
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

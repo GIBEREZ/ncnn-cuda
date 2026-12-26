@@ -18,7 +18,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Reorg_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Reorg_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Reorg forward  stride=%d mode=%d", stride, mode);
 
@@ -78,10 +78,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = reorg_cuda(input_blob, output_blob, stride, mode);
+        const int ret = reorg_cuda(input_blob, output_blob, stride, mode, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Reorg forward failed  CUDA execution failed ret=%d", ret);
+            NCNN_LOGE("  *  CUDA Reorg forward failed  reorg_cuda returned %d", ret);
             return ret;
         }
 

@@ -482,7 +482,7 @@ static int softmax_shape(const CudaMat& blob, int& axis, SoftmaxParams& p)
 }
 
 template<typename T>
-static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
+static int launch_softmax(const T* input, T* output, const SoftmaxParams& p, cudaStream_t stream)
 {
     if (p.stride == 1 && (p.axis_size == 56 || (p.axis_size > 128 && p.axis_size <= 4096)))
     {
@@ -494,40 +494,40 @@ static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
             const int threads_per_block = 128;
             const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 32) + 1;
             if (p.axis_size == 56)
-                softmax_row_kernel<32, 2><<<blocks_per_grid, threads_per_block>>>(input, output, p, rows_per_channel, channel_padding);
+                softmax_row_kernel<32, 2><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, p, rows_per_channel, channel_padding);
             else
-                softmax_row_kernel<32, 8><<<blocks_per_grid, threads_per_block>>>(input, output, p, rows_per_channel, channel_padding);
+                softmax_row_kernel<32, 8><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, p, rows_per_channel, channel_padding);
         }
         else if (p.axis_size <= 1024)
-            softmax_row_kernel<256, 4><<<p.num_groups, 256>>>(input, output, p, rows_per_channel, channel_padding);
+            softmax_row_kernel<256, 4><<<p.num_groups, 256, 0, stream>>>(input, output, p, rows_per_channel, channel_padding);
         else
-            softmax_row_kernel<512, 8><<<p.num_groups, 512>>>(input, output, p, rows_per_channel, channel_padding);
+            softmax_row_kernel<512, 8><<<p.num_groups, 512, 0, stream>>>(input, output, p, rows_per_channel, channel_padding);
     }
     else if (p.stride != 1 && p.num_groups >= 128 && p.axis_size > 16 && p.axis_size <= 64)
     {
         const int threads_per_block = 128;
         const int blocks_per_grid = (p.num_groups - 1) / (threads_per_block / 4) + 1;
-        softmax_row_kernel<4, 16><<<blocks_per_grid, threads_per_block>>>(input, output, p, 0, 0);
+        softmax_row_kernel<4, 16><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, p, 0, 0);
     }
     else if (p.stride != 1 && p.num_groups >= 128)
     {
-        const int threads = 256;
-        const int blocks = (p.num_groups + threads - 1) / threads;
-        softmax_thread_kernel<<<blocks, threads>>>(input, output, p);
+        const int threads_per_block = 256;
+        const int blocks_per_grid = (p.num_groups + threads_per_block - 1) / threads_per_block;
+        softmax_thread_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, p);
     }
     else if (p.axis_size <= 128)
     {
         const int warps_per_block = 8;
-        const int blocks = (p.num_groups + warps_per_block - 1) / warps_per_block;
-        softmax_warp_kernel<8><<<blocks, warps_per_block * 32>>>(input, output, p);
+        const int blocks_per_grid = (p.num_groups + warps_per_block - 1) / warps_per_block;
+        softmax_warp_kernel<8><<<blocks_per_grid, warps_per_block * 32, 0, stream>>>(input, output, p);
     }
     else if (p.axis_size <= 1024)
     {
-        softmax_block_kernel<256><<<p.num_groups, 256>>>(input, output, p);
+        softmax_block_kernel<256><<<p.num_groups, 256, 0, stream>>>(input, output, p);
     }
     else
     {
-        softmax_block_kernel<1024><<<p.num_groups, 1024>>>(input, output, p);
+        softmax_block_kernel<1024><<<p.num_groups, 1024, 0, stream>>>(input, output, p);
     }
 
     return softmax_check_launch(input == output ? "inplace" : "forward");
@@ -535,27 +535,39 @@ static int launch_softmax(const T* input, T* output, const SoftmaxParams& p)
 
 } // namespace
 
-int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis, const Option& opt)
+int softmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int axis, CudaCompute& cmd, const Option& opt)
 {
     SoftmaxParams p;
     if (softmax_shape(input_blob, axis, p) != 0 || output_blob.empty() || !output_blob.gpu_data
         || output_blob.elemsize != input_blob.elemsize || (input_blob.c > 1 && output_blob.cstep != input_blob.cstep))
+    {
+        NCNN_LOGE("  *  CUDA Softmax %s failed  invalid axis or output layout", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
         return -1;
+    }
+
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Softmax %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+        return ret;
+    }
 
     using FP16 = SoftmaxStorage16<false>;
     using BF16 = SoftmaxStorage16<true>;
     if (input_blob.elemsize == 4u)
-        return launch_softmax(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), p);
+        return launch_softmax(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), p, stream);
     if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-        return launch_softmax(static_cast<const BF16*>(input_blob.gpu_data), static_cast<BF16*>(output_blob.gpu_data), p);
+        return launch_softmax(static_cast<const BF16*>(input_blob.gpu_data), static_cast<BF16*>(output_blob.gpu_data), p, stream);
     if (input_blob.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
-        return launch_softmax(static_cast<const FP16*>(input_blob.gpu_data), static_cast<FP16*>(output_blob.gpu_data), p);
+        return launch_softmax(static_cast<const FP16*>(input_blob.gpu_data), static_cast<FP16*>(output_blob.gpu_data), p, stream);
+    NCNN_LOGE("  *  CUDA Softmax %s failed  unsupported storage options", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
     return -1;
 }
 
-int softmax_cuda_inplace(CudaMat& input_blob, int axis, const Option& opt)
+int softmax_cuda_inplace(CudaMat& input_blob, int axis, CudaCompute& cmd, const Option& opt)
 {
-    return softmax_cuda(input_blob, input_blob, axis, opt);
+    return softmax_cuda(input_blob, input_blob, axis, cmd, opt);
 }
 
 } // namespace ncnn

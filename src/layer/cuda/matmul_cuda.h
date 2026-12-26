@@ -20,7 +20,7 @@ namespace ncnn {
     // Multiplication type for the current CUDA device. Accumulation is always FP32.
     NCNN_EXPORT int matmul_cuda_operation(size_t elemsize, const Option& opt, MatMulCudaOperation& operation);
 
-    int matmul_cuda(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, int N, int depth, int channels, bool transB, const Option& opt);
+    int matmul_cuda(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, int N, int depth, int channels, bool transB, CudaCompute& cmd, const Option& opt);
 
     class MatMul_cuda : public MatMul
     {
@@ -28,7 +28,7 @@ namespace ncnn {
         MatMul_cuda();
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

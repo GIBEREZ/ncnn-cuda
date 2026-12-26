@@ -31,7 +31,7 @@ namespace ncnn {
         return (m.c == 1 || m.cstep >= plane) && (m.c - 1) * m.cstep + plane <= m.alloc_bytes / m.elemsize;
     }
 
-    int MatMul_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const
+    int MatMul_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA MatMul forward  transB=%d", transB);
 
@@ -107,7 +107,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = matmul_cuda(A, B, output_blob, N, depth, channels, transpose, opt);
+        const int ret = matmul_cuda(A, B, output_blob, N, depth, channels, transpose, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA MatMul forward failed  matmul_cuda returned %d", ret);

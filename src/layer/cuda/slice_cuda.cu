@@ -62,7 +62,7 @@ namespace ncnn {
         }
 
         template<typename Word>
-        int copy_slices(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot)
+        int copy_slices(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot, cudaStream_t stream)
         {
             const unsigned in_plane = input_blob.w * input_blob.h * input_blob.d;
             const unsigned in_step = input_blob.c == 1 ? in_plane : (unsigned)input_blob.cstep;
@@ -104,11 +104,11 @@ namespace ncnn {
                 const unsigned lanes = (alignment & 15) == 0 ? 16 / sizeof(Word) : (alignment & 7) == 0 ? 8 / sizeof(Word) : 1;
                 const dim3 blocks_per_grid((largest / lanes - 1) / threads_per_block + 1, count);
                 if (lanes == 16 / sizeof(Word))
-                    slice_kernel<uint4, 16 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+                    slice_kernel<uint4, 16 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
                 else if (lanes == 8 / sizeof(Word))
-                    slice_kernel<uint2, 8 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+                    slice_kernel<uint2, 8 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
                 else
-                    slice_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(regions);
+                    slice_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
 
                 const cudaError_t err = cudaGetLastError();
                 if (err != cudaSuccess)
@@ -123,10 +123,18 @@ namespace ncnn {
 
     } // namespace
 
-    int slice_cuda(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot)
+    int slice_cuda(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot, CudaCompute& cmd, const Option& opt)
     {
-        return input_blob.elemsize == 2u ? copy_slices<unsigned short>(input_blob, output_blobs, slot)
-                                        : copy_slices<unsigned>(input_blob, output_blobs, slot);
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Slice forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
+        return input_blob.elemsize == 2u ? copy_slices<unsigned short>(input_blob, output_blobs, slot, stream)
+                                        : copy_slices<unsigned>(input_blob, output_blobs, slot, stream);
     }
 
 } // namespace ncnn

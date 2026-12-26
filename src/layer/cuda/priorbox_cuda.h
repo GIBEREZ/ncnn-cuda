@@ -25,8 +25,7 @@ namespace ncnn {
                       int flip,
                       int clip,
                       int center_mmdetection,
-                      bool mxnet_style,
-                      bool bf16);
+                      bool mxnet_style, CudaCompute& cmd, const Option& opt);
 
     class PriorBox_cuda : public PriorBox
     {
@@ -35,8 +34,11 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
 
-        using PriorBox::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
+        using Layer::forward;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         CudaMat min_sizes_gpu;

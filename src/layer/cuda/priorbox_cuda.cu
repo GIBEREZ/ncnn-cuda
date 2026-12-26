@@ -204,7 +204,7 @@ template<typename T>
 static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, const CudaMat& aspect_ratios,
                            CudaMat& output_blob, int w, int h, int image_w, int image_h,
                            float step_w, float step_h, float offset, const float variances[4],
-                           int flip, int clip, int center_mmdetection, bool mxnet_style)
+                           int flip, int clip, int center_mmdetection, bool mxnet_style, cudaStream_t stream)
 {
     const float* min_sizes_ptr = static_cast<const float*>(min_sizes.gpu_data);
     const float* max_sizes_ptr = max_sizes.empty() ? 0 : static_cast<const float*>(max_sizes.gpu_data);
@@ -229,7 +229,7 @@ static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, c
 
         const int position_count = w * h;
         const int blocks_per_grid = (position_count + threads_per_block - 1) / threads_per_block;
-        priorbox_mxnet_kernel<<<blocks_per_grid, threads_per_block>>>(
+        priorbox_mxnet_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             top_blob_ptr, min_sizes_ptr, aspect_ratios_ptr, w, h, step_w, step_h, offset, clip,
             num_sizes, num_ratios, num_prior);
     }
@@ -249,7 +249,7 @@ static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, c
         const float4 variances_gpu = make_float4(variances[0], variances[1], variances[2], variances[3]);
         const int index_count = w * h * num_min_size;
         const int blocks_per_grid = (index_count + threads_per_block - 1) / threads_per_block;
-        priorbox_caffe_kernel<<<blocks_per_grid, threads_per_block>>>(
+        priorbox_caffe_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             top_blob_ptr, min_sizes_ptr, max_sizes_ptr, aspect_ratios_ptr, variances_gpu,
             w, h, (float)image_w, (float)image_h, step_w, step_h, offset, flip, clip, center_mmdetection,
             num_min_size, num_max_size, num_aspect_ratio, num_prior);
@@ -270,18 +270,26 @@ static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, c
 int priorbox_cuda(const CudaMat& min_sizes, const CudaMat& max_sizes, const CudaMat& aspect_ratios,
                   CudaMat& output_blob, int w, int h, int image_w, int image_h,
                   float step_w, float step_h, float offset, const float variances[4],
-                  int flip, int clip, int center_mmdetection, bool mxnet_style, bool bf16)
+                  int flip, int clip, int center_mmdetection, bool mxnet_style, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA PriorBox forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (output_blob.elemsize == 2u)
     {
-        if (bf16)
+        if (opt.use_bf16_storage)
             return launch_priorbox<unsigned short>(min_sizes, max_sizes, aspect_ratios, output_blob, w, h, image_w, image_h,
-                                                   step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style);
+                                                   step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style, stream);
         return launch_priorbox<half>(min_sizes, max_sizes, aspect_ratios, output_blob, w, h, image_w, image_h,
-                                     step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style);
+                                     step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style, stream);
     }
     return launch_priorbox<float>(min_sizes, max_sizes, aspect_ratios, output_blob, w, h, image_w, image_h,
-                                  step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style);
+                                  step_w, step_h, offset, variances, flip, clip, center_mmdetection, mxnet_style, stream);
 }
 
 } // namespace ncnn

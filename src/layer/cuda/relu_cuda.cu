@@ -77,7 +77,7 @@ namespace ncnn {
     }
 
     template<typename T, bool leaky, bool bf16 = false>
-    static int relu_launch(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope)
+    static int relu_launch(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, cudaStream_t stream)
     {
         using V = typename std::conditional<std::is_same<T, float>::value, float4, uint4>::type;
         constexpr int lanes = sizeof(V) / sizeof(T);
@@ -92,17 +92,17 @@ namespace ncnn {
             const int count = number / lanes;
             const int threads_per_block = count <= 8192 ? 64 : 128;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            relu_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block>>>(static_cast<const V*>(input_blob.gpu_data),
-                                                                            static_cast<V*>(output_blob.gpu_data), count, slope);
+            relu_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const V*>(input_blob.gpu_data), static_cast<V*>(output_blob.gpu_data), count, slope);
         }
         else
         {
             const int count = channel_size * input_blob.c;
             const int threads_per_block = 128;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            relu_view_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
-                                                                                 static_cast<T*>(output_blob.gpu_data), count, channel_size,
-                                                                                 input_blob.cstep, output_blob.cstep, slope);
+            relu_view_kernel<leaky, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data), count, channel_size,
+                input_blob.cstep, output_blob.cstep, slope);
         }
 
         const cudaError_t err = cudaGetLastError();
@@ -114,13 +114,21 @@ namespace ncnn {
         return 0;
     }
 
-    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, const Option& opt)
+    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA ReLU %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
         {
             if (slope == 0.f)
-                return relu_launch<float, false>(input_blob, output_blob, number, slope);
-            return relu_launch<float, true>(input_blob, output_blob, number, slope);
+                return relu_launch<float, false>(input_blob, output_blob, number, slope, stream);
+            return relu_launch<float, true>(input_blob, output_blob, number, slope, stream);
         }
 
         if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))
@@ -130,10 +138,10 @@ namespace ncnn {
         }
 
         if (slope == 0.f)
-            return relu_launch<unsigned short, false>(input_blob, output_blob, number, slope);
+            return relu_launch<unsigned short, false>(input_blob, output_blob, number, slope, stream);
         if (opt.use_bf16_storage)
-            return relu_launch<unsigned short, true, true>(input_blob, output_blob, number, slope);
-        return relu_launch<unsigned short, true>(input_blob, output_blob, number, slope);
+            return relu_launch<unsigned short, true, true>(input_blob, output_blob, number, slope, stream);
+        return relu_launch<unsigned short, true>(input_blob, output_blob, number, slope, stream);
     }
 
 } // namespace ncnn

@@ -81,7 +81,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16>
-    static int hardswish_launch(const CudaMat& input_blob, CudaMat& output_blob, HardSwishParams params, const char* path)
+    static int hardswish_launch(const CudaMat& input_blob, CudaMat& output_blob, HardSwishParams params, const char* path, cudaStream_t stream)
     {
         const size_t channel_size = (size_t)input_blob.w * input_blob.h * input_blob.d;
         const size_t step = alignSize(channel_size * sizeof(T), 16) / sizeof(T);
@@ -93,7 +93,7 @@ namespace ncnn {
             const int count = (int)(bytes / 16);
             const int threads_per_block = count <= 32 ? 32 : 128;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            hardswish_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            hardswish_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const HardSwishPack<T>*>(input_blob.gpu_data), static_cast<HardSwishPack<T>*>(output_blob.gpu_data), count, params);
         }
         else
@@ -109,7 +109,7 @@ namespace ncnn {
             const int count = (int)(channel_size * input_blob.c);
             const int threads_per_block = 256;
             const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-            hardswish_view_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            hardswish_view_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data), count, (int)channel_size,
                 input_blob.cstep - channel_size, output_blob.cstep - channel_size, params);
         }
@@ -123,32 +123,40 @@ namespace ncnn {
         return 0;
     }
 
-    static int hardswish_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, const Option& opt, const char* path)
+    static int hardswish_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, const char* path, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA HardSwish %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         const float lower = -beta / alpha;
         const HardSwishParams params = {alpha, beta, lower, 1.f / alpha + lower};
         if (input_blob.elemsize == 4u && output_blob.elemsize == 4u)
-            return hardswish_launch<float, false>(input_blob, output_blob, params, path);
+            return hardswish_launch<float, false>(input_blob, output_blob, params, path, stream);
         if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
         {
             if (opt.use_bf16_storage)
-                return hardswish_launch<unsigned short, true>(input_blob, output_blob, params, path);
+                return hardswish_launch<unsigned short, true>(input_blob, output_blob, params, path, stream);
             if (opt.use_fp16_storage)
-                return hardswish_launch<unsigned short, false>(input_blob, output_blob, params, path);
+                return hardswish_launch<unsigned short, false>(input_blob, output_blob, params, path, stream);
         }
 
         NCNN_LOGE("  *  CUDA HardSwish %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
         return -1;
     }
 
-    int hardswish_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, const Option& opt)
+    int hardswish_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, CudaCompute& cmd, const Option& opt)
     {
-        return hardswish_dispatch(input_blob, output_blob, alpha, beta, opt, "forward");
+        return hardswish_dispatch(input_blob, output_blob, alpha, beta, "forward", cmd, opt);
     }
 
-    int hardswish_cuda_inplace(CudaMat& input_blob, float alpha, float beta, const Option& opt)
+    int hardswish_cuda_inplace(CudaMat& input_blob, float alpha, float beta, CudaCompute& cmd, const Option& opt)
     {
-        return hardswish_dispatch(input_blob, input_blob, alpha, beta, opt, "inplace");
+        return hardswish_dispatch(input_blob, input_blob, alpha, beta, "inplace", cmd, opt);
     }
 
 } // namespace ncnn

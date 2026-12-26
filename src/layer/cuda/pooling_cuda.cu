@@ -12,6 +12,17 @@
 
 namespace ncnn {
 
+static int pooling_check_launch()
+{
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Pooling forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 // Storage only. Match NCNN BF16 rounding, including halfway values.
 template<bool bf16>
 struct PoolingStorage16
@@ -36,12 +47,6 @@ struct PoolingStorage16
             bits = __half_as_ushort(__float2half_rn(value));
     }
 };
-
-static bool pooling_output_matches(const CudaMat& blob, const CudaMat& input, CudaAllocator* allocator, int dims, int w, int h, int c)
-{
-    return !blob.empty() && blob.dims == dims && blob.w == w && blob.h == h && blob.c == c
-           && blob.elemsize == input.elemsize && blob.allocator == allocator && blob.gpu_data != input.gpu_data;
-}
 
 template<typename T>
 struct alignas(4 * sizeof(T)) PoolingQuad
@@ -123,18 +128,18 @@ __global__ void pooling_small_plane_kernel(const T* input, T* output, int size, 
 }
 
 template<typename T>
-static int launch_small_plane(const CudaMat& input, CudaMat& output, int method)
+static int launch_small_plane(const CudaMat& input, CudaMat& output, int method, cudaStream_t stream)
 {
-    const dim3 block(32, 4);
-    const int blocks = (input.c + block.y - 1) / block.y;
+    const dim3 threads_per_block(32, 4);
+    const int blocks_per_grid = (input.c + threads_per_block.y - 1) / threads_per_block.y;
     const T* src = static_cast<const T*>(input.gpu_data);
     T* dst = static_cast<T*>(output.gpu_data);
     const size_t output_stride = output.dims == 1 ? 1 : output.cstep;
     if (method == Pooling::PoolMethod_MAX)
-        pooling_small_plane_kernel<true><<<blocks, block>>>(src, dst, input.w * input.h, input.cstep, input.c, output_stride);
+        pooling_small_plane_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, input.w * input.h, input.cstep, input.c, output_stride);
     else
-        pooling_small_plane_kernel<false><<<blocks, block>>>(src, dst, input.w * input.h, input.cstep, input.c, output_stride);
-    return (int)cudaGetLastError();
+        pooling_small_plane_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, input.w * input.h, input.cstep, input.c, output_stride);
+    return pooling_check_launch();
 }
 
 // Match the CPU window reduction, including unordered comparisons.
@@ -378,20 +383,20 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
                                  int input_pad_left, int input_pad_top,
                                  int pad_left, int pad_right, int pad_top, int pad_bottom,
                                  int outw, int outh, int border_w, int border_h,
-                                 int wtailpad, int htailpad)
+                                 int wtailpad, int htailpad, cudaStream_t stream)
 {
     // Keep a compact output plane in one block and cover several channels together.
     const bool small_plane = outw <= 8 && outh <= 8;
     const unsigned int channels_per_block = small_plane && input_blob.c % 4 == 0 ? 4 : 1;
-    const dim3 block(small_plane ? 8 : 16, small_plane ? 8 : 16, channels_per_block);
-    const dim3 grid((outw + block.x - 1) / block.x, (outh + block.y - 1) / block.y, input_blob.c / channels_per_block);
+    const dim3 threads_per_block(small_plane ? 8 : 16, small_plane ? 8 : 16, channels_per_block);
+    const dim3 blocks_per_grid((outw + threads_per_block.x - 1) / threads_per_block.x, (outh + threads_per_block.y - 1) / threads_per_block.y, input_blob.c / channels_per_block);
 
     const T* input = static_cast<const T*>(input_blob.gpu_data);
     T* output = static_cast<T*>(output_blob.gpu_data);
 
     if (pooling_type == 0)
     {
-        pooling_window_kernel<KW, KH, 0, 0><<<grid, block>>>(
+        pooling_window_kernel<KW, KH, 0, 0><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             input, output, input_blob.w, input_blob.h, (int)input_blob.cstep,
             outw, outh, output_blob.cstep,
             kernel_w, kernel_h, stride_w, stride_h,
@@ -401,7 +406,7 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
     }
     else if (include_pad)
     {
-        pooling_window_kernel<KW, KH, 1, 1><<<grid, block>>>(
+        pooling_window_kernel<KW, KH, 1, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             input, output, input_blob.w, input_blob.h, (int)input_blob.cstep,
             outw, outh, output_blob.cstep,
             kernel_w, kernel_h, stride_w, stride_h,
@@ -411,7 +416,7 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
     }
     else
     {
-        pooling_window_kernel<KW, KH, 1, 0><<<grid, block>>>(
+        pooling_window_kernel<KW, KH, 1, 0><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             input, output, input_blob.w, input_blob.h, (int)input_blob.cstep,
             outw, outh, output_blob.cstep,
             kernel_w, kernel_h, stride_w, stride_h,
@@ -420,29 +425,23 @@ static int launch_pooling_window(const CudaMat& input_blob, CudaMat& output_blob
             border_w, border_h, wtailpad, htailpad);
     }
 
-    return (int)cudaGetLastError();
+    return pooling_check_launch();
 }
 
 template<typename T>
-static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, CudaAllocator* allocator)
+static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const PoolingCudaPadding& padding, cudaStream_t stream)
 {
     const int w = input_blob.w;
     const int h = input_blob.h;
     const int channels = input_blob.c;
-    const size_t elemsize = input_blob.elemsize;
+    const int outw = output_blob.w;
+    const int outh = output_blob.h;
 
     if (layer.global_pooling)
     {
-        if (!pooling_output_matches(output_blob, input_blob, allocator, 1, channels, 1, 1))
-        {
-            output_blob.create(channels, elemsize, allocator);
-            if (output_blob.empty())
-                return -100;
-        }
-
         const int size = w * h;
         if (size <= 256)
-            return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type);
+            return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type, stream);
 
         // A full CudaMat has 16-byte aligned channels. Views may start at an arbitrary offset.
         const int quads = input_blob.refcount ? size / 4 : 0;
@@ -450,121 +449,47 @@ static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMa
         const T* input = static_cast<const T*>(input_blob.gpu_data);
         T* output = static_cast<T*>(output_blob.gpu_data);
         if (layer.pooling_type == Pooling::PoolMethod_MAX)
-            pooling_global_kernel<true><<<channels, threads_per_block>>>(input, output, size, input_blob.cstep, quads);
+            pooling_global_kernel<true><<<channels, threads_per_block, 0, stream>>>(input, output, size, input_blob.cstep, quads);
         else
-            pooling_global_kernel<false><<<channels, threads_per_block>>>(input, output, size, input_blob.cstep, quads);
+            pooling_global_kernel<false><<<channels, threads_per_block, 0, stream>>>(input, output, size, input_blob.cstep, quads);
 
-        return (int)cudaGetLastError();
+        return pooling_check_launch();
     }
 
     if (layer.adaptive_pooling)
     {
-        const int outw = layer.out_w == -233 ? w : layer.out_w;
-        const int outh = layer.out_h == -233 ? h : layer.out_h;
-
-        if (outw == w && outh == h)
-        {
-            output_blob = input_blob;
-            return 0;
-        }
-
-        if (!pooling_output_matches(output_blob, input_blob, allocator, 3, outw, outh, channels))
-        {
-            output_blob.create(outw, outh, channels, elemsize, allocator);
-            if (output_blob.empty())
-                return -100;
-        }
-
-        const dim3 block(16, 16);
-        const dim3 grid((outw + block.x - 1) / block.x, (outh + block.y - 1) / block.y, channels);
+        const dim3 threads_per_block(16, 16);
+        const dim3 blocks_per_grid((outw + threads_per_block.x - 1) / threads_per_block.x, (outh + threads_per_block.y - 1) / threads_per_block.y, channels);
 
         if (layer.pooling_type == Pooling::PoolMethod_MAX)
         {
-            pooling_adaptive_kernel<true><<<grid, block>>>(
+            pooling_adaptive_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data),
                 static_cast<T*>(output_blob.gpu_data),
                 w, h, (int)input_blob.cstep, outw, outh, output_blob.cstep);
         }
         else
         {
-            pooling_adaptive_kernel<false><<<grid, block>>>(
+            pooling_adaptive_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data),
                 static_cast<T*>(output_blob.gpu_data),
                 w, h, (int)input_blob.cstep, outw, outh, output_blob.cstep);
         }
 
-        return (int)cudaGetLastError();
+        return pooling_check_launch();
     }
 
-    if (layer.kernel_w <= 0 || layer.kernel_h <= 0 || layer.stride_w <= 0 || layer.stride_h <= 0)
-        return (int)cudaErrorInvalidValue;
-
-    int pad_left_actual = layer.pad_left;
-    int pad_right_actual = layer.pad_right;
-    int pad_top_actual = layer.pad_top;
-    int pad_bottom_actual = layer.pad_bottom;
-    int wtailpad = 0;
-    int htailpad = 0;
-
-    if (layer.pad_mode == 0)
-    {
-        const int wtail = (w + layer.pad_left + layer.pad_right - layer.kernel_w) % layer.stride_w;
-        const int htail = (h + layer.pad_top + layer.pad_bottom - layer.kernel_h) % layer.stride_h;
-        if (wtail != 0)
-            wtailpad = layer.stride_w - wtail;
-        if (htail != 0)
-            htailpad = layer.stride_h - htail;
-        pad_right_actual += wtailpad;
-        pad_bottom_actual += htailpad;
-    }
-    else if (layer.pad_mode == 2 || layer.pad_mode == 3)
-    {
-        const int wpad = layer.kernel_w + (w - 1) / layer.stride_w * layer.stride_w - w;
-        const int hpad = layer.kernel_h + (h - 1) / layer.stride_h * layer.stride_h - h;
-        if (wpad <= 0 && hpad <= 0)
-        {
-            // CPU make_padding keeps the input unchanged when neither axis needs a border.
-            pad_left_actual = pad_right_actual = pad_top_actual = pad_bottom_actual = 0;
-        }
-        else if (layer.pad_mode == 2)
-        {
-            pad_left_actual = wpad / 2;
-            pad_right_actual = wpad - wpad / 2;
-            pad_top_actual = hpad / 2;
-            pad_bottom_actual = hpad - hpad / 2;
-        }
-        else
-        {
-            pad_left_actual = wpad - wpad / 2;
-            pad_right_actual = wpad / 2;
-            pad_top_actual = hpad - hpad / 2;
-            pad_bottom_actual = hpad / 2;
-        }
-    }
-
-    const int border_w = w + pad_left_actual + pad_right_actual;
-    const int border_h = h + pad_top_actual + pad_bottom_actual;
-    const int outw = (border_w - layer.kernel_w) / layer.stride_w + 1;
-    const int outh = (border_h - layer.kernel_h) / layer.stride_h + 1;
-    if (outw <= 0 || outh <= 0)
-        return -100;
-
-    if (!pooling_output_matches(output_blob, input_blob, allocator, 3, outw, outh, channels))
-    {
-        output_blob.create(outw, outh, channels, elemsize, allocator);
-        if (output_blob.empty())
-            return -100;
-    }
-
+    const int border_w = w + padding.left + padding.right;
+    const int border_h = h + padding.top + padding.bottom;
     if (outw == 1 && outh == 1 && layer.kernel_w == w && layer.kernel_h == h && w * h <= 256
             && !(layer.pooling_type == Pooling::PoolMethod_MAX && w == h && (w == 2 || w == 3))
-            && pad_left_actual == 0 && pad_right_actual == 0 && pad_top_actual == 0 && pad_bottom_actual == 0
+            && padding.left == 0 && padding.right == 0 && padding.top == 0 && padding.bottom == 0
             && layer.pad_left == 0 && layer.pad_right == 0 && layer.pad_top == 0 && layer.pad_bottom == 0)
-        return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type);
+        return launch_small_plane<T>(input_blob, output_blob, layer.pooling_type, stream);
 
     if ((layer.pooling_type == Pooling::PoolMethod_MAX || layer.avgpool_count_include_pad)
             && layer.kernel_w == 3 && layer.kernel_h == 3
-            && layer.stride_w == 2 && layer.stride_h == 2 && (pad_left_actual == 0 || pad_left_actual == 1)
+            && layer.stride_w == 2 && layer.stride_h == 2 && (padding.left == 0 || padding.left == 1)
             && w >= 32 && w % 2 == 0 && input_blob.cstep % 2 == 0 && (uintptr_t)input_blob.gpu_data % alignof(PoolingPair<T>) == 0)
     {
         const dim3 threads_per_block(32, 4);
@@ -572,45 +497,54 @@ static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMa
         const T* input = static_cast<const T*>(input_blob.gpu_data);
         T* output = static_cast<T*>(output_blob.gpu_data);
         if (layer.pooling_type == Pooling::PoolMethod_MAX)
-            pooling_3x3s2_kernel<true><<<blocks_per_grid, threads_per_block>>>(input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep, pad_left_actual, pad_top_actual);
+            pooling_3x3s2_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep, padding.left, padding.top);
         else
-            pooling_3x3s2_kernel<false><<<blocks_per_grid, threads_per_block>>>(input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep, pad_left_actual, pad_top_actual);
-        return (int)cudaGetLastError();
+            pooling_3x3s2_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep, padding.left, padding.top);
+        return pooling_check_launch();
     }
 
     if (layer.kernel_w == 2 && layer.kernel_h == 2)
     {
         return launch_pooling_window<2, 2, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                            layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
-                                           pad_left_actual, pad_top_actual,
+                                           padding.left, padding.top,
                                            layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
-                                           outw, outh, border_w, border_h, wtailpad, htailpad);
+                                           outw, outh, border_w, border_h, padding.wtail, padding.htail, stream);
     }
     if (layer.kernel_w == 3 && layer.kernel_h == 3)
     {
         return launch_pooling_window<3, 3, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                            layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
-                                           pad_left_actual, pad_top_actual,
+                                           padding.left, padding.top,
                                            layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
-                                           outw, outh, border_w, border_h, wtailpad, htailpad);
+                                           outw, outh, border_w, border_h, padding.wtail, padding.htail, stream);
     }
 
     return launch_pooling_window<0, 0, T>(input_blob, output_blob, layer.pooling_type, layer.avgpool_count_include_pad,
                                        layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h,
-                                       pad_left_actual, pad_top_actual,
+                                       padding.left, padding.top,
                                        layer.pad_left, layer.pad_right, layer.pad_top, layer.pad_bottom,
-                                       outw, outh, border_w, border_h, wtailpad, htailpad);
+                                       outw, outh, border_w, border_h, padding.wtail, padding.htail, stream);
 }
 
-int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const Option& opt)
+int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const PoolingCudaPadding& padding, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Pooling forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (input_blob.elemsize == 4u)
-        return pooling_typed<float>(layer, input_blob, output_blob, opt.blob_cudaallocator);
+        return pooling_typed<float>(layer, input_blob, output_blob, padding, stream);
     if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-        return pooling_typed<PoolingStorage16<true>>(layer, input_blob, output_blob, opt.blob_cudaallocator);
+        return pooling_typed<PoolingStorage16<true>>(layer, input_blob, output_blob, padding, stream);
     if (input_blob.elemsize == 2u && opt.use_fp16_storage && !opt.use_bf16_storage)
-        return pooling_typed<PoolingStorage16<false>>(layer, input_blob, output_blob, opt.blob_cudaallocator);
-    return (int)cudaErrorInvalidValue;
+        return pooling_typed<PoolingStorage16<false>>(layer, input_blob, output_blob, padding, stream);
+    NCNN_LOGE("  *  CUDA Pooling forward failed  unsupported input storage");
+    return -1;
 }
 
 } // namespace ncnn

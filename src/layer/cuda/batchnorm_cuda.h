@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, const Option& opt);
+    int batchnorm_cuda_inplace(CudaMat& input_blob, const CudaMat& a_data, const CudaMat& b_data, CudaCompute& cmd, const Option& opt);
 
     class BatchNorm_cuda : public BatchNorm
     {
@@ -18,8 +18,11 @@ namespace ncnn {
         BatchNorm_cuda();
         int load_model(const ModelBin& mb) override;
 
+        using Layer::upload_model;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
+
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         CudaMat a_data_gpu;

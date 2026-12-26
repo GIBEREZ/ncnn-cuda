@@ -63,7 +63,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int absval_launch(CudaMat& input_blob)
+    static int absval_launch(CudaMat& input_blob, cudaStream_t stream)
     {
         const int threads_per_block = 128;
         if (input_blob.refcount)
@@ -71,7 +71,7 @@ namespace ncnn {
             // Full CudaMat allocations own their 16-byte channel padding.
             const int count = input_blob.total() / AbsValPack<T>::lanes;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            absval_inplace_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<AbsValPack<T>*>(input_blob.gpu_data), count);
+            absval_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<AbsValPack<T>*>(input_blob.gpu_data), count);
         }
         else
         {
@@ -79,7 +79,7 @@ namespace ncnn {
             const int channel_size = input_blob.w * input_blob.h * input_blob.d;
             const int count = channel_size * input_blob.c;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            absval_inplace_strided_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<T*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
+            absval_inplace_strided_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<T*>(input_blob.gpu_data), count, channel_size, input_blob.cstep);
         }
 
         const cudaError_t err = cudaGetLastError();
@@ -91,14 +91,22 @@ namespace ncnn {
         return 0;
     }
 
-    int absval_cuda_inplace(CudaMat& input_blob, const Option& opt)
+    int absval_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA AbsVal inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            return absval_launch<float>(input_blob);
+            return absval_launch<float>(input_blob, stream);
         if (input_blob.elemsize == 2u && opt.use_bf16_storage)
-            return absval_launch<unsigned short>(input_blob);
+            return absval_launch<unsigned short>(input_blob, stream);
         if (input_blob.elemsize == 2u && opt.use_fp16_storage)
-            return absval_launch<__half>(input_blob);
+            return absval_launch<__half>(input_blob, stream);
 
         NCNN_LOGE("  *  CUDA AbsVal inplace failed  expected FP32, FP16 or BF16 input with matching storage options");
         return -1;

@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, bool bf16, CudaMat& workspace);
+    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, CudaMat& workspace, CudaCompute& cmd, const Option& opt);
 
     // [data, int32 indices, src] -> data with src added at indices along axis.
     // ParamDict 0 counts axes from the outside, with -1 denoting width.
@@ -22,7 +22,7 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
         int axis;
     };

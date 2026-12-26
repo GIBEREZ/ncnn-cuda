@@ -17,7 +17,7 @@ namespace ncnn {
     }
 
     int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaMat& input_blob, const CudaMat& weight_blob,
-                                    const CudaMat& bias_blob, CudaMat& output_blob, int crop_left, int crop_top, const Option& opt);
+                                    const CudaMat& bias_blob, CudaMat& output_blob, int crop_left, int crop_top, bool weight_bf16, CudaCompute& cmd, const Option& opt);
 
     class DeconvolutionDepthWise_cuda : public DeconvolutionDepthWise
     {
@@ -26,27 +26,25 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
-        int create_pipeline(const Option& opt) override;
         using Layer::upload_model;
-        int upload_model(const Option& opt) override;
+        int upload_model(CudaTransfer& cmd, const Option& opt) override;
 
         using DeconvolutionDepthWise::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
         enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16 };
         static Storage pipeline_storage(const Option& opt);
-        int prepare_model(Storage storage) const;
-        int run(const CudaMat& input_blob, const CudaMat& weights, const CudaMat& bias, CudaMat& output_blob, const Option& opt) const;
+        int run(const CudaMat& input_blob, const CudaMat& weights, const CudaMat& bias, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const;
 
-        mutable Mutex weight_mutex;
-        mutable Storage weight_storage;
-        mutable CudaMat weight_blob;
-        mutable CudaMat bias_blob;
+        Storage weight_storage;
+        CudaMat weight_blob;
+        CudaMat bias_blob;
     };
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA
 
 #endif // NCNN_DECONVOLUTIONDEPTHWISE_CUDA_H

@@ -357,7 +357,7 @@ __global__ void interp_bicubic_kernel(const T* bottom, T* top,
 
 template<typename T, typename Copy, typename Vec2>
 static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int resize_type,
-                         float scale_x, float scale_y, int align_corner)
+                         float scale_x, float scale_y, int align_corner, cudaStream_t stream)
 {
     const int dims = input_blob.dims;
     const int w = input_blob.w;
@@ -377,7 +377,7 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
     {
         const dim3 threads_per_block(256);
         const dim3 blocks_per_grid((outw * output_h + threads_per_block.x - 1) / threads_per_block.x, w);
-        interp_fill_vec_kernel<<<blocks_per_grid, threads_per_block>>>(bottom, top, outw, output_h, output_blob.cstep);
+        interp_fill_vec_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, outw, output_h, output_blob.cstep);
     }
     else if (resize_type == 1)
     {
@@ -385,14 +385,14 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
         {
             const dim3 threads_per_block(256);
             const dim3 blocks_per_grid((w * h + threads_per_block.x - 1) / threads_per_block.x, channels);
-            interp_nearest_2x_kernel<Vec2><<<blocks_per_grid, threads_per_block>>>(
+            interp_nearest_2x_kernel<Vec2><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 bottom, top, w, h, input_blob.cstep, output_blob.cstep);
         }
         else
         {
             const dim3 threads_per_block(32);
             const dim3 blocks_per_grid((outw + threads_per_block.x - 1) / threads_per_block.x, output_h, channels);
-            interp_nearest_kernel<<<blocks_per_grid, threads_per_block>>>(
+            interp_nearest_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
                 scale_x, scale_y, dims);
         }
@@ -402,11 +402,11 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
         const dim3 threads_per_block(32, 4);
         const dim3 blocks_per_grid((outw + 31) / 32, (h + 3) / 4, channels);
         if (up2)
-            interp_bilinear_upsample_kernel<2><<<blocks_per_grid, threads_per_block>>>(
+            interp_bilinear_upsample_kernel<2><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 w, h, input_blob.cstep, output_blob.cstep);
         else
-            interp_bilinear_upsample_kernel<4><<<blocks_per_grid, threads_per_block>>>(
+            interp_bilinear_upsample_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 w, h, input_blob.cstep, output_blob.cstep);
     }
@@ -415,11 +415,11 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
         const dim3 threads_per_block(32, 4);
         const dim3 blocks_per_grid((outw + 31) / 32, ((up2 ? h : output_h) + 3) / 4, channels);
         if (up2)
-            interp_bicubic_fixed_kernel<true><<<blocks_per_grid, threads_per_block>>>(
+            interp_bicubic_fixed_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 w, h, input_blob.cstep, output_blob.cstep);
         else
-            interp_bicubic_fixed_kernel<false><<<blocks_per_grid, threads_per_block>>>(
+            interp_bicubic_fixed_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 w, h, input_blob.cstep, output_blob.cstep);
     }
@@ -427,7 +427,7 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
     {
         const dim3 threads_per_block(256);
         const dim3 blocks_per_grid((outw * output_h + threads_per_block.x - 1) / threads_per_block.x, channels);
-        interp_bilinear_kernel<<<blocks_per_grid, threads_per_block>>>(
+        interp_bilinear_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
             w, h, outw, output_h, input_blob.cstep, output_blob.cstep, scale_x, scale_y, align_corner, dims);
     }
@@ -435,30 +435,45 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
     {
         const dim3 threads_per_block(256);
         const dim3 blocks_per_grid((outw * output_h + threads_per_block.x - 1) / threads_per_block.x, channels);
-        interp_bicubic_kernel<<<blocks_per_grid, threads_per_block>>>(
+        interp_bicubic_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
             w, h, outw, output_h, input_blob.cstep, output_blob.cstep, scale_x, scale_y, align_corner, dims);
     }
     else
     {
+        NCNN_LOGE("  *  CUDA Interp forward failed  unsupported resize_type=%d", resize_type);
         return -1;
     }
 
-    return static_cast<int>(cudaGetLastError());
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+    {
+        NCNN_LOGE("  *  CUDA Interp forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 int interp_cuda(const CudaMat& input_blob, CudaMat& output_blob, int resize_type,
-                float scale_x, float scale_y, int align_corner, bool bf16)
+                float scale_x, float scale_y, int align_corner, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Interp forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     // Fill and nearest copy bits, while linear and cubic interpolate FP32 values.
     if (input_blob.elemsize == 2u)
     {
-        if (bf16)
-            return launch_interp<InterpBFloat, unsigned short, ushort2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner);
-        return launch_interp<__half, unsigned short, ushort2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner);
+        if (opt.use_bf16_storage)
+            return launch_interp<InterpBFloat, unsigned short, ushort2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner, stream);
+        return launch_interp<__half, unsigned short, ushort2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner, stream);
     }
 
-    return launch_interp<float, float, float2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner);
+    return launch_interp<float, float, float2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner, stream);
 }
 
 } // namespace ncnn

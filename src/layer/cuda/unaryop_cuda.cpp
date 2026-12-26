@@ -26,7 +26,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int UnaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int UnaryOp_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA UnaryOp forward  op_type=%d", op_type);
 
@@ -47,10 +47,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = unaryop_cuda(input_blob, output_blob, op_type, opt);
+        const int ret = unaryop_cuda(input_blob, output_blob, op_type, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA UnaryOp forward failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA UnaryOp forward failed  unaryop_cuda returned %d", ret);
             return ret;
         }
 
@@ -60,7 +60,7 @@ namespace ncnn {
         return 0;
     }
 
-    int UnaryOp_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int UnaryOp_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA UnaryOp inplace  op_type=%d", op_type);
 
@@ -71,10 +71,10 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = unaryop_cuda_inplace(input_blob, op_type, opt);
+        const int ret = unaryop_cuda_inplace(input_blob, op_type, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA UnaryOp inplace failed  kernel launch error %d", ret);
+            NCNN_LOGE("  *  CUDA UnaryOp inplace failed  unaryop_cuda_inplace returned %d", ret);
             return ret;
         }
 
@@ -84,15 +84,16 @@ namespace ncnn {
         return 0;
     }
 
-    int UnaryOp_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const
+    int UnaryOp_cuda::forward_inplace(std::vector<CudaMat>& input_blobs, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blobs.size() != 1)
         {
+            NCNN_LOGE("  *  Running CUDA UnaryOp inplace  op_type=%d", op_type);
             NCNN_LOGE("  *  CUDA UnaryOp inplace failed  expected 1 input, got %zu", input_blobs.size());
             return -100;
         }
 
-        return forward_inplace(input_blobs[0], opt);
+        return forward_inplace(input_blobs[0], cmd, opt);
     }
 
 } // namespace ncnn

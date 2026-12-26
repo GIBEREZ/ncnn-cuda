@@ -13,7 +13,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int GLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int GLU_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GLU forward  axis=%d", axis);
 
@@ -70,7 +70,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = glu_cuda(input_blob, output_blob, slot, opt);
+        const int ret = glu_cuda(input_blob, output_blob, slot, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA GLU forward failed  glu_cuda returned %d", ret);

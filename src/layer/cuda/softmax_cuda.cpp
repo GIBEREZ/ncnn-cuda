@@ -5,8 +5,6 @@
 
 #if NCNN_CUDA
 
-#include <cuda_runtime_api.h>
-
 namespace ncnn {
 
     Softmax_cuda::Softmax_cuda()
@@ -32,7 +30,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Softmax_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Softmax_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Softmax forward  axis=%d", axis);
 
@@ -50,10 +48,10 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = softmax_cuda(input_blob, output_blob, axis, opt);
+        const int ret = softmax_cuda(input_blob, output_blob, axis, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Softmax forward failed  CUDA execution failed");
+            NCNN_LOGE("  *  CUDA Softmax forward failed  softmax_cuda returned %d", ret);
             return ret;
         }
 
@@ -63,7 +61,7 @@ namespace ncnn {
         return 0;
     }
 
-    int Softmax_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int Softmax_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Softmax inplace  axis=%d", axis);
 
@@ -73,10 +71,10 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = softmax_cuda_inplace(input_blob, axis, opt);
+        const int ret = softmax_cuda_inplace(input_blob, axis, cmd, opt);
         if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Softmax inplace failed  CUDA execution failed");
+            NCNN_LOGE("  *  CUDA Softmax inplace failed  softmax_cuda_inplace returned %d", ret);
             return ret;
         }
 

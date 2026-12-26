@@ -10,20 +10,19 @@
 
 namespace ncnn {
 
-    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, const Option& opt);
+    int relu_cuda(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, CudaCompute& cmd, const Option& opt);
 
     class ReLU_cuda : public Layer
     {
     public:
         ReLU_cuda();
         int load_param(const ParamDict& pd) override;
-        int upload_model(const Option& opt) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
 
         float slope;
     };

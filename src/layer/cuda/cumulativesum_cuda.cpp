@@ -21,7 +21,7 @@ namespace ncnn {
         return 0;
     }
 
-    int CumulativeSum_cuda::forward_inplace(CudaMat& input_blob, const Option& /*opt*/) const
+    int CumulativeSum_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA CumulativeSum inplace  axis=%d", axis);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -30,7 +30,13 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = cumulativesum_cuda_inplace(input_blob, axis);
+        if (input_blob.elemsize != sizeof(float))
+        {
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  expected FP32 input");
+            return -1;
+        }
+
+        const int ret = cumulativesum_cuda_inplace(input_blob, axis, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  cumulativesum_cuda_inplace returned %d", ret);

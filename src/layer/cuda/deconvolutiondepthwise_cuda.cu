@@ -434,8 +434,16 @@ __global__ void deconvolutiondepthwise_group_3x3s1_kernel(
 } // namespace
 
 int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaMat& input_blob, const CudaMat& weight_blob,
-                                const CudaMat& bias_blob, CudaMat& output_blob, int crop_left, int crop_top, const Option& opt)
+                                const CudaMat& bias_blob, CudaMat& output_blob, int crop_left, int crop_top, bool weight_bf16, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA DeconvolutionDepthWise forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     const int inch = input_blob.dims == 3 ? input_blob.c : 1;
     const int outch = output_blob.c;
     const int group = layer.group;
@@ -460,7 +468,7 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
         {
             const int threads_per_block = 128;
             const dim3 blocks_per_grid((output_blob.w - 1) / (2 * threads_per_block) + 1, output_blob.h, outch);
-            deconvolutiondepthwise_12x1s2_kernel<<<blocks_per_grid, threads_per_block>>>(
+            deconvolutiondepthwise_12x1s2_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
                 input_blob.w, input_blob.h, output_blob.w, crop_left, crop_top,
                 layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
@@ -474,7 +482,7 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
         {
             const dim3 threads_per_block(32, 4);
             const dim3 blocks_per_grid((output_blob.w - 1) / 32 + 1, (output_blob.h - 1) / 16 + 1, outch / 2);
-            deconvolutiondepthwise_group_3x3s1_kernel<<<blocks_per_grid, threads_per_block>>>(
+            deconvolutiondepthwise_group_3x3s1_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
                 input_blob.w, input_blob.h, output_blob.w, output_blob.h, inch / group, outch / group,
                 crop_left, crop_top, layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
@@ -485,7 +493,7 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
         const int blocks_per_grid = (output_blob.w * output_blob.h * outch - 1) / threads_per_block + 1;
         if (inch == group && outch == group)
         {
-            deconvolutiondepthwise_depthwise_kernel<<<blocks_per_grid, threads_per_block>>>(
+            deconvolutiondepthwise_depthwise_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
                 input_blob.w, input_blob.h, output_blob.w, output_blob.h, group, kernel_w, kernel_h,
                 layer.dilation_w, layer.dilation_h, layer.stride_w, layer.stride_h,
@@ -493,7 +501,7 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
         }
         else
         {
-            deconvolutiondepthwise_group_kernel<<<blocks_per_grid, threads_per_block>>>(
+            deconvolutiondepthwise_group_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
                 input_blob.w, input_blob.h, output_blob.w, output_blob.h, inch, outch, group, kernel_w, kernel_h,
                 layer.dilation_w, layer.dilation_h, layer.stride_w, layer.stride_h,
@@ -512,7 +520,7 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
     }
     else if (input_blob.elemsize == 4u)
     {
-        if (opt.use_bf16_storage)
+        if (weight_bf16)
             dispatch(float{}, BFloat16{});
         else
             dispatch(float{}, __half{});

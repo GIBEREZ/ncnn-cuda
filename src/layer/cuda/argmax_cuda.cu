@@ -28,8 +28,8 @@ namespace ncnn {
         }
     };
 
-    template<int threads_per_block>
-    __global__ static void argmax_kernel(const float* input, int count, float* output, int topk, int out_max_val)
+    template<int threads_per_block, bool padded>
+    __global__ static void argmax_kernel(const float* input, int count, int plane, int gap, float* output, int topk, int out_max_val)
     {
         typedef cub::BlockReduce<ArgMaxEntry, threads_per_block> BlockReduce;
         __shared__ typename BlockReduce::TempStorage storage;
@@ -42,7 +42,9 @@ namespace ncnn {
             ArgMaxEntry best = {0.f, -1};
             for (unsigned int i = threadIdx.x; i < count; i += threads_per_block)
             {
-                const ArgMaxEntry entry = {input[i], (int)i};
+                // Upload skips channel padding. Preserve the physical NCNN index for ties and output.
+                const int index = padded ? (int)i + (int)i / plane * gap : (int)i;
+                const ArgMaxEntry entry = {input[index], index};
                 if (rank && (entry.value > limit.value || (entry.value == limit.value && entry.index >= limit.index)))
                     continue;
                 best = ArgMaxBetter()(best, entry);
@@ -61,12 +63,26 @@ namespace ncnn {
         }
     }
 
-    int argmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int topk, int out_max_val)
+    int argmax_cuda(const CudaMat& input_blob, CudaMat& output_blob, int topk, int out_max_val, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA ArgMax forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         const int threads_per_block = 256;
-        argmax_kernel<threads_per_block><<<1, threads_per_block>>>(
-            static_cast<const float*>(input_blob.gpu_data), input_blob.total(),
-            static_cast<float*>(output_blob.gpu_data), topk, out_max_val);
+        const int plane = input_blob.w * input_blob.h * input_blob.d;
+        const int count = plane * input_blob.c;
+        const int gap = (int)input_blob.cstep - plane;
+        const float* input = static_cast<const float*>(input_blob.gpu_data);
+        float* output = static_cast<float*>(output_blob.gpu_data);
+        if (input_blob.c > 1 && gap)
+            argmax_kernel<threads_per_block, true><<<1, threads_per_block, 0, stream>>>(input, count, plane, gap, output, topk, out_max_val);
+        else
+            argmax_kernel<threads_per_block, false><<<1, threads_per_block, 0, stream>>>(input, count, plane, gap, output, topk, out_max_val);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {

@@ -11,7 +11,7 @@
 namespace ncnn {
 
     int roialign_cuda(const CudaMat& input_blob, const CudaMat& roi, CudaMat& output_blob,
-                      float spatial_scale, int sampling_ratio, bool aligned, int version, bool bf16);
+                      float spatial_scale, int sampling_ratio, bool aligned, int version, CudaCompute& cmd, const Option& opt);
 
     class ROIAlign_cuda : public ROIAlign
     {
@@ -19,7 +19,7 @@ namespace ncnn {
         ROIAlign_cuda();
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

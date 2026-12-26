@@ -42,7 +42,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int launch_gatherelements(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot)
+    static int launch_gatherelements(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot, cudaStream_t stream)
     {
         const int shape[] = {data.w, data.h, data.d, data.c};
         int strides[] = {1, data.w, data.w * data.h, (int)data.cstep};
@@ -54,22 +54,36 @@ namespace ncnn {
         const int count = plane * indices.c;
         const int threads_per_block = 256;
         const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-        gatherelements_kernel<T><<<blocks_per_grid, threads_per_block>>>(
+        gatherelements_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(data.gpu_data), static_cast<const int32_t*>(indices.gpu_data),
             static_cast<T*>(output_blob.gpu_data), count, plane, indices.w, indices.h,
             (int)indices.cstep, (int)output_blob.cstep, strides[0], strides[1], strides[2], strides[3],
             axis_stride, shape[slot]);
-        return cudaGetLastError();
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA GatherElements forward failed  kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
     }
 
-    int gatherelements_cuda(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot)
+    int gatherelements_cuda(const CudaMat& data, const CudaMat& indices, CudaMat& output_blob, int slot, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA GatherElements forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         // Copy raw words so NaN payloads, signed zero and quantized bytes are preserved.
         if (data.elemsize == 4u)
-            return launch_gatherelements<uint32_t>(data, indices, output_blob, slot);
+            return launch_gatherelements<uint32_t>(data, indices, output_blob, slot, stream);
         if (data.elemsize == 2u)
-            return launch_gatherelements<uint16_t>(data, indices, output_blob, slot);
-        return launch_gatherelements<uint8_t>(data, indices, output_blob, slot);
+            return launch_gatherelements<uint16_t>(data, indices, output_blob, slot, stream);
+        return launch_gatherelements<uint8_t>(data, indices, output_blob, slot, stream);
     }
 
 } // namespace ncnn

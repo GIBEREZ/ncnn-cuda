@@ -47,7 +47,7 @@ namespace ncnn {
         return src <= dst ? dst - src >= input.alloc_bytes : src - dst >= output.alloc_bytes;
     }
 
-    int Cast_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Cast_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Cast forward  type_from=%d type_to=%d", type_from, type_to);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -95,7 +95,7 @@ namespace ncnn {
                 }
             }
 
-            const int ret = cast_cuda(input_blob, output, type_from, type_to);
+            const int ret = cast_cuda(input_blob, output, type_from, type_to, cmd, opt);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Cast forward failed  cast_cuda returned %d", ret);

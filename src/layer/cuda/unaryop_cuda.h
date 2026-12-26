@@ -11,8 +11,8 @@
 
 namespace ncnn {
 
-    int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, const Option& opt);
-    int unaryop_cuda_inplace(CudaMat& input_blob, int op_type, const Option& opt);
+    int unaryop_cuda(const CudaMat& input_blob, CudaMat& output_blob, int op_type, CudaCompute& cmd, const Option& opt);
+    int unaryop_cuda_inplace(CudaMat& input_blob, int op_type, CudaCompute& cmd, const Option& opt);
 
     class UnaryOp_cuda : public UnaryOp
     {
@@ -20,11 +20,11 @@ namespace ncnn {
         UnaryOp_cuda();
 
         using UnaryOp::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using UnaryOp::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
-        int forward_inplace(std::vector<CudaMat>& input_blobs, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
+        int forward_inplace(std::vector<CudaMat>& input_blobs, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

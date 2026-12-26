@@ -10,9 +10,9 @@
 
 namespace ncnn {
 
-    int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, int order_type);
+    int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, int order_type, CudaCompute& cmd, const Option& opt);
 
-    int permute_cuda_16bit(const CudaMat& input_blob, CudaMat& output_blob, const int* axes);
+    int permute_cuda_16bit(const CudaMat& input_blob, CudaMat& output_blob, const int* axes, CudaCompute& cmd, const Option& opt);
 
     class Permute_cuda : public Permute
     {
@@ -20,7 +20,7 @@ namespace ncnn {
         Permute_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

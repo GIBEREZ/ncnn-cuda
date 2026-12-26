@@ -183,30 +183,38 @@ namespace ncnn {
     }
 
     template<typename T>
-    static void launch_gridsample(const CudaMat& input_blob, const CudaMat& grid, CudaMat& output_blob, int sample_type, const GridSampleGeometry& p)
+    static void launch_gridsample(const CudaMat& input_blob, const CudaMat& grid, CudaMat& output_blob, int sample_type, const GridSampleGeometry& p, cudaStream_t stream)
     {
         const T* input = static_cast<const T*>(input_blob.gpu_data);
         T* output = static_cast<T*>(output_blob.gpu_data);
         const dim3 threads_per_block(128);
         const dim3 blocks_per_grid((p.spatial + threads_per_block.x - 1) / threads_per_block.x, p.channels < 65535 ? p.channels : 65535);
         if (sample_type == GridSample::Interpolation_BICUBIC)
-            gridsample_kernel<T, 2, GridSample::Interpolation_BICUBIC><<<blocks_per_grid, threads_per_block>>>(input, grid.gpu_data, output, p);
+            gridsample_kernel<T, 2, GridSample::Interpolation_BICUBIC><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
         else if (sample_type == GridSample::Interpolation_NEAREST)
         {
             if (input_blob.dims == 3)
-                gridsample_kernel<T, 2, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block>>>(input, grid.gpu_data, output, p);
+                gridsample_kernel<T, 2, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
             else
-                gridsample_kernel<T, 3, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block>>>(input, grid.gpu_data, output, p);
+                gridsample_kernel<T, 3, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
         }
         else if (input_blob.dims == 3)
-            gridsample_kernel<T, 2, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block>>>(input, grid.gpu_data, output, p);
+            gridsample_kernel<T, 2, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
         else
-            gridsample_kernel<T, 3, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block>>>(input, grid.gpu_data, output, p);
+            gridsample_kernel<T, 3, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
     }
 
     int gridsample_cuda(const CudaMat& input_blob, const CudaMat& grid, CudaMat& output_blob,
-                        int sample_type, int padding_mode, bool align_corner, bool permute_fusion, bool bf16)
+                        int sample_type, int padding_mode, bool align_corner, bool permute_fusion, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA GridSample forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         const int slice = permute_fusion ? 0 : grid.h * grid.d;
         const GridSampleGeometry p = {
             input_blob.w, input_blob.h, input_blob.d, input_blob.c,
@@ -216,11 +224,11 @@ namespace ncnn {
         };
 
         if (input_blob.elemsize == 4u)
-            launch_gridsample<float>(input_blob, grid, output_blob, sample_type, p);
-        else if (bf16)
-            launch_gridsample<GridSampleBFloat>(input_blob, grid, output_blob, sample_type, p);
+            launch_gridsample<float>(input_blob, grid, output_blob, sample_type, p, stream);
+        else if (opt.use_bf16_storage)
+            launch_gridsample<GridSampleBFloat>(input_blob, grid, output_blob, sample_type, p, stream);
         else
-            launch_gridsample<__half>(input_blob, grid, output_blob, sample_type, p);
+            launch_gridsample<__half>(input_blob, grid, output_blob, sample_type, p, stream);
 
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

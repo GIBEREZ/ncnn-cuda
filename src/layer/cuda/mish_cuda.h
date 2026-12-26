@@ -11,8 +11,8 @@
 
 namespace ncnn {
 
-    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt);
-    int mish_cuda_inplace(CudaMat& input_blob, const Option& opt);
+    int mish_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
+    int mish_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt);
 
     class Mish_cuda : public Layer
     {
@@ -20,10 +20,10 @@ namespace ncnn {
         Mish_cuda();
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

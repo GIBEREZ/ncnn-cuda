@@ -67,7 +67,7 @@ namespace ncnn {
     }
 
     template<typename T, bool bf16>
-    static int hardsigmoid_launch(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper)
+    static int hardsigmoid_launch(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, cudaStream_t stream)
     {
         const int threads_per_block = 128;
         constexpr int lanes = 16 / sizeof(T);
@@ -84,7 +84,7 @@ namespace ncnn {
         {
             const int packs = (full ? input_blob.total() : count) / lanes;
             const int blocks_per_grid = 1 + (packs - 1) / threads_per_block;
-            hardsigmoid_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            hardsigmoid_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const HardSigmoidPack<T>*>(input_blob.gpu_data), static_cast<HardSigmoidPack<T>*>(output_blob.gpu_data),
                 packs, alpha, beta, lower, upper);
         }
@@ -93,7 +93,7 @@ namespace ncnn {
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
             const size_t input_padding = input_blob.c > 1 ? input_blob.cstep - plane : 0;
             const size_t output_padding = input_blob.c > 1 ? output_blob.cstep - plane : 0;
-            hardsigmoid_view_kernel<T, bf16><<<blocks_per_grid, threads_per_block>>>(
+            hardsigmoid_view_kernel<T, bf16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
                 count, plane, input_padding, output_padding, alpha, beta, lower, upper);
         }
@@ -108,13 +108,21 @@ namespace ncnn {
         return 0;
     }
 
-    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, const Option& opt)
+    int hardsigmoid_cuda(const CudaMat& input_blob, CudaMat& output_blob, float alpha, float beta, float lower, float upper, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA HardSigmoid %s failed  get_stream returned %d", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float))
-            return hardsigmoid_launch<float, false>(input_blob, output_blob, alpha, beta, lower, upper);
+            return hardsigmoid_launch<float, false>(input_blob, output_blob, alpha, beta, lower, upper, stream);
         if (opt.use_bf16_storage)
-            return hardsigmoid_launch<unsigned short, true>(input_blob, output_blob, alpha, beta, lower, upper);
-        return hardsigmoid_launch<unsigned short, false>(input_blob, output_blob, alpha, beta, lower, upper);
+            return hardsigmoid_launch<unsigned short, true>(input_blob, output_blob, alpha, beta, lower, upper, stream);
+        return hardsigmoid_launch<unsigned short, false>(input_blob, output_blob, alpha, beta, lower, upper, stream);
     }
 
 } // namespace ncnn

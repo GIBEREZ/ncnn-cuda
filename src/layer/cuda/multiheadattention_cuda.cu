@@ -4,6 +4,7 @@
 #include "multiheadattention_cuda.h"
 
 #if NCNN_CUDA
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -190,7 +191,7 @@ namespace ncnn {
     }
 
     template<class Input, class Output>
-    static int launch_projection(const CudaMat& src, CudaMat& dst, const CudaMat& weight, const CudaMat& bias, float scale)
+    static int launch_projection(const CudaMat& src, CudaMat& dst, const CudaMat& weight, const CudaMat& bias, float scale, cudaStream_t stream)
     {
         const int depth = src.w * src.c;
         const int cols = dst.w * dst.c;
@@ -199,7 +200,7 @@ namespace ncnn {
             const MhaProjection p = projection(src, dst, weight, bias, scale);
             const int threads_per_block = 128;
             const dim3 blocks_per_grid(cols / 32, (src.h + 31) / 32);
-            multiheadattention_tile_kernel<Input, Output, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            multiheadattention_tile_kernel<Input, Output, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 p, MhaProjection{}, MhaProjection{}, 0, 0);
             return check_projection_launch();
         }
@@ -211,16 +212,16 @@ namespace ncnn {
         const float* w = static_cast<const float*>(weight.gpu_data);
         const float* b = static_cast<const float*>(bias.gpu_data);
         if (src.dims == 3)
-            multiheadattention_kernel<Input, Output, true><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            multiheadattention_kernel<Input, Output, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, w, b, src.h, cols, depth, src.w, src.cstep, scale);
         else
-            multiheadattention_kernel<Input, Output, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+            multiheadattention_kernel<Input, Output, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 input, output, w, b, src.h, cols, depth, dst.w, dst.cstep, scale);
         return check_projection_launch();
     }
 
-    int multiheadattention_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
-                                const CudaMat& bias, float scale, bool bf16, const CudaMat* past)
+    static int project(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
+                       const CudaMat& bias, float scale, bool bf16, const CudaMat* past, cudaStream_t stream)
     {
         if (!weight.gpu_data || !bias.gpu_data)
         {
@@ -232,7 +233,7 @@ namespace ncnn {
             const size_t bytes = past->elemsize;
             const cudaError_t copy = cudaMemcpy2DAsync(output_blob.gpu_data, output_blob.cstep * bytes,
                                                       past->gpu_data, past->cstep * bytes, (size_t)past->w * past->h * bytes,
-                                                      past->c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                                                      past->c, cudaMemcpyDeviceToDevice, stream);
             if (copy != cudaSuccess)
             {
                 NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  cache copy failed  %s", cudaGetErrorString(copy));
@@ -240,30 +241,52 @@ namespace ncnn {
             }
         }
         if (input_blob.elemsize == 4u && output_blob.elemsize == 4u)
-            return launch_projection<float, float>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<float, float>(input_blob, output_blob, weight, bias, scale, stream);
         else if (input_blob.elemsize == 4u)
         {
             if (bf16)
-                return launch_projection<float, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<float, MhaBFloat>(input_blob, output_blob, weight, bias, scale, stream);
             else
-                return launch_projection<float, __half>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<float, __half>(input_blob, output_blob, weight, bias, scale, stream);
         }
         else if (output_blob.elemsize == 4u)
         {
             if (bf16)
-                return launch_projection<MhaBFloat, float>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<MhaBFloat, float>(input_blob, output_blob, weight, bias, scale, stream);
             else
-                return launch_projection<__half, float>(input_blob, output_blob, weight, bias, scale);
+                return launch_projection<__half, float>(input_blob, output_blob, weight, bias, scale, stream);
         }
         else if (bf16)
-            return launch_projection<MhaBFloat, MhaBFloat>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<MhaBFloat, MhaBFloat>(input_blob, output_blob, weight, bias, scale, stream);
         else
-            return launch_projection<__half, __half>(input_blob, output_blob, weight, bias, scale);
+            return launch_projection<__half, __half>(input_blob, output_blob, weight, bias, scale, stream);
+    }
+
+    int multiheadattention_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
+                                const CudaMat& bias, float scale, const CudaMat* past, CudaCompute& cmd, const Option& opt)
+    {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
+        return project(input_blob, output_blob, weight, bias, scale, opt.use_bf16_storage, past, stream);
     }
 
     int multiheadattention_cuda_qkv(const CudaMat* const inputs[3], CudaMat* projected, const CudaMat* weights,
-                                    const CudaMat* biases, float scale, bool bf16)
+                                    const CudaMat* biases, float scale, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         // Without a cache all three destinations use FP32. A single grid
         // shares the available SMs across short and long projection matrices.
         const int q_tiles = 1 + (inputs[0]->h - 1) / 32;
@@ -283,9 +306,9 @@ namespace ncnn {
         {
             for (int i = 0; i < 3; ++i)
             {
-                const int ret = multiheadattention_cuda(*inputs[i], projected[i], weights[i], biases[i], i ? 1.f : scale, bf16, 0);
-                if (ret)
-                    return ret;
+                const int status = project(*inputs[i], projected[i], weights[i], biases[i], i ? 1.f : scale, opt.use_bf16_storage, nullptr, stream);
+                if (status != 0)
+                    return status;
             }
             return 0;
         }
@@ -296,13 +319,14 @@ namespace ncnn {
         const int threads_per_block = 128;
         const dim3 blocks_per_grid(projected[0].w * projected[0].c / 32, q_tiles + 2 * kv_tiles);
         if (inputs[0]->elemsize == 4u)
-            multiheadattention_tile_kernel<float, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
-        else if (bf16)
-            multiheadattention_tile_kernel<MhaBFloat, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
+            multiheadattention_tile_kernel<float, float, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(q, k, v, q_tiles, kv_tiles);
+        else if (opt.use_bf16_storage)
+            multiheadattention_tile_kernel<MhaBFloat, float, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(q, k, v, q_tiles, kv_tiles);
         else
-            multiheadattention_tile_kernel<__half, float, false><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(q, k, v, q_tiles, kv_tiles);
+            multiheadattention_tile_kernel<__half, float, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(q, k, v, q_tiles, kv_tiles);
         return check_projection_launch();
     }
 
 } // namespace ncnn
+
 #endif // NCNN_CUDA

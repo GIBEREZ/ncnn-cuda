@@ -36,13 +36,13 @@ namespace ncnn {
 
     template<typename T>
     static int launch_unfold(const CudaMat& input_blob, CudaMat& output_blob, const Unfold& layer,
-                              int outw, int left, int top, T padding)
+                              int outw, int left, int top, T padding, cudaStream_t stream)
     {
         const dim3 threads_per_block(32, 8);
         const unsigned int blocks_y = (output_blob.h + threads_per_block.y - 1) / threads_per_block.y;
         const dim3 blocks_per_grid((output_blob.w + threads_per_block.x - 1) / threads_per_block.x,
                                    blocks_y < 65535 ? blocks_y : 65535);
-        unfold_kernel<<<blocks_per_grid, threads_per_block>>>(
+        unfold_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const T*>(input_blob.gpu_data), static_cast<T*>(output_blob.gpu_data),
             input_blob.w, input_blob.h, input_blob.cstep, output_blob.w, output_blob.h, outw,
             layer.kernel_w, layer.kernel_h, layer.dilation_w, layer.dilation_h,
@@ -58,11 +58,19 @@ namespace ncnn {
     }
 
     int unfold_cuda(const CudaMat& input_blob, CudaMat& output_blob, const Unfold& layer,
-                    int outw, int left, int top, unsigned short pad_value16)
+                    int outw, int left, int top, unsigned short pad_value16, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Unfold forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == 2u)
-            return launch_unfold(input_blob, output_blob, layer, outw, left, top, pad_value16);
-        return launch_unfold(input_blob, output_blob, layer, outw, left, top, layer.pad_value);
+            return launch_unfold(input_blob, output_blob, layer, outw, left, top, pad_value16, stream);
+        return launch_unfold(input_blob, output_blob, layer, outw, left, top, layer.pad_value, stream);
     }
 
 } // namespace ncnn

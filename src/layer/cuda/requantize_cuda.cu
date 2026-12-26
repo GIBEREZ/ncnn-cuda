@@ -146,7 +146,7 @@ static int requantize_cuda_launch(const int* input, signed char* output,
                                   float scale_in_value, float scale_out_value, float bias_value,
                                   float activation_param0, float activation_param1,
                                   int segment_count, int segment_size, size_t input_stride, size_t output_stride,
-                                  bool vector_safe)
+                                  bool vector_safe, cudaStream_t stream)
 {
     const int block_size = 256;
     const int work_size = vector_safe ? (segment_size + 3) / 4 : segment_size;
@@ -159,7 +159,7 @@ static int requantize_cuda_launch(const int* input, signed char* output,
     const dim3 grid(segment_count, blocks_per_segment, 1);
     if (vector_safe)
     {
-        requantize_vector_kernel<ActivationType><<<grid, block_size>>>(
+        requantize_vector_kernel<ActivationType><<<grid, block_size, 0, stream>>>(
             input, output, scale_in_data, scale_out_data, bias_data,
             scale_in_data_size, scale_out_data_size, bias_data_size,
             scale_in_value, scale_out_value, bias_value,
@@ -168,7 +168,7 @@ static int requantize_cuda_launch(const int* input, signed char* output,
     }
     else
     {
-        requantize_scalar_kernel<ActivationType><<<grid, block_size>>>(
+        requantize_scalar_kernel<ActivationType><<<grid, block_size, 0, stream>>>(
             input, output, scale_in_data, scale_out_data, bias_data,
             scale_in_data_size, scale_out_data_size, bias_data_size,
             scale_in_value, scale_out_value, bias_value,
@@ -190,8 +190,16 @@ int requantize_cuda(const CudaMat& input_blob, CudaMat& output_blob,
                     int scale_in_data_size, int scale_out_data_size, int bias_data_size,
                     float scale_in_value, float scale_out_value, float bias_value,
                     int activation_type, float activation_param0, float activation_param1,
-                    int segment_count, int segment_size, size_t input_stride, size_t output_stride)
+                    int segment_count, int segment_size, size_t input_stride, size_t output_stride, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int stream_ret = cmd.get_stream(stream);
+    if (stream_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Requantize forward failed  get_stream returned %d", stream_ret);
+        return stream_ret;
+    }
+
     if (input_blob.empty() || input_blob.gpu_data == 0 || input_blob.elemsize != 4u)
         return -100;
     if (output_blob.empty() || output_blob.gpu_data == 0 || output_blob.elemsize != 1u)
@@ -221,43 +229,43 @@ int requantize_cuda(const CudaMat& input_blob, CudaMat& output_blob,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 1:
         return requantize_cuda_launch<1>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 2:
         return requantize_cuda_launch<2>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 3:
         return requantize_cuda_launch<3>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 4:
         return requantize_cuda_launch<4>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 5:
         return requantize_cuda_launch<5>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     case 6:
         return requantize_cuda_launch<6>(input, output, scale_in_ptr, scale_out_ptr, bias_ptr,
                                          scale_in_data_size, scale_out_data_size, bias_data_size,
                                          scale_in_value, scale_out_value, bias_value,
                                          activation_param0, activation_param1,
-                                         segment_count, segment_size, input_stride, output_stride, vector_safe);
+                                         segment_count, segment_size, input_stride, output_stride, vector_safe, stream);
     default:
         return -100;
     }

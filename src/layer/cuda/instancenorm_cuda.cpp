@@ -16,40 +16,46 @@ namespace ncnn {
 
     int InstanceNorm_cuda::load_model(const ModelBin& mb)
     {
-        int ret = InstanceNorm::load_model(mb);
+        gamma_data_cuda.release();
+        beta_data_cuda.release();
+
+        const int ret = InstanceNorm::load_model(mb);
         if (ret != 0 || !affine)
             return ret;
 
-        if (gamma_data.elemsize != sizeof(float) || beta_data.elemsize != sizeof(float)
-            || gamma_data.elempack != 1 || beta_data.elempack != 1
-            || gamma_data.w < channels || beta_data.w < channels)
+        if (gamma_data.elemsize != sizeof(float) || gamma_data.elempack != 1 || gamma_data.w < channels
+            || beta_data.elemsize != sizeof(float) || beta_data.elempack != 1 || beta_data.w < channels)
         {
-            NCNN_LOGE("  *  CUDA InstanceNorm load_model failed  expected FP32 channel coefficients");
+            NCNN_LOGE("  *  CUDA InstanceNorm load_model failed  invalid FP32 affine weights");
             return -1;
         }
-
-        // Upload only the coefficients in the model, excluding CUDA allocation padding.
-        gamma_data_cuda.release();
-        beta_data_cuda.release();
-        gamma_data_cuda.create(channels);
-        beta_data_cuda.create(channels);
-        if (!gamma_data_cuda.gpu_data || !beta_data_cuda.gpu_data)
-            return -100;
-
-        const size_t bytes = channels * sizeof(float);
-        cudaError_t err = cudaMemcpy(gamma_data_cuda.gpu_data, gamma_data.data, bytes, cudaMemcpyHostToDevice);
-        if (err == cudaSuccess)
-            err = cudaMemcpy(beta_data_cuda.gpu_data, beta_data.data, bytes, cudaMemcpyHostToDevice);
-        if (err != cudaSuccess)
-        {
-            NCNN_LOGE("  *  CUDA InstanceNorm load_model failed  coefficient upload failed  %s", cudaGetErrorString(err));
-            return -1;
-        }
-
         return 0;
     }
 
-    int InstanceNorm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int InstanceNorm_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
+    {
+        if (!affine)
+            return 0;
+
+        Option opt_upload = opt;
+        opt_upload.use_fp16_storage = false;
+        opt_upload.use_bf16_storage = false;
+        cmd.record_upload(gamma_data, gamma_data_cuda, opt_upload);
+        if (gamma_data_cuda.empty())
+        {
+            NCNN_LOGE("  *  CUDA InstanceNorm upload_model failed  gamma_data upload failed");
+            return -100;
+        }
+        cmd.record_upload(beta_data, beta_data_cuda, opt_upload);
+        if (beta_data_cuda.empty())
+        {
+            NCNN_LOGE("  *  CUDA InstanceNorm upload_model failed  beta_data upload failed");
+            return -100;
+        }
+        return 0;
+    }
+
+    int InstanceNorm_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA InstanceNorm forward  channels=%d eps=%g affine=%d", channels, eps, affine);
         if (!input_blob.gpu_data || input_blob.empty() || (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))))
@@ -66,7 +72,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = instancenorm_cuda(input_blob, output, opt);
+        const int ret = instancenorm_cuda(input_blob, output, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA InstanceNorm forward failed  instancenorm_cuda returned %d", ret);
@@ -78,7 +84,7 @@ namespace ncnn {
         return 0;
     }
 
-    int InstanceNorm_cuda::forward_inplace(CudaMat& input_blob, const Option& opt) const
+    int InstanceNorm_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA InstanceNorm inplace  channels=%d eps=%g affine=%d", channels, eps, affine);
         if (input_blob.empty() || !input_blob.gpu_data)
@@ -87,7 +93,7 @@ namespace ncnn {
             return -100;
         }
 
-        const int ret = instancenorm_cuda(input_blob, input_blob, opt);
+        const int ret = instancenorm_cuda(input_blob, input_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA InstanceNorm inplace failed  instancenorm_cuda returned %d", ret);

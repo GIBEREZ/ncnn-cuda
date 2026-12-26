@@ -52,8 +52,16 @@ namespace ncnn {
         }
     }
 
-    int cumulativesum_cuda_inplace(CudaMat& input_blob, int axis)
+    int cumulativesum_cuda_inplace(CudaMat& input_blob, int axis, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         int dims = input_blob.dims;
         int positive_axis = axis < 0 ? dims + axis : axis;
 
@@ -63,27 +71,28 @@ namespace ncnn {
         // ---- dims == 1: single 1D array, use efficient CUB scan ----
         if (dims == 1)
         {
-            void* d_temp_storage = nullptr;
             size_t temp_storage_bytes = 0;
 
-            cudaError_t err = cub::DeviceScan::InclusiveSum(d_temp_storage, temp_storage_bytes, data, input_blob.w);
+            cudaError_t err = cub::DeviceScan::InclusiveSum(nullptr, temp_storage_bytes, data, data, input_blob.w, stream);
             if (err != cudaSuccess)
             {
                 NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  scan workspace query failed  %s", cudaGetErrorString(err));
                 return -1;
             }
-            err = cudaMalloc(&d_temp_storage, temp_storage_bytes);
-            if (err != cudaSuccess)
+
+            CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
+            void* workspace = allocator ? allocator->fastMalloc(temp_storage_bytes) : nullptr;
+            if (!workspace)
             {
-                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  workspace allocation failed  %s", cudaGetErrorString(err));
+                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  scan workspace allocation failed");
                 return -100;
             }
 
-            err = cub::DeviceScan::InclusiveSum(d_temp_storage, temp_storage_bytes, data, input_blob.w);
-            const cudaError_t release_err = cudaFree(d_temp_storage);
-            if (err != cudaSuccess || release_err != cudaSuccess)
+            err = cub::DeviceScan::InclusiveSum(workspace, temp_storage_bytes, data, data, input_blob.w, stream);
+            allocator->fastFree(workspace);
+            if (err != cudaSuccess)
             {
-                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  %s  %s", err != cudaSuccess ? "inclusive scan" : "workspace release", cudaGetErrorString(err != cudaSuccess ? err : release_err));
+                NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  inclusive scan failed  %s", cudaGetErrorString(err));
                 return -1;
             }
             return 0;
@@ -185,7 +194,7 @@ namespace ncnn {
         const int outer_groups_per_channel = positive_axis == 0 ? 1 : channel_size / (ax_size * inner_size);
         const size_t axis_stride = dims >= 3 && positive_axis == 0 ? input_blob.cstep : (size_t)inner_size;
 
-        cumulativesum_kernel<<<blocks_per_grid, threads_per_block>>>(
+        cumulativesum_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             data, outer_size, ax_size, inner_size, outer_groups_per_channel, input_blob.cstep, axis_stride);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)

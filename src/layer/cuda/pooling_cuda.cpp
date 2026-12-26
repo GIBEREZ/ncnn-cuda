@@ -7,6 +7,56 @@
 
 namespace ncnn {
 
+    static bool pooling_output_matches(const CudaMat& blob, const CudaMat& input, CudaAllocator* allocator, int dims, int w, int h, int c)
+    {
+        return !blob.empty() && blob.dims == dims && blob.w == w && blob.h == h && blob.c == c
+               && blob.elemsize == input.elemsize && blob.allocator == allocator && blob.gpu_data != input.gpu_data;
+    }
+
+    static void pooling_padding(const Pooling& layer, int w, int h, PoolingCudaPadding& padding)
+    {
+        padding.left = layer.pad_left;
+        padding.right = layer.pad_right;
+        padding.top = layer.pad_top;
+        padding.bottom = layer.pad_bottom;
+
+        if (layer.pad_mode == 0)
+        {
+            const int wtail = (w + layer.pad_left + layer.pad_right - layer.kernel_w) % layer.stride_w;
+            const int htail = (h + layer.pad_top + layer.pad_bottom - layer.kernel_h) % layer.stride_h;
+            if (wtail != 0)
+                padding.wtail = layer.stride_w - wtail;
+            if (htail != 0)
+                padding.htail = layer.stride_h - htail;
+            padding.right += padding.wtail;
+            padding.bottom += padding.htail;
+        }
+        else if (layer.pad_mode == 2 || layer.pad_mode == 3)
+        {
+            const int wpad = layer.kernel_w + (w - 1) / layer.stride_w * layer.stride_w - w;
+            const int hpad = layer.kernel_h + (h - 1) / layer.stride_h * layer.stride_h - h;
+            if (wpad <= 0 && hpad <= 0)
+            {
+                // CPU make_padding keeps the input unchanged when neither axis needs a border.
+                padding.left = padding.right = padding.top = padding.bottom = 0;
+            }
+            else if (layer.pad_mode == 2)
+            {
+                padding.left = wpad / 2;
+                padding.right = wpad - wpad / 2;
+                padding.top = hpad / 2;
+                padding.bottom = hpad - hpad / 2;
+            }
+            else
+            {
+                padding.left = wpad - wpad / 2;
+                padding.right = wpad / 2;
+                padding.top = hpad - hpad / 2;
+                padding.bottom = hpad / 2;
+            }
+        }
+    }
+
     Pooling_cuda::Pooling_cuda()
     {
         support_cuda = true;
@@ -14,7 +64,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Pooling_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Pooling_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Pooling forward  type=%d kernel=%dx%d stride=%dx%d pad=%d,%d,%d,%d mode=%d include_pad=%d global=%d adaptive=%d out=%dx%d",
                   pooling_type, kernel_w, kernel_h, stride_w, stride_h, pad_left, pad_right, pad_top, pad_bottom,
@@ -25,16 +75,59 @@ namespace ncnn {
             return -1;
         }
 
-        const int ret = pooling_cuda(*this, input_blob, output_blob, opt);
-        if (ret == -100 || (ret == 0 && output_blob.empty()))
+        const int w = input_blob.w;
+        const int h = input_blob.h;
+        const int channels = input_blob.c;
+        PoolingCudaPadding padding = {};
+        int outw = channels;
+        int outh = 1;
+        if (!global_pooling && adaptive_pooling)
         {
-            NCNN_LOGE("  *  CUDA Pooling forward failed  could not create output tensor");
+            outw = out_w == -233 ? w : out_w;
+            outh = out_h == -233 ? h : out_h;
+        }
+        else if (!global_pooling)
+        {
+            if (kernel_w <= 0 || kernel_h <= 0 || stride_w <= 0 || stride_h <= 0)
+            {
+                NCNN_LOGE("  *  CUDA Pooling forward failed  invalid kernel or stride");
+                return -1;
+            }
+            pooling_padding(*this, w, h, padding);
+            outw = (w + padding.left + padding.right - kernel_w) / stride_w + 1;
+            outh = (h + padding.top + padding.bottom - kernel_h) / stride_h + 1;
+        }
+
+        if (outw <= 0 || outh <= 0)
+        {
+            NCNN_LOGE("  *  CUDA Pooling forward failed  invalid output shape %dx%d", outw, outh);
             return -100;
         }
-        if (ret != 0)
+        if (!global_pooling && adaptive_pooling && outw == w && outh == h)
         {
-            NCNN_LOGE("  *  CUDA Pooling forward failed  kernel launch returned %s", cudaGetErrorString((cudaError_t)ret));
-            return -1;
+            output_blob = input_blob;
+        }
+        else
+        {
+            if (!pooling_output_matches(output_blob, input_blob, opt.blob_cudaallocator, global_pooling ? 1 : 3, outw, outh, global_pooling ? 1 : channels))
+            {
+                if (global_pooling)
+                    output_blob.create(channels, input_blob.elemsize, opt.blob_cudaallocator);
+                else
+                    output_blob.create(outw, outh, channels, input_blob.elemsize, opt.blob_cudaallocator);
+            }
+            if (output_blob.empty())
+            {
+                NCNN_LOGE("  *  CUDA Pooling forward failed  output allocation failed");
+                return -100;
+            }
+
+            const int ret = pooling_cuda(*this, input_blob, output_blob, padding, cmd, opt);
+            if (ret != 0)
+            {
+                NCNN_LOGE("  *  CUDA Pooling forward failed  pooling_cuda returned %d", ret);
+                return ret;
+            }
         }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);

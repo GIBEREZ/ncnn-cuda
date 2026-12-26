@@ -88,17 +88,17 @@ namespace ncnn {
     }
 
     template<typename From, typename To>
-    static int scatteradd_convert(const From* input, To* output, int count, int plane, int input_step, int output_step)
+    static int scatteradd_convert(const From* input, To* output, int count, int plane, int input_step, int output_step, cudaStream_t stream)
     {
         const int threads_per_block = 256;
         const int blocks_per_grid = (count - 1) / threads_per_block + 1;
-        scatteradd_convert_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        scatteradd_convert_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             input, output, count, plane, input_step, output_step);
         return scatteradd_check_cuda(cudaGetLastError(), "storage conversion kernel launch failed");
     }
 
     template<typename T>
-    static int scatteradd_dispatch(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, CudaMat& workspace)
+    static int scatteradd_dispatch(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, CudaMat& workspace, cudaStream_t stream)
     {
         const CudaMat& data = input_blobs[0];
         const CudaMat& indices = input_blobs[1];
@@ -111,13 +111,13 @@ namespace ncnn {
         if constexpr (sizeof(T) == 4)
         {
             const cudaError_t err = cudaMemcpy2DAsync(sums, output_blob.cstep * sizeof(float), data.gpu_data, data.cstep * sizeof(float),
-                                                      plane * sizeof(float), data.c, cudaMemcpyDeviceToDevice, cudaStreamLegacy);
+                                                      plane * sizeof(float), data.c, cudaMemcpyDeviceToDevice, stream);
             if (scatteradd_check_cuda(err, "data copy failed") != 0)
                 return -1;
         }
         else
         {
-            const int ret = scatteradd_convert(static_cast<const T*>(data.gpu_data), sums, plane * data.c, plane, (int)data.cstep, step);
+            const int ret = scatteradd_convert(static_cast<const T*>(data.gpu_data), sums, plane * data.c, plane, (int)data.cstep, step, stream);
             if (ret != 0)
                 return ret;
         }
@@ -129,24 +129,32 @@ namespace ncnn {
         const ScatterAddLayout index_layout = {indices.w, indices.h, (int)indices.cstep};
         const ScatterAddLayout src_layout = {src.w, src.h, (int)src.cstep};
         const ScatterAddLayout dst_layout = {data.w, data.h, step};
-        scatteradd_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(
+        scatteradd_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const int*>(indices.gpu_data), static_cast<const T*>(src.gpu_data), sums, updates, index_plane,
             index_layout, src_layout, dst_layout, slot, sizes[slot]);
         if (scatteradd_check_cuda(cudaGetLastError(), "scatter kernel launch failed") != 0)
             return -1;
 
         if constexpr (sizeof(T) == 2)
-            return scatteradd_convert(sums, static_cast<T*>(output_blob.gpu_data), plane * data.c, plane, step, (int)output_blob.cstep);
+            return scatteradd_convert(sums, static_cast<T*>(output_blob.gpu_data), plane * data.c, plane, step, (int)output_blob.cstep, stream);
         return 0;
     }
 
-    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, bool bf16, CudaMat& workspace)
+    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, CudaMat& workspace, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA ScatterAdd forward failed  get_stream returned %d", ret);
+            return ret;
+        }
+
         if (input_blobs[0].elemsize == 4u)
-            return scatteradd_dispatch<float>(input_blobs, output_blob, slot, workspace);
-        if (bf16)
-            return scatteradd_dispatch<ScatterAddStorage16<true> >(input_blobs, output_blob, slot, workspace);
-        return scatteradd_dispatch<ScatterAddStorage16<false> >(input_blobs, output_blob, slot, workspace);
+            return scatteradd_dispatch<float>(input_blobs, output_blob, slot, workspace, stream);
+        if (opt.use_bf16_storage)
+            return scatteradd_dispatch<ScatterAddStorage16<true> >(input_blobs, output_blob, slot, workspace, stream);
+        return scatteradd_dispatch<ScatterAddStorage16<false> >(input_blobs, output_blob, slot, workspace, stream);
     }
 
 } // namespace ncnn

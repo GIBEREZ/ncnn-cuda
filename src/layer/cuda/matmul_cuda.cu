@@ -425,7 +425,7 @@ namespace ncnn {
     }
 
     template<bool bf16, int R, bool split_k = false>
-    static int launch_matmul_tensor_tiles(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s)
+    static int launch_matmul_tensor_tiles(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s, cudaStream_t stream)
     {
         const int tile = 16 * R;
         const int tiles_n = (s.N - 1) / tile + 1;
@@ -434,28 +434,28 @@ namespace ncnn {
         const dim3 blocks_per_grid(split_k ? tiles : (tiles - 1) / threads_per_block.y + 1, s.count > 65535 ? 65535 : s.count);
         // A single output column always reads a contiguous K-vector.
         if (s.transB || s.N == 1)
-            matmul_tensor_kernel<bf16, true, R, split_k><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(A.gpu_data, B.gpu_data, output_blob.gpu_data, s, tiles_n);
+            matmul_tensor_kernel<bf16, true, R, split_k><<<blocks_per_grid, threads_per_block, 0, stream>>>(A.gpu_data, B.gpu_data, output_blob.gpu_data, s, tiles_n);
         else
-            matmul_tensor_kernel<bf16, false, R, split_k><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(A.gpu_data, B.gpu_data, output_blob.gpu_data, s, tiles_n);
+            matmul_tensor_kernel<bf16, false, R, split_k><<<blocks_per_grid, threads_per_block, 0, stream>>>(A.gpu_data, B.gpu_data, output_blob.gpu_data, s, tiles_n);
         return matmul_check_launch();
     }
 
     template<bool bf16>
-    static int launch_matmul_tensor(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s)
+    static int launch_matmul_tensor(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s, cudaStream_t stream)
     {
         if ((s.M == 1 || s.N == 1) && s.K >= 128)
-            return launch_matmul_tensor_tiles<bf16, 1, true>(A, B, output_blob, s);
+            return launch_matmul_tensor_tiles<bf16, 1, true>(A, B, output_blob, s, stream);
 
         // Every per-batch base must meet the 32-byte WMMA alignment.
         const int stride_bits = s.a.depth | s.a.channel | s.b.depth | s.b.channel;
         if (s.M % 32 == 0 && s.N % 32 == 0 && s.K % 16 == 0 && stride_bits % 16 == 0
             && (uintptr_t)A.gpu_data % 32 == 0 && (uintptr_t)B.gpu_data % 32 == 0)
-            return launch_matmul_tensor_tiles<bf16, 2>(A, B, output_blob, s);
-        return launch_matmul_tensor_tiles<bf16, 1>(A, B, output_blob, s);
+            return launch_matmul_tensor_tiles<bf16, 2>(A, B, output_blob, s, stream);
+        return launch_matmul_tensor_tiles<bf16, 1>(A, B, output_blob, s, stream);
     }
 
     template<typename T>
-    static int launch_matmul(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s)
+    static int launch_matmul(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, const MatMulShape& s, cudaStream_t stream)
     {
         const T* a = static_cast<const T*>(A.gpu_data);
         const T* b = static_cast<const T*>(B.gpu_data);
@@ -465,20 +465,20 @@ namespace ncnn {
         {
             const dim3 threads_per_block(32, 4);
             const dim3 blocks_per_grid((s.M * s.N - 1) / threads_per_block.y + 1, batches);
-            matmul_dot_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s);
+            matmul_dot_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(a, b, out, s);
         }
         else if (std::is_same<T, float>::value && s.M == 1 && !s.transB && s.K >= 128)
         {
             constexpr int warps = 8;
             const dim3 threads_per_block(32, warps);
             const dim3 blocks_per_grid((s.N - 1) / 32 + 1, batches);
-            matmul_row_kernel<warps><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s);
+            matmul_row_kernel<warps><<<blocks_per_grid, threads_per_block, 0, stream>>>(a, b, out, s);
         }
         else if (s.M * s.N <= 512 || s.K <= 16 || s.M == 1 || s.N == 1)
         {
             const int threads_per_block = 128;
             const dim3 blocks_per_grid((s.M * s.N - 1) / threads_per_block + 1, batches);
-            matmul_small_kernel<<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s);
+            matmul_small_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(a, b, out, s);
         }
         else
         {
@@ -490,16 +490,24 @@ namespace ncnn {
             const dim3 threads_per_block(16, 16);
             const dim3 blocks_per_grid(tiles_n * ((s.M - 1) / tile + 1), batches);
             if (large)
-                matmul_kernel<4><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s, tiles_n);
+                matmul_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(a, b, out, s, tiles_n);
             else
-                matmul_kernel<2><<<blocks_per_grid, threads_per_block, 0, cudaStreamLegacy>>>(a, b, out, s, tiles_n);
+                matmul_kernel<2><<<blocks_per_grid, threads_per_block, 0, stream>>>(a, b, out, s, tiles_n);
         }
 
         return matmul_check_launch();
     }
 
-    int matmul_cuda(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, int N, int depth, int channels, bool transB, const Option& opt)
+    int matmul_cuda(const CudaMat& A, const CudaMat& B, CudaMat& output_blob, int N, int depth, int channels, bool transB, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA MatMul forward failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
         // Only a 3D matrix product stores the depth axis as padded channels.
         // A 4D product with a vector has a 3D output with depth along rows.
         const bool padded_depth = output_blob.dims == 3 && A.dims != 1 && B.dims != 1;
@@ -511,14 +519,14 @@ namespace ncnn {
             return ret;
 
         if (operation == MatMulCudaOperation::FP16)
-            return launch_matmul_tensor<false>(A, B, output_blob, shape);
+            return launch_matmul_tensor<false>(A, B, output_blob, shape, stream);
         if (operation == MatMulCudaOperation::BF16)
-            return launch_matmul_tensor<true>(A, B, output_blob, shape);
+            return launch_matmul_tensor<true>(A, B, output_blob, shape, stream);
         if (A.elemsize == 4u)
-            return launch_matmul<float>(A, B, output_blob, shape);
+            return launch_matmul<float>(A, B, output_blob, shape, stream);
         if (opt.use_bf16_storage)
-            return launch_matmul<MatMulBFloat16>(A, B, output_blob, shape);
-        return launch_matmul<__half>(A, B, output_blob, shape);
+            return launch_matmul<MatMulBFloat16>(A, B, output_blob, shape, stream);
+        return launch_matmul<__half>(A, B, output_blob, shape, stream);
     }
 
 } // namespace ncnn

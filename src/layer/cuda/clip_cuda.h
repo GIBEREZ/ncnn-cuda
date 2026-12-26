@@ -10,8 +10,8 @@
 
 namespace ncnn {
 
-    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt);
-    int clip_cuda_inplace(CudaMat& input_blob, float min, float max, const Option& opt);
+    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, CudaCompute& cmd, const Option& opt);
+    int clip_cuda_inplace(CudaMat& input_blob, float min, float max, CudaCompute& cmd, const Option& opt);
 
     class Clip_cuda : public Layer
     {
@@ -21,10 +21,10 @@ namespace ncnn {
         int load_param(const ParamDict& pd) override;
 
         using Layer::forward;
-        int forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const override;
+        int forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const override;
 
         using Layer::forward_inplace;
-        int forward_inplace(CudaMat& input_blob, const Option& opt) const override;
+        int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
 
     public:
         float min;

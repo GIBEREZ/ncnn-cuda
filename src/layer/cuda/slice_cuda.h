@@ -12,7 +12,7 @@
 
 namespace ncnn {
 
-    int slice_cuda(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot);
+    int slice_cuda(const CudaMat& input_blob, std::vector<CudaMat>& output_blobs, int slot, CudaCompute& cmd, const Option& opt);
 
     class Slice_cuda : public Slice
     {
@@ -20,7 +20,7 @@ namespace ncnn {
         Slice_cuda();
 
         using Layer::forward;
-        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, const Option& opt) const override;
+        int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
     };
 
 } // namespace ncnn

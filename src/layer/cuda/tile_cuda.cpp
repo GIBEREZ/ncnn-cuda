@@ -5,8 +5,6 @@
 
 #if NCNN_CUDA
 
-#include <cuda_runtime_api.h>
-
 #include <stdint.h>
 
 namespace ncnn {
@@ -66,7 +64,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int Tile_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Tile_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         if (input_blob.empty() || input_blob.gpu_data == 0)
         {
@@ -217,10 +215,11 @@ namespace ncnn {
             }
         }
 
-        if (tile_cuda(input_blob, output_blob, repeat_w, repeat_h, repeat_d, repeat_c) != 0)
+        const int ret = tile_cuda(input_blob, output_blob, repeat_w, repeat_h, repeat_d, repeat_c, cmd, opt);
+        if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA Tile forward failed  CUDA copy failed");
-            return -1;
+            NCNN_LOGE("  *  CUDA Tile forward failed  tile_cuda returned %d", ret);
+            return ret;
         }
 
         NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d",

@@ -16,7 +16,7 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
-    int ShuffleChannel_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int ShuffleChannel_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA ShuffleChannel forward  group=%d reverse=%d", group, reverse);
 
@@ -70,10 +70,10 @@ namespace ncnn {
                 return -100;
             }
 
-            const int ret = shufflechannel_cuda(input_blob, output, group, reverse);
+            const int ret = shufflechannel_cuda(input_blob, output, group, reverse, cmd, opt);
             if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA ShuffleChannel forward failed  CUDA execution failed ret=%d", ret);
+                NCNN_LOGE("  *  CUDA ShuffleChannel forward failed  shufflechannel_cuda returned %d", ret);
                 return ret;
             }
             if (!reuse_output)

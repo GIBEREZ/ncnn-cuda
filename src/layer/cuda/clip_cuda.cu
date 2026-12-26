@@ -65,7 +65,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int clip_launch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const char* path)
+    static int clip_launch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const char* path, cudaStream_t stream)
     {
         // Full CudaMat allocations own the padding up to each 16-byte boundary.
         if (input_blob.refcount && output_blob.refcount && input_blob.cstep == output_blob.cstep)
@@ -74,7 +74,7 @@ namespace ncnn {
             const int count = input_blob.total() / Vector::lanes;
             const int threads_per_block = count < 8192 ? 64 : 128;
             const int blocks_per_grid = (count + threads_per_block - 1) / threads_per_block;
-            clip_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const Vector*>(input_blob.gpu_data),
+            clip_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const Vector*>(input_blob.gpu_data),
                                                                 static_cast<Vector*>(output_blob.gpu_data), count, min, max);
         }
         else
@@ -84,7 +84,7 @@ namespace ncnn {
             const int count = channel_size * input_blob.c;
             const int threads_per_block = 256;
             const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
-            clip_view_kernel<<<blocks_per_grid, threads_per_block>>>(static_cast<const T*>(input_blob.gpu_data),
+            clip_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const T*>(input_blob.gpu_data),
                                                                      static_cast<T*>(output_blob.gpu_data), count, channel_size,
                                                                      input_blob.cstep, output_blob.cstep, min, max);
         }
@@ -98,30 +98,38 @@ namespace ncnn {
         return 0;
     }
 
-    static int clip_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt, const char* path)
+    static int clip_dispatch(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const char* path, CudaCompute& cmd, const Option& opt)
     {
+        cudaStream_t stream = nullptr;
+        const int ret = cmd.get_stream(stream);
+        if (ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Clip %s failed  get_stream returned %d", path, ret);
+            return ret;
+        }
+
         if (input_blob.elemsize == sizeof(float) && output_blob.elemsize == sizeof(float))
-            return clip_launch<float>(input_blob, output_blob, min, max, path);
+            return clip_launch<float>(input_blob, output_blob, min, max, path, stream);
         if (input_blob.elemsize == 2u && output_blob.elemsize == 2u)
         {
             if (opt.use_bf16_storage)
-                return clip_launch<unsigned short>(input_blob, output_blob, min, max, path);
+                return clip_launch<unsigned short>(input_blob, output_blob, min, max, path, stream);
             if (opt.use_fp16_storage)
-                return clip_launch<__half>(input_blob, output_blob, min, max, path);
+                return clip_launch<__half>(input_blob, output_blob, min, max, path, stream);
         }
 
         NCNN_LOGE("  *  CUDA Clip %s failed  expected FP32, FP16 or BF16 tensors with matching storage options", path);
         return -1;
     }
 
-    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, const Option& opt)
+    int clip_cuda(const CudaMat& input_blob, CudaMat& output_blob, float min, float max, CudaCompute& cmd, const Option& opt)
     {
-        return clip_dispatch(input_blob, output_blob, min, max, opt, "forward");
+        return clip_dispatch(input_blob, output_blob, min, max, "forward", cmd, opt);
     }
 
-    int clip_cuda_inplace(CudaMat& input_blob, float min, float max, const Option& opt)
+    int clip_cuda_inplace(CudaMat& input_blob, float min, float max, CudaCompute& cmd, const Option& opt)
     {
-        return clip_dispatch(input_blob, input_blob, min, max, opt, "inplace");
+        return clip_dispatch(input_blob, input_blob, min, max, "inplace", cmd, opt);
     }
 
 } // namespace ncnn

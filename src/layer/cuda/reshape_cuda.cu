@@ -39,7 +39,7 @@ __global__ void reshape_kernel(const T* __restrict__ src, T* __restrict__ dst, I
 
 template<typename T>
 static void launch_reshape(const CudaMat& input_blob, CudaMat& output_blob,
-                           size_t in_bytes, size_t in_gap_bytes, size_t out_bytes, size_t out_gap_bytes)
+                           size_t in_bytes, size_t in_gap_bytes, size_t out_bytes, size_t out_gap_bytes, cudaStream_t stream)
 {
     const T* src = static_cast<const T*>(input_blob.gpu_data);
     T* dst = static_cast<T*>(output_blob.gpu_data);
@@ -55,7 +55,7 @@ static void launch_reshape(const CudaMat& input_blob, CudaMat& output_blob,
         const unsigned int threads_per_block = span <= 32 ? 32 : span <= 64 ? 64 : 128;
         const dim3 blocks_per_grid((unsigned int)((span + threads_per_block - 1) / threads_per_block),
                                    channels < 65535 ? channels : 65535);
-        reshape_channel_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, span, span + in_gap, span + out_gap, channels);
+        reshape_channel_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, span, span + in_gap, span + out_gap, channels);
         return;
     }
 
@@ -63,13 +63,21 @@ static void launch_reshape(const CudaMat& input_blob, CudaMat& output_blob,
     const unsigned int threads_per_block = 128;
     const unsigned int blocks_per_grid = (unsigned int)((total + threads_per_block - 1) / threads_per_block);
     if (total <= UINT_MAX)
-        reshape_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, (unsigned int)total, (unsigned int)in_plane, in_gap, (unsigned int)out_plane, out_gap);
+        reshape_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, (unsigned int)total, (unsigned int)in_plane, in_gap, (unsigned int)out_plane, out_gap);
     else
-        reshape_kernel<<<blocks_per_grid, threads_per_block>>>(src, dst, total, in_plane, in_gap, out_plane, out_gap);
+        reshape_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst, total, in_plane, in_gap, out_plane, out_gap);
 }
 
-int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob)
+int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Reshape forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     const size_t in_plane = (size_t)input_blob.w * input_blob.h * input_blob.d;
     const size_t out_plane = (size_t)output_blob.w * output_blob.h * output_blob.d;
     const size_t elemsize = input_blob.elemsize;
@@ -94,15 +102,15 @@ int reshape_cuda(const CudaMat& input_blob, CudaMat& output_blob)
         alignment |= (size_t)output_blob.gpu_data;
 
     if ((alignment & 15) == 0)
-        launch_reshape<uint4>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+        launch_reshape<uint4>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap, stream);
     else if ((alignment & 7) == 0)
-        launch_reshape<uint2>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+        launch_reshape<uint2>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap, stream);
     else if ((alignment & 3) == 0)
-        launch_reshape<unsigned int>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+        launch_reshape<unsigned int>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap, stream);
     else if ((alignment & 1) == 0)
-        launch_reshape<unsigned short>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+        launch_reshape<unsigned short>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap, stream);
     else
-        launch_reshape<unsigned char>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap);
+        launch_reshape<unsigned char>(input_blob, output_blob, in_bytes, in_gap, out_bytes, out_gap, stream);
 
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
