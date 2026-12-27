@@ -51,6 +51,7 @@ namespace ncnn {
 
 #if NCNN_CUDA
 class CudaMat;
+class CudaAccess;
 #endif
 
 #if NCNN_VULKAN
@@ -446,6 +447,15 @@ public:
     size_t alloc_bytes; // 分配字节
     int* refcount;      // 引用计数
     CudaAllocator* allocator;
+
+private:
+    friend class CudaCompute;
+    friend class CudaComputePrivate;
+    friend class CudaTransferPrivate;
+    void allocate_buffer();
+
+    // 浅拷贝共享访问状态。图内张量还通过它持有工作区，普通流内张量无需该状态。
+    CudaAccess* access;
 };
 #endif
 

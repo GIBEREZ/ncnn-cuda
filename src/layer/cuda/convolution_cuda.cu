@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <algorithm>
 #include <limits.h>
 
@@ -24,35 +26,6 @@ static int convolution_check_launch()
     {
         NCNN_LOGE("  *  CUDA Convolution forward failed  kernel launch failed  %s", cudaGetErrorString(err));
         return -1;
-    }
-    return 0;
-}
-
-void* convolution_cuda_create_cublas_handle()
-{
-    cublasHandle_t handle = 0;
-    if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS)
-        return 0;
-    return (void*)handle;
-}
-
-void convolution_cuda_destroy_cublas_handle(void* handle)
-{
-    if (handle)
-    {
-        const cublasStatus_t status = cublasDestroy((cublasHandle_t)handle);
-        if (status != CUBLAS_STATUS_SUCCESS)
-            NCNN_LOGE("  *  CUDA Convolution forward failed  cublasDestroy returned %d", (int)status);
-    }
-}
-
-static int convolution_bind_stream(void* handle, cudaStream_t stream)
-{
-    const cublasStatus_t status = cublasSetStream((cublasHandle_t)handle, stream);
-    if (status != CUBLAS_STATUS_SUCCESS)
-    {
-        NCNN_LOGE("  *  CUDA Convolution forward failed  cublasSetStream returned %d", (int)status);
-        return -233;
     }
     return 0;
 }
@@ -1092,10 +1065,13 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
     }
     else
     {
-        MutexLockGuard guard(forward_mutex);
-        const int bind_ret = convolution_bind_stream(cublas_handle, stream);
-        if (bind_ret != 0)
-            return bind_ret;
+        cublasHandle_t handle = nullptr;
+        const int handle_ret = cmd.get_cublas_handle(handle);
+        if (handle_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  get cuBLAS handle returned %d", handle_ret);
+            return handle_ret;
+        }
         CudaMat cols, sums;
         CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
         const int ld = (spatial + 3) / 4 * 4;
@@ -1170,7 +1146,7 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
             accum = (int*)sums.gpu_data;
         }
         const int one = 1, zero = 0;
-        const cublasStatus_t status = cublasGemmEx((cublasHandle_t)cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N,
+        const cublasStatus_t status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                                                     ld, num_output, aligned_k, &one, columns, CUDA_R_8I, column_stride,
                                                     weights, CUDA_R_8I, aligned_k, &zero, accum, CUDA_R_32I, ld,
                                                     CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
@@ -1692,11 +1668,14 @@ int Convolution_cuda::convolution_cuda_16bit(const CudaMat& in, const CudaMat& m
     if (dynamic_weight)
         return execute16(stream, in, model, bias, out, g, 0, allocator, opt);
 
-    MutexLockGuard guard(forward_mutex);
-    const int bind_ret = convolution_bind_stream(cublas_handle, stream);
-    if (bind_ret != 0)
-        return bind_ret;
-    return execute16(stream, in, model, bias, out, g, (cublasHandle_t)cublas_handle, allocator, opt);
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle);
+    if (handle_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
+    }
+    return execute16(stream, in, model, bias, out, g, handle, allocator, opt);
 }
 
 int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& inputs, CudaMat& output, CudaCompute& cmd, const Option& opt) const
@@ -1867,13 +1846,6 @@ int Convolution_cuda::convolution_cuda(
         return -100;
     }
 
-    cublasHandle_t handle = (cublasHandle_t)cublas_handle;
-    if (!handle)
-    {
-        NCNN_LOGE("  *  CUDA Convolution forward failed  missing cuBLAS handle (%d)", -233);
-        return -233;
-    }
-
     const float alpha = 1.f;
     const float beta = 0.f;
     const int in_cstep = (int)input_blob.cstep;
@@ -1953,74 +1925,97 @@ int Convolution_cuda::convolution_cuda(
     const int winograd_output_size = transforms * M * winograd_block_count;
     const int winograd_weight_size = transforms * M * inch;
 
-    // Serialize handle rebinding and publishing transformed filters, without waiting on the host.
-    MutexLockGuard guard(forward_mutex);
-    const int bind_ret = convolution_bind_stream(cublas_handle, stream);
-    if (bind_ret != 0)
-        return bind_ret;
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle);
+    if (handle_ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Convolution forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
+    }
     CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
     CudaMat input_workspace, output_workspace;
-    CudaMat& transformed_weights = use_winograd43 ? winograd43_weight_blob : winograd_weight_blob;
+    CudaMat transformed_weights;
 
     if (use_winograd)
     {
-        cudaEvent_t& ready = use_winograd43 ? winograd43_ready : winograd_ready;
-        if (!ready)
+        // Only cache publication is shared. Each submitting stream owns its cuBLAS state.
         {
-            const cudaError_t err = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
-            if (err != cudaSuccess)
+            MutexLockGuard guard(winograd_mutex);
+            CudaMat& cache = use_winograd43 ? winograd43_weight_blob : winograd_weight_blob;
+            cudaEvent_t& ready = use_winograd43 ? winograd43_ready : winograd_ready;
+            if (!ready)
             {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventCreateWithFlags failed  %s", cudaGetErrorString(err));
-                return -1;
+                const cudaError_t err = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+                if (err != cudaSuccess)
+                {
+                    NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventCreateWithFlags failed  %s", cudaGetErrorString(err));
+                    return -1;
+                }
             }
-        }
-        if (transformed_weights.empty() || transformed_weights.elemsize != sizeof(float) ||
-                transformed_weights.total() != winograd_weight_size)
-        {
-            CudaMat transformed;
-            // Persistent cache is independent of the transfer and compute allocators.
-            transformed.create(winograd_weight_size, sizeof(float));
-            if (transformed.empty())
+            if (cache.empty() || cache.elemsize != sizeof(float) ||
+                    cache.total() != winograd_weight_size)
             {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  Winograd weight allocation failed (%d)", -100);
-                return -100;
-            }
+                const auto transform = [this, &cache, ready, winograd_weight_size, use_winograd43, stream, inch, M]() -> int {
+                    CudaMat transformed;
+                    // Persistent cache is independent of the transfer and compute allocators.
+                    transformed.create(winograd_weight_size, sizeof(float));
+                    if (transformed.empty())
+                    {
+                        NCNN_LOGE("  *  CUDA Convolution forward failed  Winograd weight allocation failed (%d)", -100);
+                        return -100;
+                    }
 
-            const int total = winograd_weight_size;
-            if (use_winograd43)
-            {
-                convolution_winograd43_weight_kernel<<<(M * inch + 255) / 256, 256, 0, stream>>>(
-                    static_cast<const float*>(weight_blob.gpu_data), static_cast<float*>(transformed.gpu_data), M * inch);
+                    const int total = winograd_weight_size;
+                    if (use_winograd43)
+                    {
+                        convolution_winograd43_weight_kernel<<<(M * inch + 255) / 256, 256, 0, stream>>>(
+                            static_cast<const float*>(weight_blob.gpu_data), static_cast<float*>(transformed.gpu_data), M * inch);
+                    }
+                    else
+                    {
+                        convolution_winograd23_weight_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+                            static_cast<const float*>(weight_blob.gpu_data),
+                            static_cast<float*>(transformed.gpu_data),
+                            inch, M);
+                    }
+                    const cudaError_t launch = cudaGetLastError();
+                    if (launch != cudaSuccess)
+                    {
+                        NCNN_LOGE("  *  CUDA Convolution forward failed  %s (%d)", cudaGetErrorString(launch), -1);
+                        return -1;
+                    }
+                    const cudaError_t err = cudaEventRecord(ready, stream);
+                    if (err != cudaSuccess)
+                    {
+                        NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventRecord failed  %s", cudaGetErrorString(err));
+                        return -1;
+                    }
+                    cache = transformed;
+                    return 0;
+                };
+                // A discarded capture cannot publish a ready event or a transformed weight.
+                if (cmd.defer_initialization([this, &cache, winograd_weight_size, transform]() -> int {
+                        MutexLockGuard init_guard(winograd_mutex);
+                        if (!cache.empty() && cache.elemsize == sizeof(float) && cache.total() == winograd_weight_size)
+                            return 0;
+                        return transform();
+                    }))
+                    return 0;
+
+                const int init_ret = transform();
+                if (init_ret != 0)
+                    return init_ret;
             }
             else
             {
-                convolution_winograd23_weight_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-                    static_cast<const float*>(weight_blob.gpu_data),
-                    static_cast<float*>(transformed.gpu_data),
-                    inch, M);
+                const int wait_ret = cmd.wait_for_event(ready);
+                if (wait_ret != 0)
+                {
+                    NCNN_LOGE("  *  CUDA Convolution forward failed  wait_for_event returned %d", wait_ret);
+                    return wait_ret;
+                }
             }
-            const cudaError_t launch = cudaGetLastError();
-            if (launch != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  %s (%d)", cudaGetErrorString(launch), -1);
-                return -1;
-            }
-            const cudaError_t err = cudaEventRecord(ready, stream);
-            if (err != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventRecord failed  %s", cudaGetErrorString(err));
-                return -1;
-            }
-            transformed_weights = transformed;
-        }
-        else
-        {
-            const cudaError_t err = cudaStreamWaitEvent(stream, ready, 0);
-            if (err != cudaSuccess)
-            {
-                NCNN_LOGE("  *  CUDA Convolution forward failed  cudaStreamWaitEvent failed  %s", cudaGetErrorString(err));
-                return -1;
-            }
+            transformed_weights = cache;
         }
 
         input_workspace.create(winograd_input_size, sizeof(float), allocator);

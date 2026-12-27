@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <cuda_fp16.h>
 #include <limits.h>
 #include <stdint.h>
@@ -63,81 +65,12 @@ namespace ncnn {
         return -1;
     }
 
-    // Keep separate cuBLAS state for each host thread and device. Both Net
-    // and direct layer callers acquire it on first use.
-    class GemmCudaBlas
+    static int gemm_cuda_handle(CudaCompute& cmd, cublasHandle_t& handle)
     {
-    public:
-        ~GemmCudaBlas()
-        {
-            if (handles.empty() && lt_handles.empty())
-                return;
-
-            int original_device;
-            if (cudaGetDevice(&original_device) != cudaSuccess)
-                return;
-            for (size_t i = 0; i < handles.size(); i++)
-            {
-                if (handles[i] && cudaSetDevice((int)i) == cudaSuccess)
-                    cublasDestroy(handles[i]);
-            }
-            for (size_t i = 0; i < lt_handles.size(); i++)
-            {
-                if (lt_handles[i] && cudaSetDevice((int)i) == cudaSuccess)
-                    cublasLtDestroy(lt_handles[i]);
-            }
-            cudaSetDevice(original_device);
-        }
-
-        int get(cudaStream_t stream, cublasHandle_t& handle)
-        {
-            int device;
-            int ret = gemm_cuda_check(cudaGetDevice(&device), "query current device");
-            if (ret != 0)
-                return ret;
-            if ((size_t)device >= handles.size())
-                handles.resize(device + 1, 0);
-
-            if (!handles[device])
-            {
-                cublasHandle_t created = 0;
-                ret = gemm_cuda_check_blas(cublasCreate(&created), "create cuBLAS handle");
-                if (ret != 0)
-                    return ret;
-                ret = gemm_cuda_check_blas(cublasSetMathMode(created, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION), "require full precision reduction");
-                if (ret != 0)
-                {
-                    cublasDestroy(created);
-                    return ret;
-                }
-                handles[device] = created;
-            }
-
-            handle = handles[device];
-            return gemm_cuda_check_blas(cublasSetStream(handle, stream), "set cuBLAS stream");
-        }
-
-        int get_lt(int device, cublasLtHandle_t& handle)
-        {
-            if ((size_t)device >= lt_handles.size())
-                lt_handles.resize(device + 1, 0);
-            if (!lt_handles[device] && gemm_cuda_check_blas(cublasLtCreate(&lt_handles[device]), "create cuBLASLt handle"))
-                return -1;
-
-            handle = lt_handles[device];
-            return 0;
-        }
-
-    private:
-        std::vector<cublasHandle_t> handles;
-        std::vector<cublasLtHandle_t> lt_handles;
-    };
-
-    static thread_local GemmCudaBlas gemm_blas;
-
-    static int gemm_cuda_handle(cudaStream_t stream, cublasHandle_t& handle)
-    {
-        return gemm_blas.get(stream, handle);
+        const int ret = cmd.get_cublas_handle(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+        if (ret != 0)
+            NCNN_LOGE("  *  CUDA Gemm forward failed  get cuBLAS handle returned %d", ret);
+        return ret;
     }
 
     template<typename CPtr>
@@ -235,11 +168,11 @@ namespace ncnn {
 
     // Dense products use the library's zero-workspace path. The caller
     // falls back to GemmEx when the layout is not supported.
-    static int gemm_dense_lt(cudaStream_t stream, const CudaMat& A, const CudaMat& B, CudaMat& output,
+    static int gemm_dense_lt(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, CudaMat& output,
                              int M, int N, int K, bool transA, bool transB, float alpha, cudaDataType_t type, int device)
     {
         cublasLtHandle_t handle;
-        if (gemm_blas.get_lt(device, handle))
+        if (cmd.get_cublaslt_handle(handle))
             return -1;
 
         const cublasOperation_t opA = transA ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -321,7 +254,7 @@ namespace ncnn {
 
     // In column-major order, each column of B^T * A^T uses the same
     // N-element bias. A zero leading dimension broadcasts it without a copy.
-    static int gemm_column_bias(cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+    static int gemm_column_bias(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                                 int M, int N, int K, const Option& opt)
     {
         // A short, narrow product is cheaper in one launch without staging.
@@ -359,7 +292,7 @@ namespace ncnn {
         }
 
         cublasLtHandle_t handle;
-        if (gemm_blas.get_lt(device, handle))
+        if (cmd.get_cublaslt_handle(handle))
             return -1;
         const cudaDataType_t type = narrow ? (opt.use_bf16_storage ? CUDA_R_16BF : CUDA_R_16F) : CUDA_R_32F;
         const cublasOperation_t trans = CUBLAS_OP_T;
@@ -568,7 +501,7 @@ namespace ncnn {
         }
     }
 
-    static int gemm_cuda_fp32(cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+    static int gemm_cuda_fp32(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                               int M, int N, int K, bool transA, bool transB, bool trans_output,
                               int broadcast_type_C, float alpha, float beta)
     {
@@ -629,13 +562,13 @@ namespace ncnn {
             int device;
             if (gemm_cuda_check(cudaGetDevice(&device), "query dense device"))
                 return -1;
-            const int ret = gemm_dense_lt(stream, A, B, output, M, N, K, transA, transB, alpha, CUDA_R_32F, device);
+            const int ret = gemm_dense_lt(cmd, stream, A, B, output, M, N, K, transA, transB, alpha, CUDA_R_32F, device);
             if (ret != 1)
                 return ret;
         }
 
         cublasHandle_t handle;
-        const int ret = gemm_cuda_handle(stream, handle);
+        const int ret = gemm_cuda_handle(cmd, handle);
         if (ret != 0)
             return ret;
 
@@ -918,7 +851,7 @@ namespace ncnn {
     // Expand both dense 16-bit operands in one launch. An FP32 operand
     // aliases its input with a zero conversion count. cuBLAS stays FP32.
     template<typename T>
-    static int gemm_expand_and_multiply(cudaStream_t stream, const CudaMat& A, const CudaMat& B, CudaMat& output, int M, int N, int K,
+    static int gemm_expand_and_multiply(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, CudaMat& output, int M, int N, int K,
                                  bool transA, bool transB, bool trans_output, float alpha, const Option& opt)
     {
         CudaAllocator* allocator = opt.workspace_cudaallocator;
@@ -955,7 +888,7 @@ namespace ncnn {
         if (ret)
             return ret;
 
-        ret = gemm_cuda_fp32(stream, a, b, CudaMat(), product, M, N, K, transA, transB, trans_output, -1, alpha, 0.f);
+        ret = gemm_cuda_fp32(cmd, stream, a, b, CudaMat(), product, M, N, K, transA, transB, trans_output, -1, alpha, 0.f);
         if (ret)
             return ret;
         const int count = M * N;
@@ -1048,6 +981,7 @@ namespace ncnn {
     // can be submitted without staging either operand or changing bias rounding.
     struct GemmDense16
     {
+        CudaCompute& cmd;
         cudaStream_t stream;
         const CudaMat& A;
         const CudaMat& B;
@@ -1096,7 +1030,7 @@ namespace ncnn {
         int blas() const
         {
             cublasHandle_t handle;
-            if (gemm_cuda_handle(stream, handle) != 0)
+            if (gemm_cuda_handle(cmd, handle) != 0)
                 return -1;
             const cudaDataType_t type = bf16 ? CUDA_R_16BF : CUDA_R_16F;
             const cublasOperation_t opA = transA != trans_output ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -1210,7 +1144,7 @@ namespace ncnn {
 
                 if (can_lt())
                 {
-                    const int ret = gemm_dense_lt(stream, A, B, output, M, N, K, transA, transB, alpha, bf16 ? CUDA_R_16BF : CUDA_R_16F, device);
+                    const int ret = gemm_dense_lt(cmd, stream, A, B, output, M, N, K, transA, transB, alpha, bf16 ? CUDA_R_16BF : CUDA_R_16F, device);
                     if (ret != 1)
                         return ret;
                 }
@@ -1272,14 +1206,14 @@ namespace ncnn {
             }
             if (M >= 16 && N >= 16 && K >= 8 && (size_t)M * N * K >= 512 * 1024)
             {
-                const int ret = gemm_column_bias(stream, A, B, C, output, M, N, K, opt);
+                const int ret = gemm_column_bias(cmd, stream, A, B, C, output, M, N, K, opt);
                 if (ret != 1)
                     return ret;
             }
         }
 
         if (A.elemsize != 2u && B.elemsize != 2u && C.elemsize != 2u)
-            return gemm_cuda_fp32(stream, A, B, C, output, M, N, K, transA, transB, trans_output, broadcast_type_C, alpha, beta);
+            return gemm_cuda_fp32(cmd, stream, A, B, C, output, M, N, K, transA, transB, trans_output, broadcast_type_C, alpha, beta);
 
         if (!opt.use_bf16_storage && !opt.use_fp16_storage)
         {
@@ -1292,7 +1226,7 @@ namespace ncnn {
             && A.w == (transA ? M : K) && B.w == (transB ? K : N) && output.w == (trans_output ? M : N)
             && A.h == (transA ? K : M) && B.h == (transB ? N : K) && output.h == (trans_output ? N : M))
         {
-            const GemmDense16 dense = {stream, A, B, output, M, N, K, transA, transB, trans_output, opt.use_bf16_storage, alpha};
+            const GemmDense16 dense = {cmd, stream, A, B, output, M, N, K, transA, transB, trans_output, opt.use_bf16_storage, alpha};
             return dense.dispatch();
         }
 
@@ -1305,8 +1239,8 @@ namespace ncnn {
             && M >= 256 && N >= 256 && K >= 256 && workspace <= 16u * 1024u * 1024u)
         {
             if (opt.use_bf16_storage)
-                return gemm_expand_and_multiply<GemmStorage16<true>>(stream, A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
-            return gemm_expand_and_multiply<GemmStorage16<false>>(stream, A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
+                return gemm_expand_and_multiply<GemmStorage16<true>>(cmd, stream, A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
+            return gemm_expand_and_multiply<GemmStorage16<false>>(cmd, stream, A, B, output, M, N, K, transA, transB, trans_output, alpha, opt);
         }
 
         const int stride_A = A.dims == 3 ? (int)A.cstep : A.w;
@@ -1696,7 +1630,7 @@ namespace ncnn {
     }
 
     template<typename T>
-    static int gemm_launch_int8(cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+    static int gemm_launch_int8(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                                 int M, int N, int K, bool transA, bool transB, bool trans_output,
                                 int broadcast, float alpha, float beta, float B_scale, const Option& opt)
     {
@@ -1756,7 +1690,7 @@ namespace ncnn {
         if (use_blas)
         {
             cublasHandle_t handle;
-            if (gemm_cuda_handle(stream, handle) != 0)
+            if (gemm_cuda_handle(cmd, handle) != 0)
                 return -1;
 
             // cuBLAS sees the NCNN rows of B and quantized A as columns.
@@ -1830,9 +1764,9 @@ namespace ncnn {
             opt.workspace_cudaallocator = cmd.blob_allocator();
         gemm_algorithm = "w8a8";
         if (opt.use_bf16_storage)
-            return gemm_launch_int8<GemmStorage16<true>>(stream, A, B, C, output, M, N, K, transA, transB, trans_output,
+            return gemm_launch_int8<GemmStorage16<true>>(cmd, stream, A, B, C, output, M, N, K, transA, transB, trans_output,
                                                          broadcast_type_C, alpha, beta, B_scale, opt);
-        return gemm_launch_int8<GemmStorage16<false>>(stream, A, B, C, output, M, N, K, transA, transB, trans_output,
+        return gemm_launch_int8<GemmStorage16<false>>(cmd, stream, A, B, C, output, M, N, K, transA, transB, trans_output,
                                                       broadcast_type_C, alpha, beta, B_scale, opt);
     }
 #endif // NCNN_INT8

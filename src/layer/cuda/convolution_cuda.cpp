@@ -20,7 +20,6 @@ namespace ncnn {
         support_bf16_storage = true;
         pad_value = 0.f;
         int8_scale_term = 0;
-        cublas_handle = 0;
         winograd_ready = nullptr;
         winograd43_ready = nullptr;
         weight_storage = Unprepared;
@@ -43,11 +42,6 @@ namespace ncnn {
             {
                 NCNN_LOGE("  *  CUDA Convolution forward failed  cudaEventDestroy failed  %s", cudaGetErrorString(err));
             }
-        }
-        if (cublas_handle)
-        {
-            convolution_cuda_destroy_cublas_handle(cublas_handle);
-            cublas_handle = 0;
         }
     }
 
@@ -237,19 +231,6 @@ namespace ncnn {
         if (magnitude > 0.f && magnitude < 1.f / 16384.f)
             return (value < 0.f ? 0x8000u : 0u) | (unsigned short)(magnitude * 16777216.f + 0.5f);
         return float32_to_float16(value);
-    }
-
-    int Convolution_cuda::create_pipeline(const Option&)
-    {
-        if (dynamic_weight || cublas_handle)
-            return 0;
-        cublas_handle = convolution_cuda_create_cublas_handle();
-        if (!cublas_handle)
-        {
-            NCNN_LOGE("  *  CUDA Convolution forward failed  cublasCreate failed");
-            return -1;
-        }
-        return 0;
     }
 
     int Convolution_cuda::upload_model(CudaTransfer& cmd, const Option& opt)

@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1922,7 +1924,7 @@ static int sdpa_cuda_launch_int8(cudaStream_t stream, const CudaMat& query, cons
 
 static int sdpa_cuda_launch_cublas_attention(cudaStream_t stream, const CudaMat& query, const CudaMat& key, const CudaMat& value,
                                              CudaMat& output, float scale, int num_heads_per_group,
-                                             const SDPAWorkspace& workspace, void*& handle_ptr, bool bf16, const CudaMat* mask = 0)
+                                             const SDPAWorkspace& workspace, CudaCompute& cmd, bool bf16, const CudaMat* mask = 0)
 {
     const int src_seqlen = query.h;
     const int dst_seqlen = key.h;
@@ -1967,34 +1969,12 @@ static int sdpa_cuda_launch_cublas_attention(cudaStream_t stream, const CudaMat&
     if (workspace_ret != 0)
         return workspace_ret;
 
-    if (!handle_ptr)
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle, CUBLAS_PEDANTIC_MATH);
+    if (handle_ret != 0)
     {
-        cublasHandle_t created = 0;
-        cublasStatus_t status = cublasCreate(&created);
-        if (status != CUBLAS_STATUS_SUCCESS)
-        {
-            NCNN_LOGE("  *  CUDA SDPA forward failed  cublasCreate returned %d", (int)status);
-            return -1;
-        }
-        status = cublasSetPointerMode(created, CUBLAS_POINTER_MODE_HOST);
-        if (status == CUBLAS_STATUS_SUCCESS)
-            status = cublasSetMathMode(created, CUBLAS_PEDANTIC_MATH);
-        if (status != CUBLAS_STATUS_SUCCESS)
-        {
-            NCNN_LOGE("  *  CUDA SDPA forward failed  cuBLAS FP32 setup returned %d", (int)status);
-            const cublasStatus_t cleanup = cublasDestroy(created);
-            if (cleanup != CUBLAS_STATUS_SUCCESS)
-                NCNN_LOGE("  *  CUDA SDPA forward failed  cublasDestroy returned %d", (int)cleanup);
-            return -1;
-        }
-        handle_ptr = created;
-    }
-    cublasHandle_t handle = (cublasHandle_t)handle_ptr;
-    const cublasStatus_t bind_status = cublasSetStream(handle, stream);
-    if (bind_status != CUBLAS_STATUS_SUCCESS)
-    {
-        NCNN_LOGE("  *  CUDA SDPA forward failed  cublasSetStream returned %d", (int)bind_status);
-        return -1;
+        NCNN_LOGE("  *  CUDA SDPA forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
     }
 
     const float alpha = 1.f;
@@ -2120,16 +2100,6 @@ static int sdpa_cuda_launch_cublas_attention(cudaStream_t stream, const CudaMat&
         }
     }
     return 0;
-}
-
-void sdpa_cuda_destroy_cublas(void* cublas_handle)
-{
-    if (cublas_handle)
-    {
-        const cublasStatus_t status = cublasDestroy((cublasHandle_t)cublas_handle);
-        if (status != CUBLAS_STATUS_SUCCESS)
-            NCNN_LOGE("  *  CUDA SDPA teardown failed  cublasDestroy returned %d", (int)status);
-    }
 }
 
 struct SDPACacheCopy
@@ -2378,9 +2348,8 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
         if (!mask && query.h >= 96 && key.h >= 96 && query.w >= 64 && value.w >= 64
                 && (size_t)query.h * query.c * key.h >= 256u * 1024u)
         {
-            std::lock_guard<std::mutex> lock(submission_mutex);
             const int cublas_ret = sdpa_cuda_launch_cublas_attention(
-                stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, workspace, cublas_handle_cuda, opt.use_bf16_storage);
+                stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, workspace, cmd, opt.use_bf16_storage);
             if (cublas_ret == 0)
                 sdpa_algorithm = "cublas";
             if (cublas_ret != 1)
@@ -2408,9 +2377,8 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
                                : !short_prefill && query.h >= 48 && key.h >= 48;
     if (use_blas && query.w >= 64 && value.w >= 64)
     {
-        std::lock_guard<std::mutex> lock(submission_mutex);
         const int cublas_ret = sdpa_cuda_launch_cublas_attention(
-            stream, query, key, value, output_blobs[0], actual_scale, query.c / cur_key.c, workspace, cublas_handle_cuda, false, mask);
+            stream, query, key, value, output_blobs[0], actual_scale, query.c / cur_key.c, workspace, cmd, false, mask);
         if (cublas_ret == 0)
             sdpa_algorithm = mask ? "cublas_mask" : "cublas";
         if (cublas_ret != 1)

@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -588,31 +590,6 @@ static int launch_direct(const Deconvolution& layer, const CudaMat& input, const
     return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
 }
 
-void deconvolution_cuda_destroy_cublas_handle(void* handle)
-{
-    if (!handle)
-        return;
-    const cublasStatus_t status = cublasDestroy((cublasHandle_t)handle);
-    if (status != CUBLAS_STATUS_SUCCESS)
-        NCNN_LOGE("  *  CUDA Deconvolution destroy_pipeline failed  cublasDestroy returned %d", (int)status);
-}
-
-int deconvolution_cuda_create_cublas_handle(void*& dst)
-{
-    if (dst)
-        return 0;
-    cublasHandle_t handle = nullptr;
-    cublasStatus_t status = cublasCreate(&handle);
-    if (status != CUBLAS_STATUS_SUCCESS)
-    {
-        NCNN_LOGE("  *  CUDA Deconvolution upload_model failed  cuBLAS handle setup returned %d", (int)status);
-        deconvolution_cuda_destroy_cublas_handle(handle);
-        return -233;
-    }
-    dst = handle;
-    return 0;
-}
-
 static int deconvolution_cuda_prepare_output(const CudaMat& input_blob, CudaMat& output_blob,
                                             const DeconvolutionCudaShape& shape, int outch, const Option& opt)
 {
@@ -740,36 +717,32 @@ int Deconvolution_cuda::deconvolution_cuda(
 
     const float alpha = 1.f;
     const float beta = 0.f;
-    cublasStatus_t status;
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle);
+    if (handle_ret != 0)
     {
-        // Keep the stream binding and GEMM submission atomic for concurrent callers.
-        const std::lock_guard<std::mutex> lock(cublas_mutex);
-        cublasHandle_t handle = (cublasHandle_t)cublas_handle;
-        status = cublasSetStream(handle, stream);
-        if (status != CUBLAS_STATUS_SUCCESS)
-        {
-            NCNN_LOGE("  *  CUDA Deconvolution forward failed  cublasSetStream returned %d", (int)status);
-            return -233;
-        }
-        if (bytes == 2u)
-        {
-            const cudaDataType_t data_type = opt.use_bf16_storage ? CUDA_R_16BF : CUDA_R_16F;
-            // An exact widening product and FP32 accumulator preserve the overlap sum.
-            // Pedantic mode excludes reduced-precision reductions with arithmetic disabled.
-            const cublasComputeType_t compute = opt.use_fp16_arithmetic && !opt.use_bf16_storage
-                                              ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
-            status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                                  n, m, inch, &alpha, input_blob.gpu_data, data_type, (int)input_blob.cstep,
-                                  weight_blob.gpu_data, data_type, inch, &beta, columns.gpu_data, CUDA_R_32F,
-                                  n, compute, CUBLAS_GEMM_DEFAULT);
-        }
-        else
-        {
-            status = cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                                 n, m, inch, &alpha, static_cast<const float*>(input_blob.gpu_data),
-                                 (int)input_blob.cstep, static_cast<const float*>(weight_blob.gpu_data),
-                                 inch, &beta, static_cast<float*>(columns.gpu_data), n);
-        }
+        NCNN_LOGE("  *  CUDA Deconvolution forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
+    }
+    cublasStatus_t status;
+    if (bytes == 2u)
+    {
+        const cudaDataType_t data_type = opt.use_bf16_storage ? CUDA_R_16BF : CUDA_R_16F;
+        // An exact widening product and FP32 accumulator preserve the overlap sum.
+        // Pedantic mode excludes reduced-precision reductions with arithmetic disabled.
+        const cublasComputeType_t compute = opt.use_fp16_arithmetic && !opt.use_bf16_storage
+                                          ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
+        status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                              n, m, inch, &alpha, input_blob.gpu_data, data_type, (int)input_blob.cstep,
+                              weight_blob.gpu_data, data_type, inch, &beta, columns.gpu_data, CUDA_R_32F,
+                              n, compute, CUBLAS_GEMM_DEFAULT);
+    }
+    else
+    {
+        status = cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                             n, m, inch, &alpha, static_cast<const float*>(input_blob.gpu_data),
+                             (int)input_blob.cstep, static_cast<const float*>(weight_blob.gpu_data),
+                             inch, &beta, static_cast<float*>(columns.gpu_data), n);
     }
     // Some CUDA devices do not implement the requested mixed-precision GEMM.
     const bool direct = bytes == 2u && (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH);

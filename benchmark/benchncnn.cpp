@@ -64,16 +64,16 @@ static int init_cuda(int gpu_device, ncnn::Option& opt)
         return -1;
     }
 
-    cudaDeviceProp props = {};
-    status = get_cuda_device_properties(gpu_device, props);
-    if (status != cudaSuccess)
+    const CudaGpuInfo& info = get_gpu_info_cuda(gpu_device);
+    if (info.device_index() != gpu_device)
     {
-        fprintf(stderr, "failed to query CUDA device %d: %s\n", gpu_device, cudaGetErrorString(status));
+        fprintf(stderr, "failed to query CUDA device %d\n", gpu_device);
         return -1;
     }
 
-    const bool int8_storage = cuda_support_int8_storage(props);
-    const bool int8_arithmetic = cuda_support_int8_arithmetic(props);
+    opt.cuda_device_index = gpu_device;
+    const bool int8_storage = info.support_int8_storage();
+    const bool int8_arithmetic = info.support_int8_arithmetic();
 
     // Keep the floating-point benchmark in FP32. Quantized models retain INT8.
     opt.use_packing_layout = false;
@@ -85,13 +85,13 @@ static int init_cuda(int gpu_device, ncnn::Option& opt)
 
     // Report CUDA capabilities separately from the options requested for this run.
     fprintf(stderr, "[%d %s]  backend=CUDA  cc=%d.%d  sm-count=%d  async-engines=%d  concurrent-kernels=%d\n",
-            gpu_device, props.name, props.major, props.minor, props.multiProcessorCount, props.asyncEngineCount, props.concurrentKernels);
+            gpu_device, info.device_name(), info.hw_compute_capability_major(), info.hw_compute_capability_minor(), info.hw_multiprocessor_count(), info.hw_async_engine_count(), info.support_concurrent_kernels());
     fprintf(stderr, "[%d %s]  device  fp16-s/a=%d/%d  int8-s/a=%d/%d\n",
-            gpu_device, props.name, cuda_support_fp16_storage(props), cuda_support_fp16_arithmetic(props), int8_storage, int8_arithmetic);
+            gpu_device, info.device_name(), info.support_fp16_storage(), info.support_fp16_arithmetic(), int8_storage, int8_arithmetic);
     fprintf(stderr, "[%d %s]  warp=%d  max-threads/block=%d  max-threads/sm=%d  shared-mem/block=%zu KiB\n",
-            gpu_device, props.name, props.warpSize, props.maxThreadsPerBlock, props.maxThreadsPerMultiProcessor, props.sharedMemPerBlock / 1024);
+            gpu_device, info.device_name(), info.hw_warp_size(), info.hw_max_threads_per_block(), info.hw_max_threads_per_multiprocessor(), info.hw_shared_memory_per_block() / 1024);
     fprintf(stderr, "[%d %s]  options  float=FP32  fp16-p/s/u/a=%d/%d/%d/%d  int8-p/s/u/a=%d/%d/%d/%d  bf16-p/s=%d/%d\n",
-            gpu_device, props.name,
+            gpu_device, info.device_name(),
             opt.use_fp16_packed, opt.use_fp16_storage, opt.use_fp16_uniform, opt.use_fp16_arithmetic,
             opt.use_int8_packed, opt.use_int8_storage, opt.use_int8_uniform, opt.use_int8_arithmetic,
             opt.use_bf16_packed, opt.use_bf16_storage);
@@ -222,7 +222,7 @@ void show_usage()
 {
     fprintf(stderr, "Usage: benchncnn [loop count] [num threads] [powersave] [gpu device] [cooling down] [(key=value)...]\n");
 #if NCNN_CUDA
-    fprintf(stderr, "  gpu device: -1 for CPU, 0 for CUDA\n");
+    fprintf(stderr, "  gpu device: -1 for CPU, non-negative index for CUDA\n");
     fprintf(stderr, "  CUDA defaults to FP32 for floating-point models and INT8 for quantized models\n");
     fprintf(stderr, "  fp32=1 or FP32=1 (also accepts fp32 or FP32)\n");
     fprintf(stderr, "  device = capabilities, options = benchmark settings, p/s/u/a = packed/storage/uniform/arithmetic\n");
@@ -348,7 +348,7 @@ int main(int argc, char** argv)
         if (eqs == NULL)
         {
 #if NCNN_CUDA
-            if (gpu_device == 0)
+            if (gpu_device >= 0)
             {
                 if (strcmp(kv, "fp32") == 0 || strcmp(kv, "FP32") == 0)
                     continue;
@@ -375,7 +375,7 @@ int main(int argc, char** argv)
             fprintf(stderr, "invalid %s value %s (expected 1)\n", key, value);
             return -1;
         }
-        if (gpu_device == 0 && strcmp(key, "param") != 0 && strcmp(key, "shape") != 0)
+        if (gpu_device >= 0 && strcmp(key, "param") != 0 && strcmp(key, "shape") != 0)
         {
             fprintf(stderr, "unrecognized CUDA benchmark option %s=%s\n", key, value);
             return -1;
@@ -411,13 +411,6 @@ int main(int argc, char** argv)
     const bool use_cuda = gpu_device != -1;
     if (use_cuda)
     {
-        // The CUDA Mat extraction path in Net uses device 0.
-        if (gpu_device != 0)
-        {
-            fprintf(stderr, "CUDA benchmark requires gpu device 0\n");
-            return -1;
-        }
-
         g_warmup_loop_count = 10;
         use_vulkan_compute = false;
     }

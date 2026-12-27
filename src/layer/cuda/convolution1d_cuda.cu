@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <cuda_fp16.h>
 
 #include <climits>
@@ -29,33 +31,6 @@ struct Convolution1DStorage16
         bits = bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16) : __half_as_ushort(__float2half_rn(value));
     }
 };
-
-void convolution1d_cuda_destroy_cublas_handle(void* handle)
-{
-    if (!handle)
-        return;
-    const cublasStatus_t status = cublasDestroy((cublasHandle_t)handle);
-    if (status != CUBLAS_STATUS_SUCCESS)
-        NCNN_LOGE("  *  CUDA Convolution1D destroy_pipeline failed  cublasDestroy returned %d", (int)status);
-}
-
-int convolution1d_cuda_create_cublas_handle(void*& dst)
-{
-    if (dst)
-        return 0;
-    cublasHandle_t handle = nullptr;
-    cublasStatus_t status = cublasCreate(&handle);
-    if (status == CUBLAS_STATUS_SUCCESS)
-        status = cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH);
-    if (status != CUBLAS_STATUS_SUCCESS)
-    {
-        NCNN_LOGE("  *  CUDA Convolution1D upload_model failed  cuBLAS handle setup returned %d", (int)status);
-        convolution1d_cuda_destroy_cublas_handle(handle);
-        return -233;
-    }
-    dst = handle;
-    return 0;
-}
 
 static __device__ __forceinline__ float convolution1d_activation(float v, int activation_type, float param0, float param1)
 {
@@ -468,43 +443,32 @@ int Convolution1D_cuda::convolution1d_typed(
         return -1;
     }
 
-    if (!cublas_handle)
-    {
-        NCNN_LOGE("  *  CUDA Convolution1D forward failed  cuBLAS handle unavailable");
-        return -233;
-    }
-
     const float alpha = 1.f;
     const float beta = 0.f;
     float* product = product_rows ? static_cast<float*>(workspace_blob.gpu_data) + (size_t)K * outw
                                   : static_cast<float*>(output_blob.gpu_data);
-    cublasStatus_t status;
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle, CUBLAS_PEDANTIC_MATH);
+    if (handle_ret != 0)
     {
-        // Keep the stream binding and GEMM submission atomic for concurrent callers.
-        const std::lock_guard<std::mutex> lock(cublas_mutex);
-        cublasHandle_t handle = (cublasHandle_t)cublas_handle;
-        status = cublasSetStream(handle, stream);
-        if (status != CUBLAS_STATUS_SUCCESS)
-        {
-            NCNN_LOGE("  *  CUDA Convolution1D forward failed  cublasSetStream returned %d", (int)status);
-            return -233;
-        }
-        status = cublasSgemm(
-            handle,
-            CUBLAS_OP_N,
-            CUBLAS_OP_N,
-            outw,
-            output_channels,
-            K,
-            &alpha,
-            static_cast<const float*>(workspace_blob.gpu_data),
-            outw,
-            static_cast<const float*>(weight_blob.gpu_data),
-            weight_ld,
-            &beta,
-            product,
-            outw);
+        NCNN_LOGE("  *  CUDA Convolution1D forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
     }
+    const cublasStatus_t status = cublasSgemm(
+        handle,
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        outw,
+        output_channels,
+        K,
+        &alpha,
+        static_cast<const float*>(workspace_blob.gpu_data),
+        outw,
+        static_cast<const float*>(weight_blob.gpu_data),
+        weight_ld,
+        &beta,
+        product,
+        outw);
     if (status != CUBLAS_STATUS_SUCCESS)
     {
         NCNN_LOGE("  *  CUDA Convolution1D forward failed  cuBLAS SGEMM status %d", (int)status);

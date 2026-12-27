@@ -8,8 +8,6 @@
 
 #if NCNN_CUDA
 
-#include <mutex>
-
 namespace ncnn {
 
     inline int deconvolution_cuda_error(int code, const char* reason)
@@ -18,14 +16,10 @@ namespace ncnn {
         return code;
     }
 
-    int deconvolution_cuda_create_cublas_handle(void*& dst);
-    void deconvolution_cuda_destroy_cublas_handle(void* handle);
-
     class Deconvolution_cuda : public Deconvolution
     {
     public:
         Deconvolution_cuda();
-        ~Deconvolution_cuda() override;
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
@@ -53,8 +47,6 @@ namespace ncnn {
         Storage weight_storage;
         CudaMat weight_blob;
         CudaMat bias_blob;
-        mutable std::mutex cublas_mutex;
-        void* cublas_handle;
     };
 
 } // namespace ncnn

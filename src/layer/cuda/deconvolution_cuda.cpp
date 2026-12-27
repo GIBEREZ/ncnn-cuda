@@ -17,17 +17,7 @@ namespace ncnn {
         support_fp16_storage = true;
         support_bf16_storage = true;
         support_packing = false;
-        cublas_handle = 0;
         weight_storage = Unprepared;
-    }
-
-    Deconvolution_cuda::~Deconvolution_cuda()
-    {
-        if (cublas_handle)
-        {
-            deconvolution_cuda_destroy_cublas_handle(cublas_handle);
-            cublas_handle = 0;
-        }
     }
 
     int Deconvolution_cuda::load_param(const ParamDict& pd)
@@ -166,17 +156,13 @@ namespace ncnn {
         if (weight_storage != Unprepared && weight_storage != storage && (weight_data.elemsize == 2u || bias_data.elemsize == 2u))
             return deconvolution_cuda_error(-1, "reload the model to change its weight storage");
 
-        int ret = deconvolution_cuda_create_cublas_handle(cublas_handle);
-        if (ret != 0)
-            return ret;
-
         // Already transposed and explicitly converted by upload_model_data.
         Option opt_upload = opt;
         opt_upload.use_fp16_storage = false;
         opt_upload.use_bf16_storage = false;
         CudaMat weights;
         CudaMat bias;
-        ret = upload_model_data(weight_data, weights, kernel_w * kernel_h, num_output, storage != WeightFP32, storage == WeightBF16, cmd, opt_upload);
+        int ret = upload_model_data(weight_data, weights, kernel_w * kernel_h, num_output, storage != WeightFP32, storage == WeightBF16, cmd, opt_upload);
         if (ret == 0 && bias_term)
             ret = upload_model_data(bias_data, bias, 1, num_output, storage != WeightFP32, storage == WeightBF16, cmd, opt_upload);
         if (ret != 0)
@@ -202,8 +188,6 @@ namespace ncnn {
         const bool low_precision = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
         if (input_blob.empty() || (!low_precision && input_blob.elemsize != sizeof(float)))
             return deconvolution_cuda_error(-100, "empty input or unsupported storage");
-        if (!cublas_handle)
-            return deconvolution_cuda_error(-100, "cuBLAS handle unavailable");
 
         const int inch = input_blob.dims == 3 ? input_blob.c : 1;
         if (input_blob.dims != 2 && input_blob.dims != 3)

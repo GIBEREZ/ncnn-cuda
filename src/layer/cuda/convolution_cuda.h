@@ -10,9 +10,6 @@
 
 namespace ncnn {
 
-    void* convolution_cuda_create_cublas_handle();
-    void convolution_cuda_destroy_cublas_handle(void* handle);
-
     class Convolution_cuda : public Layer
     {
     public:
@@ -20,7 +17,6 @@ namespace ncnn {
         ~Convolution_cuda() override;
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
-        int create_pipeline(const Option& opt) override;
         using Layer::upload_model;
         int upload_model(CudaTransfer& cmd, const Option& opt) override;
 
@@ -67,8 +63,7 @@ namespace ncnn {
         mutable CudaMat winograd43_weight_blob;
         mutable cudaEvent_t winograd_ready;
         mutable cudaEvent_t winograd43_ready;
-        void* cublas_handle;
-        mutable Mutex forward_mutex;
+        mutable Mutex winograd_mutex;
 
     private:
         enum Storage { Unprepared, WeightFP32, WeightFP16, WeightBF16, WeightINT8 };

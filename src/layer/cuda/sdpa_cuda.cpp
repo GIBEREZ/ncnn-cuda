@@ -14,12 +14,6 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
-        cublas_handle_cuda = 0;
-    }
-
-    SDPA_cuda::~SDPA_cuda()
-    {
-        sdpa_cuda_destroy_cublas(cublas_handle_cuda);
     }
 
     int SDPA_cuda::load_param(const ParamDict& pd)

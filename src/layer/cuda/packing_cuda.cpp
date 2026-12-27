@@ -65,7 +65,7 @@ namespace ncnn {
         return plane <= capacity && (m.c == 1 || m.cstep <= (capacity - plane) / (m.c - 1));
     }
 
-    int Packing_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, const Option& opt) const
+    int Packing_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         // CudaMat stores the packed byte size. Auto mode distinguishes FP32 pack1/4
         // (4/16 bytes) from FP16 and BF16 pack1/4 (2/8 bytes).
@@ -147,7 +147,7 @@ namespace ncnn {
                 }
             }
 
-            const int ret = packing_cuda(input_blob, output, in_elempack, out_elempack, type_from, type_to);
+            const int ret = packing_cuda(input_blob, output, in_elempack, out_elempack, type_from, type_to, cmd, opt);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Packing forward failed  packing_cuda returned %d", ret);

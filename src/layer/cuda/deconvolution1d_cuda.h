@@ -8,12 +8,7 @@
 
 #if NCNN_CUDA
 
-#include <mutex>
-
 namespace ncnn {
-
-    int deconvolution1d_cuda_create_cublas_handle(void*& dst);
-    void deconvolution1d_cuda_destroy_cublas_handle(void* handle);
 
     int deconvolution1d_cuda(
         const CudaMat& input_blob,
@@ -32,15 +27,12 @@ namespace ncnn {
         float activation_param0,
         float activation_param1,
         bool dynamic_weight,
-        void* cublas_handle,
-        std::mutex& cublas_mutex,
         CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
 
     class Deconvolution1D_cuda : public Deconvolution1D
     {
     public:
         Deconvolution1D_cuda();
-        ~Deconvolution1D_cuda() override;
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
@@ -55,8 +47,6 @@ namespace ncnn {
     private:
         CudaMat weight_blob;
         CudaMat bias_blob;
-        mutable std::mutex cublas_mutex;
-        void* cublas_handle;
     };
 
 } // namespace ncnn

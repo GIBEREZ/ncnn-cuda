@@ -229,7 +229,7 @@ __global__ void packing_generic_kernel(const T* __restrict__ bottom,
 }
 
 template<typename T, typename Vec4>
-static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack)
+static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, cudaStream_t stream)
 {
     const int dims = input_blob.dims;
     const int w = input_blob.w;
@@ -258,13 +258,13 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
 
         const int blocks_per_grid = (total - 1) / threads_per_block + 1;
         if (dims == 1)
-            packing_pack1to4_kernel<1, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack1to4_kernel<1, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
         if (dims == 2)
-            packing_pack1to4_kernel<2, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack1to4_kernel<2, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
         if (dims == 3)
-            packing_pack1to4_kernel<3, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack1to4_kernel<3, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
         if (dims == 4)
-            packing_pack1to4_kernel<4, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack1to4_kernel<4, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
     }
     // The start of a borrowed pack4 view and the pack1 channel stride
     // must both permit the vector accesses used by the unpack kernel.
@@ -281,13 +281,13 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
 
         const int blocks_per_grid = (total - 1) / threads_per_block + 1;
         if (dims == 1)
-            packing_pack4to1_kernel<1, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w, input_blob.cstep, output_blob.cstep, total);
+            packing_pack4to1_kernel<1, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w, input_blob.cstep, output_blob.cstep, total);
         if (dims == 2)
-            packing_pack4to1_kernel<2, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h, input_blob.cstep, output_blob.cstep, total);
+            packing_pack4to1_kernel<2, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h, input_blob.cstep, output_blob.cstep, total);
         if (dims == 3)
-            packing_pack4to1_kernel<3, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack4to1_kernel<3, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
         if (dims == 4)
-            packing_pack4to1_kernel<4, Vec4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
+            packing_pack4to1_kernel<4, Vec4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, w * h * d, input_blob.cstep, output_blob.cstep, total);
     }
     else
     {
@@ -307,7 +307,7 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
                 const size_t stride4 = dims == 2 ? spatial : pack4.cstep;
                 const size_t stride8 = dims == 2 ? spatial : pack8.cstep;
                 const dim3 blocks_per_grid((spatial * 2 - 1) / threads_per_block + 1, extent4 / 2);
-                packing_repack4_kernel<<<blocks_per_grid, threads_per_block>>>(
+                packing_repack4_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                     reinterpret_cast<const Vec4*>(bottom), reinterpret_cast<Vec4*>(top),
                     spatial, stride4, stride8, to_pack8);
                 return packing_check_launch();
@@ -325,13 +325,13 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
         const dim3 blocks_per_grid((unsigned int)((total_scalars + threads_per_block - 1) / threads_per_block), 1, 1);
 
         if (dims == 1)
-            packing_generic_kernel<1><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
+            packing_generic_kernel<1><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 2)
-            packing_generic_kernel<2><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
+            packing_generic_kernel<2><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 3)
-            packing_generic_kernel<3><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
+            packing_generic_kernel<3><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
         if (dims == 4)
-            packing_generic_kernel<4><<<blocks_per_grid, threads_per_block>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
+            packing_generic_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, w, h, d, channels, in_elempack, out_elempack, input_blob.cstep, output_blob.cstep, total_scalars);
     }
 
     return packing_check_launch();
@@ -399,7 +399,7 @@ __global__ void packing_cast_kernel(const void* input, void* output, size_t coun
 }
 
 template<int from, int to>
-static int launch_packing_cast(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack)
+static int launch_packing_cast(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, cudaStream_t stream)
 {
     const int dims = input_blob.dims;
     const int spatial = dims == 1 ? 1 : dims == 2 ? input_blob.w : input_blob.w * input_blob.h * input_blob.d;
@@ -408,25 +408,33 @@ static int launch_packing_cast(const CudaMat& input_blob, CudaMat& output_blob, 
     const size_t count = (size_t)input_blob.w * input_blob.h * input_blob.d * input_blob.c * in_elempack;
     const int threads_per_block = 256;
     const int blocks_per_grid = (int)((count + threads_per_block - 1) / threads_per_block);
-    packing_cast_kernel<from, to><<<blocks_per_grid, threads_per_block>>>(
+    packing_cast_kernel<from, to><<<blocks_per_grid, threads_per_block, 0, stream>>>(
         input_blob.gpu_data, output_blob.gpu_data, count, spatial, in_elempack, out_elempack, in_stride, out_stride);
     return packing_check_launch();
 }
 
-int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, int type_from, int type_to)
+int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempack, int out_elempack, int type_from, int type_to, CudaCompute& cmd, const Option& opt)
 {
+    cudaStream_t stream = nullptr;
+    const int ret = cmd.get_stream(stream);
+    if (ret != 0)
+    {
+        NCNN_LOGE("  *  CUDA Packing forward failed  get_stream returned %d", ret);
+        return ret;
+    }
+
     if (type_from == 1 && type_to == 5)
-        return launch_packing_cast<1, 5>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<1, 5>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from == 5 && type_to == 1)
-        return launch_packing_cast<5, 1>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<5, 1>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from == 1 && type_to == 2)
-        return launch_packing_cast<1, 2>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<1, 2>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from == 2 && type_to == 1)
-        return launch_packing_cast<2, 1>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<2, 1>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from == 2 && type_to == 5)
-        return launch_packing_cast<2, 5>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<2, 5>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from == 5 && type_to == 2)
-        return launch_packing_cast<5, 2>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing_cast<5, 2>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (type_from != type_to)
     {
         NCNN_LOGE("  *  CUDA Packing forward failed  unsupported conversion %d to %d", type_from, type_to);
@@ -434,9 +442,9 @@ int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempac
     }
 
     if (input_blob.elemsize == (size_t)in_elempack * 2u)
-        return launch_packing<unsigned short, ushort4>(input_blob, output_blob, in_elempack, out_elempack);
+        return launch_packing<unsigned short, ushort4>(input_blob, output_blob, in_elempack, out_elempack, stream);
 
-    return launch_packing<float, float4>(input_blob, output_blob, in_elempack, out_elempack);
+    return launch_packing<float, float4>(input_blob, output_blob, in_elempack, out_elempack, stream);
 }
 
 } // namespace ncnn

@@ -8,12 +8,7 @@
 
 #if NCNN_CUDA
 
-#include <mutex>
-
 namespace ncnn {
-
-    void* convolution3d_cuda_create_cublas_handle();
-    void convolution3d_cuda_destroy_cublas_handle(void* handle);
 
     int convolution3d_cuda_pack_weights(const Mat& weights, Mat& packed, bool bf16);
 
@@ -21,7 +16,6 @@ namespace ncnn {
         const CudaMat& input_blob,
         const CudaMat& weight_blob,
         const CudaMat& bias_blob,
-        void* cublas_handle,
         int num_output,
         int kernel_w,
         int kernel_h,
@@ -45,6 +39,7 @@ namespace ncnn {
         CudaMat& output_blob,
         CudaMat& weight_winograd_blob,
         cudaEvent_t& weight_ready,
+        Mutex& winograd_mutex,
         CudaCompute& cmd,
         const Option& opt);
 
@@ -56,7 +51,6 @@ namespace ncnn {
 
         int load_param(const ParamDict& pd) override;
         int load_model(const ModelBin& mb) override;
-        int create_pipeline(const Option& opt) override;
         using Convolution3D::upload_model;
         int upload_model(CudaTransfer& cmd, const Option& opt) override;
 
@@ -80,8 +74,7 @@ namespace ncnn {
         CudaMat bias_blob;
         mutable CudaMat weight_winograd_blob;
         mutable cudaEvent_t weight_ready;
-        mutable std::mutex submission_mutex;
-        void* cublas_handle;
+        mutable Mutex winograd_mutex;
     };
 
 } // namespace ncnn

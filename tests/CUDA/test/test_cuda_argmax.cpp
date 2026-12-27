@@ -13,6 +13,10 @@ extern const char layer[] = "ArgMax";
 static int test_cuda_argmax(int size, int topk, int values)
 {
     ncnn::Mat a(size);
+    // CPU ArgMax scans Mat::total(). The async upload copies only valid elements.
+    // Keep the padding below every valid input so it cannot win a tie.
+    for (size_t i = size; i < a.total(); i++)
+        ((float*)a.data)[i] = -1.f;
     for (int i = 0; i < size; ++i)
         a[i] = float((i * 37 + 11) % size);
 

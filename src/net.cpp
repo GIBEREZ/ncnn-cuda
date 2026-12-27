@@ -19,6 +19,7 @@
 #include "gpu.h"
 #include <algorithm>
 #include <memory>
+#include <utility>
 #endif
 
 #if NCNN_BENCHMARK
@@ -48,7 +49,6 @@ public:
     int forward_layer(int layer_index, std::vector<Mat>& blob_mats, const Option& opt) const;
 
 #if NCNN_CUDA
-    int prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& cmd, const Option& opt) const;
     int forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const;
 #endif
 
@@ -68,6 +68,13 @@ public:
 #if NCNN_VULKAN
     int do_forward_layer(const Layer* layer, std::vector<VkMat>& blob_mats_gpu, VkCompute& cmd, const Option& opt) const;
 #endif // NCNN_VULKAN
+
+#if NCNN_CUDA
+    int run_cuda_batch(CudaBatchCache& cache, const std::vector<int>& group, int result, std::vector<Mat>& host, std::vector<CudaMat>& device, CudaCompute& cmd, const Option& opt) const;
+    int forward_cuda_batches(int layer_index, int result, std::vector<Mat>& host, std::vector<CudaMat>& device, CudaCompute& cmd, const Option& opt) const;
+    int prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& cmd, const Option& opt) const;
+    int extract_cuda(ExtractorPrivate* d, int blob_index, CudaMat* feat, CudaCompute& cmd) const;
+#endif // NCNN_CUDA
 
     int find_overwrite_builtin_layer_index(int typeindex) const;
     // release layers, blobs and graph indexes before pipeline creation or after pipeline destruction
@@ -106,6 +113,7 @@ public:
 #if NCNN_CUDA
     const CudaDevice* cudadev;
     std::vector<const CudaDevice*> cuda_extra_devices;
+    std::shared_ptr<CudaBatchCache> cuda_batches;
 #endif
 
 #if NCNN_VULKAN
@@ -268,6 +276,7 @@ int NetPrivate::prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& c
         return 0;
     }
 
+    // 分配器匹配时免去复制，实际访问的流依赖由前向提交或缓存提取处理。
     if (blob.allocator == opt.blob_cudaallocator || (blob.allocator && blob.allocator == opt.kvcache_cudaallocator))
         return 0;
 
@@ -287,6 +296,15 @@ int NetPrivate::prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& c
 
     blob = local;
     return 0;
+}
+
+static Option cuda_upload_option(const Option& opt, const Layer* layer)
+{
+    // 显式 Cast 自行转换输入，其他层只上传其支持的存储精度
+    Option opt_upload = layer->featmask ? get_masked_option(opt, layer) : opt;
+    opt_upload.use_bf16_storage = opt_upload.use_bf16_storage && layer->support_bf16_storage && layer->typeindex != LayerType::Cast;
+    opt_upload.use_fp16_storage = opt_upload.use_fp16_storage && !opt.use_bf16_storage && layer->support_fp16_storage && layer->typeindex != LayerType::Cast;
+    return opt_upload;
 }
 
 int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std::vector<CudaMat>& blob_mats_cuda, CudaCompute& cmd, const Option& opt) const
@@ -315,26 +333,46 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std:
 
     if (layer->support_cuda)
     {
-        // 显式 Cast 自行转换输入，其他层只上传其支持的存储精度
-        Option opt_upload = layer->featmask ? get_masked_option(opt, layer) : opt;
-        opt_upload.use_bf16_storage = opt_upload.use_bf16_storage && layer->support_bf16_storage && layer->typeindex != LayerType::Cast;
-        opt_upload.use_fp16_storage = opt_upload.use_fp16_storage && !opt.use_bf16_storage && layer->support_fp16_storage && layer->typeindex != LayerType::Cast;
+        const Option opt_upload = cuda_upload_option(opt, layer);
 
+        bool shared_input = false;
         for (int bottom_blob_index : layer->bottoms)
         {
             int ret = prepare_cuda_blob(blob_mats[bottom_blob_index], blob_mats_cuda[bottom_blob_index], cmd, opt_upload);
             if (ret != 0)
                 return ret;
 
+            // 其他线程可能正通过另一条命令借用本流的输入。共享时要等到归还
+            // 事件已入队再提交本层，独占的流内中间结果则可以直接使用。
+            const CudaMat& input = blob_mats_cuda[bottom_blob_index];
+            if (input.refcount && NCNN_XADD(input.refcount, 0) > 1)
+                shared_input = true;
             if (opt.lightmode)
                 blob_mats[bottom_blob_index].release();
         }
 
+        const auto forward = [&]() {
+            if (layer->featmask)
+                return do_forward_layer(layer, blob_mats_cuda, cmd, get_masked_option(opt, layer));
+            return do_forward_layer(layer, blob_mats_cuda, cmd, opt);
+        };
+
         int ret;
-        if (layer->featmask)
-            ret = do_forward_layer(layer, blob_mats_cuda, cmd, get_masked_option(opt, layer));
+        CudaAllocator* stream_allocator = cmd.blob_allocator();
+        if (!shared_input && opt.blob_cudaallocator == stream_allocator && opt.workspace_cudaallocator == stream_allocator && !opt.kvcache_cudaallocator)
+        {
+            ret = forward();
+        }
         else
-            ret = do_forward_layer(layer, blob_mats_cuda, cmd, opt);
+        {
+            // 在原地判断及 lightmode 释放之前登记所有输入，覆盖 KV 原地追加和扩容。
+            std::vector<const CudaMat*> inputs;
+            inputs.reserve(layer->bottoms.size());
+            for (int index : layer->bottoms)
+                inputs.push_back(&blob_mats_cuda[index]);
+
+            ret = cmd.submit(inputs.data(), inputs.size(), [&](cudaStream_t) { return forward(); });
+        }
         if (ret != 0)
             return ret;
 
@@ -408,6 +446,515 @@ int NetPrivate::forward_layer(int layer_index, std::vector<Mat>& blob_mats, std:
 
     for (int top_blob_index : layer->tops)
         blob_mats_cuda[top_blob_index].release();
+    return 0;
+}
+
+// 图只绑定本流的私有地址。缓存键不包含调用者的输入指针，每帧在图外填充输入。
+// 只记录可重放的一段 CUDA 层，CPU 层、动态读回和用户层按原有路径执行。
+class CudaBatchPlan
+{
+public:
+    struct Input
+    {
+        int index;
+        const Layer* consumer;
+        bool device;
+        int dims, w, h, d, c;
+        size_t elemsize, cstep;
+
+        bool operator==(const Input& other) const
+        {
+            return index == other.index && consumer == other.consumer && device == other.device
+                   && dims == other.dims && w == other.w && h == other.h && d == other.d && c == other.c
+                   && elemsize == other.elemsize && cstep == other.cstep;
+        }
+    };
+
+    bool matches(const std::vector<int>& group, const std::vector<Input>& sources, const Option& current) const
+    {
+        if (opt.blob_cudaallocator != current.blob_cudaallocator || order != group || layout != sources)
+            return false;
+        if (opt.lightmode != current.lightmode || opt.use_packing_layout != current.use_packing_layout
+            || opt.use_fp16_storage != current.use_fp16_storage || opt.use_fp16_arithmetic != current.use_fp16_arithmetic
+            || opt.use_fp16_packed != current.use_fp16_packed || opt.use_bf16_storage != current.use_bf16_storage
+            || opt.use_bf16_packed != current.use_bf16_packed || opt.use_tf32_arithmetic != current.use_tf32_arithmetic
+            || opt.use_int8_inference != current.use_int8_inference || opt.use_int8_storage != current.use_int8_storage
+            || opt.use_int8_arithmetic != current.use_int8_arithmetic || opt.use_int8_packed != current.use_int8_packed
+            || opt.use_cooperative_matrix != current.use_cooperative_matrix || opt.use_sgemm_convolution != current.use_sgemm_convolution
+            || opt.use_winograd_convolution != current.use_winograd_convolution || opt.use_winograd23_convolution != current.use_winograd23_convolution
+            || opt.use_winograd43_convolution != current.use_winograd43_convolution || opt.use_winograd63_convolution != current.use_winograd63_convolution
+            || opt.kvcache_max_seqlen_hint != current.kvcache_max_seqlen_hint)
+            return false;
+
+        return true;
+    }
+
+    bool available() const
+    {
+        // 已返回的输出和 Extractor 中间缓存仍由调用者持有时，不能覆盖这块工作区。
+        for (const auto& ref : owned)
+            if (NCNN_XADD(ref.first, 0) != ref.second)
+                return false;
+        return true;
+    }
+
+    int stage(const std::vector<Mat>& host, const std::vector<CudaMat>& device, CudaCompute& cmd, const Option& current)
+    {
+        for (size_t i = 0; i < layout.size(); i++)
+        {
+            const Input& src = layout[i];
+            CudaMat& dst = inputs[i];
+            if (src.device)
+            {
+                if (dst.empty())
+                {
+                    // 试录只使用布局和稳定地址。元数据操作无需为试录复制设备数据。
+                    dst.create_like(device[src.index], current.blob_cudaallocator);
+                    if (dst.empty())
+                        return -100;
+                }
+                continue;
+            }
+
+            const Option upload = cuda_upload_option(current, src.consumer);
+            if (dst.empty())
+            {
+                cmd.record_upload(host[src.index], dst, upload);
+                if (dst.empty())
+                    return -100;
+            }
+            else
+            {
+                const int ret = cmd.record_upload_into(host[src.index], dst, upload);
+                if (ret != 0)
+                    return ret;
+            }
+        }
+        return 0;
+    }
+
+    int record(const NetPrivate& net, CudaCompute& cmd, size_t limit)
+    {
+        // cuBLAS 句柄按流和数学模式复用。只有首次遇到相应层时才在 capture 外准备。
+        bool standard = false;
+        bool pedantic = false;
+        bool gemm = false;
+        bool inplace_chain = opt.lightmode && inputs.size() == 1;
+        for (int index : order)
+        {
+            const Layer* layer = net.layers[index];
+            const int type = layer->typeindex;
+            inplace_chain = inplace_chain && layer->one_blob_only && layer->support_inplace;
+            standard |= type == LayerType::Convolution || type == LayerType::Convolution3D || type == LayerType::Deconvolution;
+            pedantic |= type == LayerType::Convolution1D || type == LayerType::Deconvolution1D || type == LayerType::SDPA || type == LayerType::MultiHeadAttention;
+            gemm |= type == LayerType::Gemm || type == LayerType::MatMul;
+        }
+        const int prepare_ret = cmd.prepare_cublas(standard, pedantic, gemm);
+        if (prepare_ret != 0)
+            return prepare_ret;
+
+        size_t input_bytes = 0;
+        for (const CudaMat& input : inputs)
+        {
+            if (input.alloc_bytes >= limit - input_bytes)
+                return CudaCompute::BatchDirect;
+            input_bytes += input.alloc_bytes;
+        }
+        const size_t available = (limit - input_bytes) & ~(size_t)255;
+        if (!available)
+            return CudaCompute::BatchDirect;
+        const size_t blas = standard || pedantic || gemm ? (net.cudadev->info.hw_compute_capability_major() >= 9 ? 32u : 4u) << 20 : 0;
+        const size_t factor = std::min<size_t>(opt.lightmode ? 12 : 24, order.size() + 1);
+        // 单输入原地链通常只读写私有输入，不按输入大小预留工作区。
+        // CUB 等实现若需要临时显存，会在试录时报告容量并触发重录。
+        size_t capacity = inplace_chain && !blas ? 0 : std::min(available, alignSize(std::max<size_t>(1, input_bytes * factor + blas), 65536));
+        std::vector<CudaMat> active(net.blobs.size());
+        for (int attempt = 0; attempt < 16; attempt++)
+        {
+            const int ret = cmd.record_batch(batch, inputs, capacity, [&](cudaStream_t) -> int {
+                for (size_t i = 0; i < inputs.size(); i++)
+                    active[layout[i].index] = inputs[i];
+                for (int index : order)
+                {
+                    const Layer* layer = net.layers[index];
+                    const int result = net.do_forward_layer(layer, active, cmd, layer->featmask ? get_masked_option(opt, layer) : opt);
+                    if (result != 0)
+                        return result;
+                }
+                return 0;
+            });
+            if (ret == CudaCompute::BatchRetry)
+            {
+                // 放弃试录的所有视图后再扩容。一次性权重初始化也会请求重录。
+                for (CudaMat& m : active)
+                    m.release();
+                if (batch.required > available)
+                    return CudaCompute::BatchDirect;
+                if (batch.required > capacity)
+                    capacity = std::min(available, std::max(capacity * 2, alignSize(batch.required, 65536)));
+                else if (batch.required)
+                    capacity = std::min(available, alignSize(batch.required, 65536));
+                continue;
+            }
+            if (ret != 0)
+                return ret;
+
+            bytes = input_bytes + capacity;
+            for (size_t i = 0; i < active.size(); i++)
+                if (!active[i].empty())
+                    live.emplace_back((int)i, std::move(active[i]));
+            active.clear();
+            // 多个输出可以共享同一个 refcount（例如 Split），在所有视图就位后计数。
+            for (const auto& entry : live)
+            {
+                int* refs = entry.second.refcount;
+                if (!refs)
+                    return CudaCompute::BatchDirect;
+                owned.emplace_back(refs, NCNN_XADD(refs, 0));
+            }
+            return 0;
+        }
+        return CudaCompute::BatchDirect;
+    }
+
+    int launch(std::vector<Mat>& host, std::vector<CudaMat>& device, CudaCompute& cmd, int snapshot)
+    {
+        for (size_t i = 0; i < layout.size(); i++)
+        {
+            if (!layout[i].device)
+                continue;
+            const int ret = cmd.record_clone_into(device[layout[i].index], inputs[i], opt);
+            if (ret != 0)
+                return ret;
+        }
+        const int ret = cmd.replay_batch(batch);
+        if (ret != 0)
+            return ret;
+
+        for (const auto& entry : live)
+        {
+            // 保留同流外部输入的浅拷贝语义，图中的输入地址只供本图使用。
+            const CudaMat& dst = entry.second;
+            const CudaMat* value = &dst;
+            for (size_t i = 0; i < layout.size(); i++)
+            {
+                if (layout[i].device && !batch.modified[i] && dst.refcount == inputs[i].refcount)
+                {
+                    const CudaMat& src = device[layout[i].index];
+                    if (src.allocator == opt.blob_cudaallocator && src.dims == dst.dims && src.w == dst.w && src.h == dst.h
+                        && src.d == dst.d && src.c == dst.c && src.cstep == dst.cstep)
+                        value = &src;
+                    break;
+                }
+            }
+            device[entry.first] = *value;
+        }
+        // 同形状的旧输出仍在使用时，让后续结果只保留自身大小的显存。
+        // 首帧、普通回读和没有输出积压的热路径均直接返回视图。
+        if (snapshot >= 0 && !device[snapshot].empty())
+        {
+            CudaMat& output = device[snapshot];
+            // 保留 KV 等预留行容量，普通紧凑输出才适用单独复制。
+            bool unique = output.cstep == alignSize((size_t)output.w * output.h * output.d * output.elemsize, 16) / output.elemsize;
+            for (const auto& entry : live)
+            {
+                if (entry.first != snapshot && entry.second.refcount == output.refcount)
+                    unique = false;
+            }
+            for (size_t i = 0; i < inputs.size(); i++)
+                if (!batch.modified[i] && inputs[i].refcount == output.refcount)
+                    unique = false;
+
+            if (unique)
+            {
+                CudaMat compact;
+                cmd.record_clone(output, compact, opt);
+                if (compact.empty())
+                    return -100;
+                output = std::move(compact);
+            }
+        }
+        if (opt.lightmode)
+        {
+            for (const Input& src : layout)
+            {
+                host[src.index].release();
+                device[src.index].release();
+            }
+        }
+        return 0;
+    }
+
+    Option opt;
+    std::vector<int> order;
+    std::vector<Input> layout;
+    std::vector<CudaMat> inputs;
+    std::vector<std::pair<int, CudaMat> > live;
+    std::vector<std::pair<int*, int> > owned;
+    size_t bytes = 0;
+    bool metadata_only = false;
+    CudaCompute::Batch batch;
+};
+
+// 池流按模型共用缓存。外部流的缓存随借用命令销毁，只弱引用原模型。
+class CudaBatchCache
+{
+public:
+    Mutex lock;
+    std::vector<std::shared_ptr<CudaBatchPlan> > plans;
+    size_t bytes = 0;
+    std::weak_ptr<CudaBatchCache> owner;
+};
+
+int NetPrivate::run_cuda_batch(CudaBatchCache& cache, const std::vector<int>& group, int result, std::vector<Mat>& host, std::vector<CudaMat>& device, CudaCompute& cmd, const Option& opt) const
+{
+    // 纯共享层不会产生设备节点，也不能改变调用方输入的别名关系。
+    if (std::all_of(group.begin(), group.end(), [&](int index) {
+            const int type = layers[index]->typeindex;
+            return type == LayerType::Noop || type == LayerType::Split;
+        }))
+        return CudaCompute::BatchDirect;
+
+    std::vector<unsigned char> bound(device.size());
+    std::vector<CudaBatchPlan::Input> sources;
+    for (int index : group)
+    {
+        const Layer* layer = layers[index];
+        const bool kv = (layer->typeindex == LayerType::SDPA || layer->typeindex == LayerType::MultiHeadAttention) && layer->tops.size() == 3;
+        for (size_t j = 0; j < layer->bottoms.size(); j++)
+        {
+            const int i = layer->bottoms[j];
+            if (bound[i])
+                continue;
+            bound[i] = 1;
+            const CudaMat& gpu = device[i];
+            const Mat& cpu = host[i];
+            if (kv && j + 2 >= layer->bottoms.size() && !gpu.dims && !cpu.dims)
+                continue; // prefill 的两个空历史输入不绑定地址
+            if (gpu.dims)
+            {
+                const CudaDevice* owner = gpu.allocator ? gpu.allocator->cudadev : nullptr;
+                if (owner && owner->info.device_index() != opt.cuda_device_index)
+                    return CudaCompute::BatchDirect;
+                sources.push_back({i, layer, true, gpu.dims, gpu.w, gpu.h, gpu.d, gpu.c, gpu.elemsize, gpu.cstep});
+            }
+            else if (cpu.dims && cpu.n == 1 && cpu.elempack == 1)
+            {
+                sources.push_back({i, layer, false, cpu.dims, cpu.w, cpu.h, cpu.d, cpu.c, cpu.elemsize, cpu.cstep});
+            }
+            else
+                return CudaCompute::BatchDirect;
+        }
+        for (int i : layer->tops)
+        {
+            if (host[i].dims || device[i].dims)
+                return CudaCompute::BatchDirect;
+            bound[i] = 1;
+        }
+    }
+    // MemoryData 可以只依赖模型权重。此时工作区本身是图的第一个绑定。
+    // 每条池流同时只由一条命令提交。锁只保护索引，不串行化不同流的录制和执行。
+    std::shared_ptr<CudaBatchPlan> plan;
+    bool retained = false;
+    {
+        MutexLockGuard guard(cache.lock);
+        size_t selected = cache.plans.size();
+        for (size_t i = cache.plans.size(); i != 0; i--)
+        {
+            const auto& candidate = cache.plans[i - 1];
+            if (!candidate->matches(group, sources, opt))
+                continue;
+            if (!candidate->available())
+                retained = true;
+            else if (!plan)
+            {
+                selected = i - 1;
+                plan = candidate;
+            }
+        }
+        if (selected < cache.plans.size())
+            std::rotate(cache.plans.begin() + selected, cache.plans.begin() + selected + 1, cache.plans.end());
+    }
+    const int snapshot = retained ? result : -1;
+    if (plan)
+    {
+        if (plan->metadata_only)
+            return CudaCompute::BatchDirect;
+        const int ret = plan->stage(host, device, cmd, opt);
+        if (ret != 0)
+            return ret;
+        return plan->launch(host, device, cmd, snapshot);
+    }
+
+    const size_t limit = std::min<size_t>(cudadev->info.hw_total_global_memory() / 16, 512u << 20);
+    size_t reserved = 0;
+    for (const auto& source : sources)
+    {
+        if (!source.device)
+            continue;
+        const size_t size = device[source.index].alloc_bytes;
+        if (size >= limit - reserved)
+            return CudaCompute::BatchDirect;
+        reserved += size;
+    }
+    plan = std::make_shared<CudaBatchPlan>();
+    plan->opt = opt;
+    plan->opt.kvcache_cudaallocator = nullptr;
+    plan->order = group;
+    plan->layout.swap(sources);
+    plan->inputs.resize(plan->layout.size());
+    int ret = plan->stage(host, device, cmd, opt);
+    if (ret != 0)
+        return ret;
+    ret = plan->record(*this, cmd, limit);
+    if (ret == CudaCompute::BatchDirect || ret == CudaCompute::BatchEmpty)
+    {
+        // 没有提交推理，逐层路径仍可复用已上传的输入。
+        for (size_t i = 0; i < plan->layout.size(); i++)
+            if (!plan->layout[i].device)
+                device[plan->layout[i].index] = plan->inputs[i];
+        if (ret == CudaCompute::BatchDirect)
+            return ret;
+        // 同形状的空图只记住布局，下次不再试录或申请工作区。
+        plan->metadata_only = true;
+        plan->inputs.clear();
+    }
+    else
+    {
+        if (ret != 0)
+            return ret;
+        ret = plan->launch(host, device, cmd, snapshot);
+        if (ret != 0)
+            return ret;
+    }
+
+    // 限制不同形状、不同流和仍有外部引用的图数量。在锁外销毁淘汰的图。
+    std::vector<std::shared_ptr<CudaBatchPlan> > retired;
+    {
+        MutexLockGuard guard(cache.lock);
+        while (!cache.plans.empty() && (cache.plans.size() >= 8 || cache.bytes + plan->bytes > limit))
+        {
+            cache.bytes -= cache.plans.front()->bytes;
+            retired.push_back(cache.plans.front());
+            cache.plans.erase(cache.plans.begin());
+        }
+        cache.plans.push_back(plan);
+        cache.bytes += plan->bytes;
+    }
+    return plan->metadata_only ? CudaCompute::BatchDirect : 0;
+}
+
+int NetPrivate::forward_cuda_batches(int layer_index, int result, std::vector<Mat>& host, std::vector<CudaMat>& device, CudaCompute& cmd, const Option& opt) const
+{
+    if (!cuda_batches || opt.blob_cudaallocator != cmd.blob_allocator() || opt.workspace_cudaallocator != opt.blob_cudaallocator || !cmd.can_batch())
+        return forward_layer(layer_index, host, device, cmd, opt);
+
+    CudaBatchCache* cache = cuda_batches.get();
+    if (std::shared_ptr<CudaBatchCache>* local = cmd.borrowed_batch_cache())
+    {
+        // 同一借用命令用于不同网络或模型重载后，旧图引用的权重地址不再有效。
+        if (!*local || (*local)->owner.lock() != cuda_batches)
+        {
+            *local = std::make_shared<CudaBatchCache>();
+            (*local)->owner = cuda_batches;
+        }
+        cache = local->get();
+    }
+
+    // 按原有的深度优先顺序，仅收集还未缓存的依赖。一个多输出层只执行一次。
+    std::vector<unsigned char> visited(layers.size());
+    std::vector<int> order;
+    if (layer_index < 0 || layer_index >= (int)layers.size() || !layers[layer_index])
+        return -1;
+    // 很深的网络也只在堆上保存尚未遍历的输入，避免逐层递归消耗主机栈。
+    std::vector<std::pair<int, size_t> > pending;
+    visited[layer_index] = 1;
+    pending.emplace_back(layer_index, 0);
+    while (!pending.empty())
+    {
+        const int index = pending.back().first;
+        const Layer* layer = layers[index];
+        size_t& next = pending.back().second;
+        if (next < layer->bottoms.size())
+        {
+            const int i = layer->bottoms[next++];
+            if (i < 0 || i >= (int)blobs.size())
+                return -1;
+            if (device[i].dims || host[i].dims)
+                continue;
+            const int producer = blobs[i].producer;
+            if (producer < 0 || producer >= (int)layers.size() || !layers[producer] || visited[producer] == 1)
+                return -1;
+            if (!visited[producer])
+            {
+                visited[producer] = 1;
+                pending.emplace_back(producer, 0);
+            }
+            continue;
+        }
+        visited[index] = 2;
+        if (layer->typeindex != LayerType::Input)
+            order.push_back(index);
+        pending.pop_back();
+    }
+
+    const auto eligible = [&](const Layer* layer) {
+        const int type = layer->typeindex;
+        if (!layer->support_cuda || (layer->bottoms.empty() && type != LayerType::MemoryData) || (type & LayerType::CustomBit) || find_overwrite_builtin_layer_index(type) >= 0)
+            return false;
+        if (type == LayerType::Crop && layer->bottoms.size() > 1)
+            return false;
+        if (opt.kvcache_cudaallocator)
+        {
+            // 自定义 KV 的事件和地址归调用方管理，其他 CUDA 段仍然正常批量提交。
+            if (type == LayerType::MultiHeadAttention || type == LayerType::SDPA)
+                return false;
+            for (int index : layer->bottoms)
+                if (device[index].allocator == opt.kvcache_cudaallocator)
+                    return false;
+        }
+        if ((type == LayerType::MultiHeadAttention || type == LayerType::SDPA) && layer->tops.size() > 1)
+        {
+            // 已有预留容量的 KV 必须在原地址追加。空历史和只读历史可按形状重放。
+            if (layer->bottoms.size() < 2 || layer->tops.size() != 3)
+                return false;
+            for (size_t i = layer->bottoms.size() - 2; i < layer->bottoms.size(); ++i)
+            {
+                const int index = layer->bottoms[i];
+                const CudaMat& past = device[index];
+                if (!past.empty() && past.allocator == opt.blob_cudaallocator && past.w > 0 && past.cstep / past.w > (size_t)past.h)
+                    return false;
+                const int producer = blobs[index].producer;
+                if (past.empty() && !host[index].dims && producer >= 0 && layers[producer]->typeindex != LayerType::Input)
+                    return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<int> group;
+    for (size_t pos = 0; pos < order.size();)
+    {
+        group.clear();
+        while (pos < order.size() && eligible(layers[order[pos]]))
+            group.push_back(order[pos++]);
+        if (group.empty())
+            group.push_back(order[pos++]);
+        else
+        {
+            const int ret = run_cuda_batch(*cache, group, pos == order.size() ? result : -1, host, device, cmd, opt);
+            if (ret == 0)
+                continue;
+            if (ret != CudaCompute::BatchDirect)
+                return ret;
+        }
+        for (int index : group)
+        {
+            const int ret = forward_layer(index, host, device, cmd, opt);
+            if (ret != 0)
+                return ret;
+        }
+    }
     return 0;
 }
 #endif // NCNN_CUDA
@@ -1190,7 +1737,7 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
 
         CudaMat bottom_blob;
         // 共享输入必须先在计算流上复制，避免原地写入影响其他分支
-        if (inplace && (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1))
+        if (inplace && !cmd.writable(bottom_blob_ref))
         {
             cmd.record_clone(bottom_blob_ref, bottom_blob, opt);
             if (bottom_blob.empty())
@@ -1234,7 +1781,7 @@ int NetPrivate::do_forward_layer(const Layer* layer, std::vector<CudaMat>& blob_
             int bottom_blob_index = layer->bottoms[i];
 
             const CudaMat& bottom_blob_ref = blob_mats_cuda[bottom_blob_index];
-            if (inplace && !bottom_blob_ref.empty() && (!bottom_blob_ref.refcount || NCNN_XADD(bottom_blob_ref.refcount, 0) != 1))
+            if (inplace && !bottom_blob_ref.empty() && !cmd.writable(bottom_blob_ref))
             {
                 cmd.record_clone(bottom_blob_ref, bottom_blobs[i], opt);
                 if (bottom_blobs[i].empty())
@@ -2839,6 +3386,7 @@ int Net::load_model(const DataReader& dr)
     int ret = 0;
 
 #if NCNN_CUDA
+    d->cuda_batches.reset();
     ScopedCudaDevice device_scope;
     std::unique_ptr<CudaTransfer> cmd_upload_cuda;
     Option opt_upload_cuda = opt;
@@ -3012,6 +3560,8 @@ int Net::load_model(const DataReader& dr)
 #if NCNN_CUDA
     if (ret == 0 && opt.use_cuda && cmd_upload_cuda)
         ret = cmd_upload_cuda->submit_and_wait();
+    if (ret == 0 && opt.use_cuda)
+        d->cuda_batches = std::make_shared<CudaBatchCache>();
 #endif
 
 #if NCNN_VULKAN
@@ -3360,6 +3910,10 @@ void NetPrivate::clear_layers()
 
 void Net::clear()
 {
+#if NCNN_CUDA
+    d->cuda_batches.reset();
+#endif
+
     for (size_t i = 0; i < d->layers.size(); i++)
     {
         Layer* layer = d->layers[i];
@@ -3448,11 +4002,19 @@ const std::vector<Layer*>& Net::layers() const
 
 std::vector<Blob>& Net::mutable_blobs()
 {
+#if NCNN_CUDA
+    if (d->cuda_batches)
+        d->cuda_batches = std::make_shared<CudaBatchCache>();
+#endif
     return d->blobs;
 }
 
 std::vector<Layer*>& Net::mutable_layers()
 {
+#if NCNN_CUDA
+    if (d->cuda_batches)
+        d->cuda_batches = std::make_shared<CudaBatchCache>();
+#endif
     return d->layers;
 }
 
@@ -3705,6 +4267,33 @@ public:
 
 #if NCNN_CUDA
     std::vector<CudaMat> blob_mats_cuda;
+    bool cuda_evaluated = false;
+
+    void invalidate_cuda_outputs(int input)
+    {
+        if (!cuda_evaluated)
+            return;
+
+        // 重新绑定输入时只失效依赖它的结果。保留其他输入、独立分支和已交给用户的引用。
+        const std::vector<Blob>& blobs = net->blobs();
+        const std::vector<Layer*>& layers = net->layers();
+        std::vector<unsigned char> visited(layers.size());
+        std::vector<int> pending(1, input);
+        while (!pending.empty())
+        {
+            const int index = blobs[pending.back()].consumer;
+            pending.pop_back();
+            if (index < 0 || index >= (int)layers.size() || visited[index])
+                continue;
+            visited[index] = 1;
+            for (int top : layers[index]->tops)
+            {
+                blob_mats[top].release();
+                blob_mats_cuda[top].release();
+                pending.push_back(top);
+            }
+        }
+    }
 #endif
 
 #if NCNN_VULKAN
@@ -3755,6 +4344,7 @@ Extractor::Extractor(const Extractor& rhs)
 
 #if NCNN_CUDA
     d->blob_mats_cuda = rhs.d->blob_mats_cuda;
+    d->cuda_evaluated = rhs.d->cuda_evaluated;
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -3778,6 +4368,7 @@ Extractor& Extractor::operator=(const Extractor& rhs)
 
 #if NCNN_CUDA
     d->blob_mats_cuda = rhs.d->blob_mats_cuda;
+    d->cuda_evaluated = rhs.d->cuda_evaluated;
 #endif // NCNN_CUDA
 
 #if NCNN_VULKAN
@@ -3919,7 +4510,10 @@ int Extractor::input(int blob_index, const Mat& in)
 #if NCNN_CUDA
     // 同一输入重新赋值后，另一端的旧副本不再有效
     if (blob_index < (int)d->blob_mats_cuda.size())
+    {
+        d->invalidate_cuda_outputs(blob_index);
         d->blob_mats_cuda[blob_index].release();
+    }
 #endif // NCNN_CUDA
 
     return 0;
@@ -3994,12 +4588,13 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
         {
             ncnn::CudaCompute cmd(d->net->cuda_device());
 
-            CudaMat feat_cuda;
-            ret = extract(blob_index, feat_cuda, cmd);
+            // 提取 Mat 时，CPU 层的输出直接留在主存
+            ret = d->net->d->extract_cuda(d, blob_index, 0, cmd);
 
-            if (ret == 0 && feat_cuda.dims != 0)
+            if (ret == 0 && d->blob_mats_cuda[blob_index].dims != 0)
             {
                 // 普通下载按 Option 转换，type=1 和 KV 缓存保留原始存储
+                const CudaMat& feat_cuda = d->blob_mats_cuda[blob_index];
                 Mat downloaded;
                 if (type == 0)
                     cmd.record_download(feat_cuda, downloaded, d->opt);
@@ -4206,6 +4801,7 @@ int Extractor::input(int blob_index, const CudaMat& input_blob)
         return -1;
 
     d->blob_mats_cuda[blob_index] = input_blob;
+    d->invalidate_cuda_outputs(blob_index);
     d->blob_mats[blob_index].release();
     return 0;
 }
@@ -4230,10 +4826,14 @@ int Extractor::extract(const char* blob_name, CudaMat& feat, CudaCompute& cmd)
 
 int Extractor::extract(int blob_index, CudaMat& feat, CudaCompute& cmd)
 {
+    return d->net->d->extract_cuda(d, blob_index, &feat, cmd);
+}
+
+int NetPrivate::extract_cuda(ExtractorPrivate* d, int blob_index, CudaMat* feat, CudaCompute& cmd) const
+{
     if (blob_index < 0 || blob_index >= (int)d->blob_mats_cuda.size())
         return -1;
 
-    const CudaDevice* cudadev = d->net->cuda_device();
     ScopedCudaDevice device_scope;
     if (device_scope.select(cudadev) != 0)
         return -1;
@@ -4264,13 +4864,11 @@ int Extractor::extract(int blob_index, CudaMat& feat, CudaCompute& cmd)
             return -1;
         }
 
-#if defined(__cpp_rtti) || defined(_CPPRTTI)
-        if (allocator != stream_allocator && dynamic_cast<const CudaBlobAllocator*>(allocator))
+        if (allocator != stream_allocator && allocator->type != CudaAllocator::Custom)
         {
-            NCNN_LOGE("CUDA blob allocator belongs to another stream");
+            NCNN_LOGE("CUDA inference requires the command's blob allocator or a custom allocator");
             return -1;
         }
-#endif
     }
 
     if (d->opt.kvcache_cudaallocator && (d->opt.kvcache_cudaallocator == opt_forward.blob_cudaallocator || d->opt.kvcache_cudaallocator == d->opt.blob_cudaallocator))
@@ -4301,27 +4899,27 @@ int Extractor::extract(int blob_index, CudaMat& feat, CudaCompute& cmd)
 
     int ret = 0;
 
-    if (d->blob_mats_cuda[blob_index].dims == 0)
-    {
-        if (d->blob_mats[blob_index].dims != 0)
-        {
-            // 已有主存结果，按需上传
-            ret = d->net->d->prepare_cuda_blob(d->blob_mats[blob_index], d->blob_mats_cuda[blob_index], cmd, opt_forward);
-        }
-        else
-        {
-            // 与 Vulkan 一致，CPU 层新产生的结果留在主存
-            int layer_index = d->net->blobs()[blob_index].producer;
-            ret = d->net->d->forward_layer(layer_index, d->blob_mats, d->blob_mats_cuda, cmd, opt_forward);
-        }
-    }
-    else if (d->blob_mats_cuda[blob_index].allocator != opt_forward.blob_cudaallocator)
-    {
-        // 设备缓存可能来自其他流或其他卡
-        ret = d->net->d->prepare_cuda_blob(d->blob_mats[blob_index], d->blob_mats_cuda[blob_index], cmd, opt_forward);
-    }
+    const Mat& host = d->blob_mats[blob_index];
+    CudaMat& device = d->blob_mats_cuda[blob_index];
+    d->cuda_evaluated = true;
+    const bool cuda_cached = device.dims != 0;
+    if (!cuda_cached && host.dims == 0)
+        ret = forward_cuda_batches(blobs[blob_index].producer, feat ? blob_index : -1, d->blob_mats, d->blob_mats_cuda, cmd, opt_forward);
 
-    feat = d->blob_mats_cuda[blob_index];
+    // 已缓存的设备结果可能来自其他流或其他卡。CPU 结果仅在请求 CudaMat 时上传。
+    if (ret == 0 && (cuda_cached || (feat && !host.empty())))
+        ret = prepare_cuda_blob(host, device, cmd, opt_forward);
+
+    if (ret == 0 && feat && cuda_cached)
+        ret = cmd.wait_for(device);
+
+    if (feat)
+    {
+        if (ret == 0)
+            *feat = device;
+        else
+            feat->release();
+    }
 
     set_kmp_blocktime(old_blocktime);
     set_flush_denormals(old_flush_denormals);

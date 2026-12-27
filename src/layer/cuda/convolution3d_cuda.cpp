@@ -18,7 +18,6 @@ namespace ncnn {
         support_bf16_storage = true;
         weight_storage = Unprepared;
         weight_ready = nullptr;
-        cublas_handle = 0;
     }
 
     Convolution3D_cuda::~Convolution3D_cuda()
@@ -30,11 +29,6 @@ namespace ncnn {
             {
                 NCNN_LOGE("  *  CUDA Convolution3D forward failed  cudaEventDestroy failed  %s", cudaGetErrorString(err));
             }
-        }
-        if (cublas_handle)
-        {
-            convolution3d_cuda_destroy_cublas_handle(cublas_handle);
-            cublas_handle = 0;
         }
     }
 
@@ -108,19 +102,6 @@ namespace ncnn {
             bias_data = bias.refcount ? bias : bias.clone();
             if (bias_data.empty())
                 return -100;
-        }
-
-        return 0;
-    }
-
-    int Convolution3D_cuda::create_pipeline(const Option& /*opt*/)
-    {
-        if (!cublas_handle)
-            cublas_handle = convolution3d_cuda_create_cublas_handle();
-        if (!cublas_handle)
-        {
-            NCNN_LOGE("  *  CUDA Convolution3D forward failed  cannot create cuBLAS handle");
-            return -1;
         }
 
         return 0;
@@ -212,9 +193,7 @@ namespace ncnn {
             return -1;
         }
 
-        // The handle binding and first publication of transformed filters are shared.
-        std::lock_guard<std::mutex> lock(submission_mutex);
-        if (weight_blob.empty() || (bias_term && bias_blob.empty()) || !cublas_handle)
+        if (weight_blob.empty() || (bias_term && bias_blob.empty()))
         {
             NCNN_LOGE("  *  CUDA Convolution3D forward failed  model is not ready");
             return -1;
@@ -234,11 +213,11 @@ namespace ncnn {
         else
         {
             ret = convolution3d_cuda(
-                input_blob, weight_blob, bias_blob, cublas_handle, num_output,
+                input_blob, weight_blob, bias_blob, num_output,
                 kernel_w, kernel_h, kernel_d, dilation_w, dilation_h, dilation_d,
                 stride_w, stride_h, stride_d, pad_left, pad_right, pad_top, pad_bottom,
                 pad_front, pad_behind, pad_value, bias_term, activation_type, activation_params,
-                output_blob, weight_winograd_blob, weight_ready, cmd, opt);
+                output_blob, weight_winograd_blob, weight_ready, winograd_mutex, cmd, opt);
         }
         if (ret != 0)
         {

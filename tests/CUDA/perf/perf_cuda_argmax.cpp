@@ -13,6 +13,10 @@ extern const char layer[] = "ArgMax";
 static ncnn::Mat argmax_input(int size)
 {
     ncnn::Mat a(size);
+    // CPU ArgMax scans Mat::total(). The async upload copies only valid elements.
+    // Keep the padding below every valid input so it cannot win a tie.
+    for (size_t i = size; i < a.total(); i++)
+        ((float*)a.data)[i] = -1.f;
     float* ptr = a;
     for (int i = 0; i < size; i++)
     {

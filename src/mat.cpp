@@ -946,7 +946,7 @@ void Mat::create_like(const VkImageMat& im, Allocator* _allocator)
 #if NCNN_CUDA
 
 CudaMat::CudaMat()
-    : elemsize(0), gpu_data(0), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(0), allocator(0)
+    : elemsize(0), gpu_data(0), w(0), h(0), d(0), c(0), dims(0), cstep(0), alloc_bytes(0), refcount(0), allocator(0), access(0)
 {
 }
 
@@ -1004,7 +1004,7 @@ CudaMat::CudaMat(const Mat& m)
 
 CudaMat::CudaMat(const CudaMat& m)
     : elemsize(m.elemsize), gpu_data(m.gpu_data), w(m.w), h(m.h), d(m.d), c(m.c), dims(m.dims),
-      cstep(m.cstep), alloc_bytes(m.alloc_bytes), refcount(m.refcount), allocator(m.allocator)
+      cstep(m.cstep), alloc_bytes(m.alloc_bytes), refcount(m.refcount), allocator(m.allocator), access(m.access)
 {
     addref();
 }
@@ -1045,6 +1045,7 @@ CudaMat& CudaMat::operator=(CudaMat&& m) noexcept
     alloc_bytes = m.alloc_bytes;
     refcount = m.refcount;
     allocator = m.allocator;
+    access = m.access;
 
     m.refcount = 0;
     m.release();
@@ -1061,7 +1062,9 @@ void CudaMat::release()
 {
     if (refcount && NCNN_XADD(refcount, -1) == 1)
     {
-        if (gpu_data && allocator)
+        if (access)
+            CudaCompute::release_access(*this);
+        else if (gpu_data && allocator)
             allocator->fastFree(gpu_data);
         else if (gpu_data)
         {
@@ -1078,6 +1081,7 @@ void CudaMat::release()
     cstep = alloc_bytes = 0;
     refcount = 0;
     allocator = 0;
+    access = 0;
 }
 
 bool CudaMat::empty() const
@@ -1110,29 +1114,32 @@ Mat CudaMat::shape() const
 }
 
 // The caller has already selected the layout and checked the buffer size.
-static void allocate_cuda_buffer(CudaMat& m)
+void CudaMat::allocate_buffer()
 {
-    m.refcount = new (std::nothrow) int(1);
-    if (!m.refcount)
+    if (CudaCompute::allocate_graph_buffer(*this))
+        return;
+
+    refcount = new (std::nothrow) int(1);
+    if (!refcount)
     {
-        m.release();
+        release();
         return;
     }
 
-    if (m.allocator)
-        m.gpu_data = m.allocator->fastMalloc(m.alloc_bytes);
+    if (allocator)
+        gpu_data = allocator->fastMalloc(alloc_bytes);
     else
     {
-        const cudaError_t err = cudaMalloc(&m.gpu_data, m.alloc_bytes);
+        const cudaError_t err = cudaMalloc(&gpu_data, alloc_bytes);
         if (err != cudaSuccess)
         {
             NCNN_LOGE("CudaMat allocation failed: %s", cudaGetErrorString(err));
-            m.gpu_data = 0;
+            gpu_data = 0;
         }
     }
 
-    if (!m.gpu_data)
-        m.release();
+    if (!gpu_data || CudaCompute::init_access(*this) != 0)
+        release();
 }
 
 void CudaMat::create(int _w, size_t _elemsize, CudaAllocator* _allocator)
@@ -1167,7 +1174,7 @@ void CudaMat::create(int _w, size_t _elemsize, CudaAllocator* _allocator)
     c = 1;
     cstep = step;
     alloc_bytes = bytes;
-    allocate_cuda_buffer(*this);
+    allocate_buffer();
 }
 
 void CudaMat::create(int _w, int _h, size_t _elemsize, CudaAllocator* _allocator)
@@ -1202,7 +1209,7 @@ void CudaMat::create(int _w, int _h, size_t _elemsize, CudaAllocator* _allocator
     c = 1;
     cstep = step;
     alloc_bytes = bytes;
-    allocate_cuda_buffer(*this);
+    allocate_buffer();
 }
 
 void CudaMat::create(int _w, int _h, int _c, size_t _elemsize, CudaAllocator* _allocator)
@@ -1237,7 +1244,7 @@ void CudaMat::create(int _w, int _h, int _c, size_t _elemsize, CudaAllocator* _a
     c = _c;
     cstep = step;
     alloc_bytes = bytes;
-    allocate_cuda_buffer(*this);
+    allocate_buffer();
 }
 
 void CudaMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, CudaAllocator* _allocator)
@@ -1272,7 +1279,7 @@ void CudaMat::create(int _w, int _h, int _d, int _c, size_t _elemsize, CudaAlloc
     c = _c;
     cstep = step;
     alloc_bytes = bytes;
-    allocate_cuda_buffer(*this);
+    allocate_buffer();
 }
 
 void CudaMat::create_like(const Mat& m, CudaAllocator* _allocator)

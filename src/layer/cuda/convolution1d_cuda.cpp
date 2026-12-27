@@ -12,12 +12,6 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
-        cublas_handle = 0;
-    }
-
-    Convolution1D_cuda::~Convolution1D_cuda()
-    {
-        convolution1d_cuda_destroy_cublas_handle(cublas_handle);
     }
 
     int Convolution1D_cuda::load_param(const ParamDict& pd)
@@ -51,9 +45,8 @@ namespace ncnn {
 
     int Convolution1D_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
-        const int ret = convolution1d_cuda_create_cublas_handle(cublas_handle);
-        if (ret != 0 || dynamic_weight)
-            return ret;
+        if (dynamic_weight)
+            return 0;
 
         Option opt_upload = opt;
         opt_upload.use_fp16_storage = false;

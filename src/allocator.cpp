@@ -8,7 +8,9 @@
 
 #if NCNN_CUDA
 #include "mat.h"
+#include <cublas_v2.h>
 #include <memory>
+#include <thread>
 #endif // NCNN_CUDA
 
 #if __ANDROID_API__ >= 26
@@ -353,7 +355,12 @@ void UnlockedPoolAllocator::fastFree(void* ptr)
 
 #if NCNN_CUDA
 CudaAllocator::CudaAllocator(const CudaDevice* _cudadev)
-    : cudadev(_cudadev)
+    : CudaAllocator(_cudadev, Custom)
+{
+}
+
+CudaAllocator::CudaAllocator(const CudaDevice* _cudadev, Type _type)
+    : cudadev(_cudadev), type(_type)
 {
 }
 
@@ -388,6 +395,16 @@ static void clear_cuda_allocator_fallback_error(cudaError_t error)
 class CudaBlobAllocatorPrivate
 {
 public:
+    Mutex submission_lock;
+    // 旧命令的输出可以比命令活得更久。录制时不能把它的释放操作加入下一份图。
+    Mutex allocation_lock;
+    ConditionVariable capture_finished;
+    std::thread::id capture_thread;
+    std::vector<void*> deferred_frees;
+    cudaError_t release(void* ptr);
+
+    Mutex blas_lock;
+    cublasHandle_t handles[3] = {};
     int device_index;
     cudaStream_t stream;
 #if CUDART_VERSION >= 11020
@@ -396,7 +413,7 @@ public:
 };
 
 CudaBlobAllocator::CudaBlobAllocator(const CudaDevice* _cudadev, cudaStream_t stream)
-    : CudaAllocator(_cudadev), d(new CudaBlobAllocatorPrivate)
+    : CudaAllocator(_cudadev, Blob), d(new CudaBlobAllocatorPrivate)
 {
     d->device_index = allocator_device_index(cudadev);
     d->stream = stream;
@@ -430,7 +447,137 @@ CudaBlobAllocator::CudaBlobAllocator(const CudaDevice* _cudadev, cudaStream_t st
 
 CudaBlobAllocator::~CudaBlobAllocator()
 {
+    destroy_blas_handles();
     delete d;
+}
+
+void CudaBlobAllocator::destroy_blas_handles()
+{
+    if (!d->handles[0] && !d->handles[1] && !d->handles[2])
+        return;
+
+    ScopedCudaDevice scope;
+    if (scope.select(d->device_index) != 0)
+        return;
+
+    for (cublasHandle_t& handle : d->handles)
+    {
+        if (!handle)
+            continue;
+        const cublasStatus_t status = cublasDestroy(handle);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            NCNN_LOGE("CUDA cuBLAS handle destroy failed (%d)", (int)status);
+        handle = nullptr;
+    }
+}
+
+int CudaBlobAllocator::get_cublas_handle(cublasHandle_t& handle, int math_mode)
+{
+    handle = nullptr;
+    int slot;
+    if (math_mode == CUBLAS_DEFAULT_MATH)
+        slot = 0;
+    else if (math_mode == CUBLAS_PEDANTIC_MATH)
+        slot = 1;
+    else if (math_mode == CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)
+        slot = 2;
+    else
+    {
+        NCNN_LOGE("Unsupported cuBLAS math mode %d", math_mode);
+        return -1;
+    }
+
+    // 流与数学模式只在首次创建时设置。并发前向不共享可变的句柄配置。
+    MutexLockGuard guard(d->blas_lock);
+    if (!d->handles[slot])
+    {
+        ScopedCudaDevice scope;
+        if (scope.select(d->device_index) != 0 || !CudaDevice::can_create_cublas_handle(d->stream))
+            return -1;
+
+        cublasHandle_t created = nullptr;
+        cublasStatus_t status = cublasCreate(&created);
+        if (status == CUBLAS_STATUS_SUCCESS && math_mode != CUBLAS_DEFAULT_MATH)
+            status = cublasSetMathMode(created, static_cast<cublasMath_t>(math_mode));
+        if (status == CUBLAS_STATUS_SUCCESS)
+            status = cublasSetStream(created, d->stream);
+        if (status != CUBLAS_STATUS_SUCCESS)
+        {
+            NCNN_LOGE("CUDA cuBLAS handle setup failed (%d)", (int)status);
+            if (created)
+            {
+                const cublasStatus_t cleanup = cublasDestroy(created);
+                if (cleanup != CUBLAS_STATUS_SUCCESS)
+                    NCNN_LOGE("CUDA cuBLAS handle cleanup failed (%d)", (int)cleanup);
+            }
+            return -1;
+        }
+        d->handles[slot] = created;
+    }
+
+    handle = d->handles[slot];
+    return 0;
+}
+
+int CudaBlobAllocator::restore_cublas_workspace(cublasHandle_t handle)
+{
+    MutexLockGuard guard(d->blas_lock);
+
+    // 即使流相同，重新绑定也会恢复 cuBLAS 默认工作区，避免其他请求引用图内存。
+    const cublasStatus_t status = cublasSetStream(handle, d->stream);
+    if (status == CUBLAS_STATUS_SUCCESS)
+        return 0;
+
+    NCNN_LOGE("CUDA cuBLAS workspace reset failed (%d)", (int)status);
+    for (cublasHandle_t& cached : d->handles)
+    {
+        if (cached == handle)
+        {
+            cached = nullptr;
+            const cublasStatus_t cleanup = cublasDestroy(handle);
+            if (cleanup != CUBLAS_STATUS_SUCCESS)
+                NCNN_LOGE("CUDA cuBLAS handle cleanup failed (%d)", (int)cleanup);
+            break;
+        }
+    }
+    return -1;
+}
+
+cudaStream_t CudaBlobAllocator::stream() const
+{
+    return d->device_index < 0 ? nullptr : d->stream;
+}
+
+Mutex& CudaBlobAllocator::submission_lock() const
+{
+    return d->submission_lock;
+}
+
+cudaError_t CudaBlobAllocator::begin_capture()
+{
+    MutexLockGuard guard(d->allocation_lock);
+    const cudaError_t ret = cudaStreamBeginCapture(d->stream, cudaStreamCaptureModeThreadLocal);
+    if (ret == cudaSuccess)
+        d->capture_thread = std::this_thread::get_id();
+    return ret;
+}
+
+cudaError_t CudaBlobAllocator::end_capture(cudaGraph_t& graph)
+{
+    MutexLockGuard guard(d->allocation_lock);
+    cudaError_t ret = cudaStreamEndCapture(d->stream, &graph);
+    d->capture_thread = std::thread::id();
+
+    // 即使回调抛出异常或图被作废，也要在录制结束后释放来自前一轮的显存。
+    for (void* ptr : d->deferred_frees)
+    {
+        const cudaError_t err = d->release(ptr);
+        if (ret == cudaSuccess)
+            ret = err;
+    }
+    d->deferred_frees.clear();
+    d->capture_finished.broadcast();
+    return ret;
 }
 
 void CudaBlobAllocator::clear()
@@ -453,6 +600,18 @@ void* CudaBlobAllocator::fastMalloc(size_t size)
     ScopedCudaDevice device_scope;
     if (device_scope.select(d->device_index) != 0)
         return 0;
+
+    MutexLockGuard guard(d->allocation_lock);
+    while (d->capture_thread != std::thread::id())
+    {
+        // 录制线程只允许使用预分配的工作区，其他线程可在录制结束后继续分配。
+        if (d->capture_thread == std::this_thread::get_id())
+        {
+            NCNN_LOGE("CUDA graph capture requires a preallocated workspace");
+            return 0;
+        }
+        d->capture_finished.wait(d->allocation_lock);
+    }
 
     void* ptr = 0;
     cudaError_t ret;
@@ -477,20 +636,33 @@ void CudaBlobAllocator::fastFree(void* ptr)
     if (!ptr || d->device_index < 0)
         return;
 
+    MutexLockGuard guard(d->allocation_lock);
+    if (d->capture_thread != std::thread::id())
+    {
+        d->deferred_frees.push_back(ptr);
+        return;
+    }
+
     ScopedCudaDevice device_scope;
     if (device_scope.select(d->device_index) != 0)
         return;
 
+    d->release(ptr);
+}
+
+cudaError_t CudaBlobAllocatorPrivate::release(void* ptr)
+{
     cudaError_t ret;
 #if CUDART_VERSION >= 11020
-    if (d->pool)
-        ret = cudaFreeAsync(ptr, d->stream);
+    if (pool)
+        ret = cudaFreeAsync(ptr, stream);
     else
 #endif
         ret = cudaFree(ptr);
 
     if (ret != cudaSuccess)
-        NCNN_LOGE("CudaBlobAllocator free failed on device %d: %s", d->device_index, cudaGetErrorString(ret));
+        NCNN_LOGE("CudaBlobAllocator free failed on device %d: %s", device_index, cudaGetErrorString(ret));
+    return ret;
 }
 
 class CudaWeightAllocatorPrivate
@@ -666,7 +838,7 @@ public:
 };
 
 CudaWeightAllocator::CudaWeightAllocator(const CudaDevice* _cudadev, bool prefer_host_memory, size_t preferred_block_size)
-    : CudaAllocator(_cudadev), d(new CudaWeightAllocatorPrivate)
+    : CudaAllocator(_cudadev, Weight), d(new CudaWeightAllocatorPrivate)
 {
     d->device_index = allocator_device_index(cudadev);
     d->block_size = preferred_block_size;
@@ -988,7 +1160,7 @@ public:
 };
 
 CudaStagingAllocator::CudaStagingAllocator(const CudaDevice* _cudadev)
-    : CudaAllocator(_cudadev), d(new CudaStagingAllocatorPrivate(_cudadev))
+    : CudaAllocator(_cudadev, Staging), d(new CudaStagingAllocatorPrivate(_cudadev))
 {
 }
 
@@ -1028,7 +1200,7 @@ public:
 };
 
 CudaWeightStagingAllocator::CudaWeightStagingAllocator(const CudaDevice* _cudadev)
-    : CudaAllocator(_cudadev), d(new CudaWeightStagingAllocatorPrivate(_cudadev))
+    : CudaAllocator(_cudadev, WeightStaging), d(new CudaWeightStagingAllocatorPrivate(_cudadev))
 {
 }
 

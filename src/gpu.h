@@ -10,6 +10,8 @@
 
 #include <cuda_runtime_api.h>
 
+struct cublasLtContext;
+
 namespace ncnn {
 
 NCNN_EXPORT int get_gpu_count_cuda();
@@ -128,7 +130,15 @@ private:
     CudaDevice& operator=(const CudaDevice&) = delete;
 
     friend struct CudaDeviceSlot;
+    friend class CudaBlobAllocator;
+    friend class CudaCompute;
     friend class CudaComputePrivate;
+    friend class CudaWeightUpload;
+    friend class CudaAccess;
+
+    static bool can_create_cublas_handle(cudaStream_t stream);
+    int get_cublaslt_handle(cudaStream_t stream, cublasLtContext*& handle) const;
+    void adjust_graph_workspace(size_t bytes, bool reserve) const;
 
     cudaStream_t allocation_stream(const CudaAllocator* allocator) const;
     int wait_cuda_peer_stream(const CudaDevice* producer, cudaStream_t src, cudaStream_t dst) const;

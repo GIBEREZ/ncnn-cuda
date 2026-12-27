@@ -14,16 +14,6 @@ namespace ncnn {
         support_bf16_storage = true;
         support_packing = false;
         support_inplace = false;
-        cublas_handle = 0;
-    }
-
-    Deconvolution1D_cuda::~Deconvolution1D_cuda()
-    {
-        if (cublas_handle)
-        {
-            deconvolution1d_cuda_destroy_cublas_handle(cublas_handle);
-            cublas_handle = 0;
-        }
     }
 
     int Deconvolution1D_cuda::load_param(const ParamDict& pd)
@@ -84,9 +74,6 @@ namespace ncnn {
     {
         if (dynamic_weight)
             return 0;
-        const int ret = deconvolution1d_cuda_create_cublas_handle(cublas_handle);
-        if (ret != 0)
-            return ret;
 
         Option opt_upload = opt;
         opt_upload.use_fp16_storage = false;
@@ -145,7 +132,7 @@ namespace ncnn {
             return -100;
         }
 
-        if (weight_blob.empty() || (bias_term && bias_blob.empty()) || !cublas_handle)
+        if (weight_blob.empty() || (bias_term && bias_blob.empty()))
         {
             NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  model buffers are not ready");
             return -100;
@@ -170,8 +157,6 @@ namespace ncnn {
             activation_param0,
             activation_param1,
             false,
-            cublas_handle,
-            cublas_mutex,
             output_blob, cmd, opt);
         if (ret != 0)
         {
@@ -259,8 +244,6 @@ namespace ncnn {
             activation_param0,
             activation_param1,
             true,
-            cublas_handle,
-            cublas_mutex,
             output_blobs[0], cmd, opt);
         if (ret != 0)
         {

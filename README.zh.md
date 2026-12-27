@@ -83,7 +83,7 @@ CUDA 和 Vulkan 可以在同一次构建中启用。运行时，每个网络选�
 
 ## GeForce RTX 4080 SUPER 上的 benchncnn 实测
 
-图中左侧为 **ncnn 上游版 Vulkan**，右侧为 **ncnn-cuda 的 CUDA 后端**。两边均使用 Windows x64 Release 构建，在同一块显卡上运行 `benchncnn` 自带的 35 个模型。按平均推理耗时比较，CUDA 在 13 个模型上更快，Vulkan 在 22 个模型上更快。
+图中左侧为 **ncnn 上游版 Vulkan**，右侧为 **ncnn-cuda 的 CUDA 后端**。两边均使用 Windows x64 Release 构建，在同一块显卡上运行 `benchncnn` 自带的 35 个模型。按平均推理耗时比较，CUDA 在 28 个模型上更快，Vulkan 在 7 个模型上更快。
 
 **两边的精度设置不同。** Vulkan 在支持的路径上允许使用 FP16 打包、存储和运算。CUDA 对浮点模型使用 FP32。两边均为量化模型启用 INT8 推理。
 

@@ -6,6 +6,7 @@
 #if NCNN_CUDA
 
 #include <cub/cub.cuh>
+#include <limits.h>
 
 namespace ncnn {
 
@@ -81,15 +82,17 @@ namespace ncnn {
             }
 
             CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
-            void* workspace = allocator ? allocator->fastMalloc(temp_storage_bytes) : nullptr;
-            if (!workspace)
+            // The graph allocator gives CUB a stable, aligned slice during capture.
+            CudaMat workspace;
+            if (allocator && temp_storage_bytes <= INT_MAX - 255u)
+                workspace.create((int)temp_storage_bytes, (size_t)1u, allocator);
+            if (workspace.empty())
             {
                 NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  scan workspace allocation failed");
                 return -100;
             }
 
-            err = cub::DeviceScan::InclusiveSum(workspace, temp_storage_bytes, data, data, input_blob.w, stream);
-            allocator->fastFree(workspace);
+            err = cub::DeviceScan::InclusiveSum(workspace.gpu_data, temp_storage_bytes, data, data, input_blob.w, stream);
             if (err != cudaSuccess)
             {
                 NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  inclusive scan failed  %s", cudaGetErrorString(err));

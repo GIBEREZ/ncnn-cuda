@@ -36,6 +36,21 @@ static const VulkanDevice* find_device(const char* cuda_uuid, bool& same_device)
     return get_gpu_device();
 }
 
+// Match VkCompute::record_upload when specializing a pipeline. Start from
+// logical dimensions so an already packed input is not divided twice.
+static Mat packed_shape_hint(const Mat& m)
+{
+    if (m.dims == 0) return Mat();
+    const Mat shape = m.shape();
+    const int extent = shape.dims == 1 ? shape.w : shape.dims == 2 ? shape.h : shape.c;
+    const int pack = extent % 4 == 0 ? 4 : 1;
+    const size_t elemsize = m.elemsize / m.elempack * pack;
+    if (shape.dims == 1) return Mat(shape.w / pack, nullptr, elemsize, pack, shape.n);
+    if (shape.dims == 2) return Mat(shape.w, shape.h / pack, nullptr, elemsize, pack, shape.n);
+    if (shape.dims == 3) return Mat(shape.w, shape.h, shape.c / pack, nullptr, elemsize, pack, shape.n);
+    return Mat(shape.w, shape.h, shape.d, shape.c / pack, nullptr, elemsize, pack, shape.n);
+}
+
 Timing measure_vk(const LayerCase& c, const char* cuda_uuid, bool& same_device)
 {
     const VulkanDevice* device = find_device(cuda_uuid, same_device);
@@ -76,11 +91,22 @@ Timing measure_vk(const LayerCase& c, const char* cuda_uuid, bool& same_device)
         (p.opt.use_int8_storage && !device->info.support_int8_storage())) return skip("unsupported Vulkan device storage");
     if (p.op->load_param(pd) != 0) return fail("Vulkan load_param");
     if (!p.op->support_vulkan) return skip("unsupported Vulkan parameters");
+    // DeepCopy's Vulkan shader copies sfp values and requires explicit INT8 support for byte inputs.
     if (c.precision == Precision::int8 && !native_quantization(c.layer) && !p.op->support_int8_storage &&
-        !named(c.layer, {"Flatten", "Padding", "MemoryData", "Noop", "Split", "DeepCopy"})) return skip("no Vulkan INT8 shader for these parameters");
+        !named(c.layer, {"Flatten", "Padding", "MemoryData", "Noop", "Split"})) return skip("no Vulkan INT8 shader for these parameters");
     for (const Mat& weight : c.weights)
         if (weight.empty()) return fail("Vulkan host weights");
+
+    // Quantized weights can still have floating-point activations. Preserve
+    // explicit layouts for casts, packing, quantization and mixed W8A8 inputs.
+    p.opt.use_packing_layout = p.op->support_vulkan_packing && !native_quantization(c.layer) &&
+                               !cast && std::string_view(c.layer) != "Packing" && !w8a8;
     apply_shape_hint(c, *p.op);
+    if (c.options.shape_hint && p.opt.use_packing_layout)
+    {
+        for (Mat& shape : p.op->bottom_shapes) shape = packed_shape_hint(shape);
+        for (Mat& shape : p.op->top_shapes) shape = packed_shape_hint(shape);
+    }
     if (!p.prepare(c.weights)) return fail("Vulkan model or pipeline");
     if (!p.op->support_vulkan) return skip("unsupported Vulkan pipeline");
     {
@@ -98,12 +124,22 @@ Timing measure_vk(const LayerCase& c, const char* cuda_uuid, bool& same_device)
         {
             const Mat& input = c.inputs[i];
             if (input.empty()) return fail("Vulkan host input");
-            if (p.op->support_vulkan_packing && c.precision != Precision::int8 && !native_quantization(c.layer) &&
-                !cast && std::string_view(c.layer) != "Packing")
-                cmd.record_upload(input, inputs[i], p.opt);
-            else
+            if (!p.opt.use_packing_layout)
                 cmd.record_clone(input, inputs[i], p.opt);
+            else if (input.elembits() == 8)
+            {
+                // Preserve INT8 bytes without the floating-point casts in record_upload.
+                const int pack = packed_shape_hint(input).elempack;
+                Mat packed;
+                convert_packing(input, packed, pack, p.opt);
+                if (packed.empty() || packed.elempack != pack) return fail("Vulkan INT8 input packing");
+                cmd.record_clone(packed, inputs[i], p.opt);
+            }
+            else
+                cmd.record_upload(input, inputs[i], p.opt);
             if (inputs[i].empty()) return fail("Vulkan input upload");
+            if (c.options.shape_hint && (i >= p.op->bottom_shapes.size() || inputs[i].elempack != p.op->bottom_shapes[i].elempack))
+                return fail("Vulkan input packing differs from pipeline shape hint");
         }
         if (cmd.submit_and_wait() != 0) return fail("Vulkan input submission");
     }

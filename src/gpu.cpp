@@ -8,6 +8,7 @@
 #include "allocator.h"
 #include "mat.h"
 
+#include <cublasLt.h>
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
@@ -33,6 +34,8 @@ struct CudaDeviceSlot
 
     std::once_flag once;
     std::unique_ptr<CudaDevice> device;
+    Mutex blaslt_lock;
+    cublasLtHandle_t blaslt_handle = nullptr;
 };
 
 static std::unique_ptr<CudaDeviceSlot[]> g_gpu_devices_cuda;
@@ -430,6 +433,7 @@ public:
     ~CudaDevicePrivate();
 
     cudaStream_t acquire_stream(CudaAllocator** allocator);
+    void destroy_blas_handles();
     void destroy_events();
 
 #if CUDART_VERSION >= 11020
@@ -444,6 +448,7 @@ public:
     {
         cudaStream_t stream;
         std::unique_ptr<CudaBlobAllocator> blob_allocator;
+        bool in_use;
     };
 
     std::vector<Stream> streams;
@@ -478,8 +483,57 @@ public:
     cudaMemPool_t blob_pool = nullptr;
     Mutex pool_lock;
     std::vector<int> pool_access_devices;
+    uint64_t graph_bytes = 0;
+    bool custom_threshold = false;
 #endif
 };
+
+bool CudaDevice::can_create_cublas_handle(cudaStream_t stream)
+{
+    if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread)
+        return false;
+
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const cudaError_t ret = cudaStreamIsCapturing(stream, &capture);
+    if (ret != cudaSuccess)
+    {
+        NCNN_LOGE("CUDA stream capture query failed: %s", cudaGetErrorString(ret));
+        return false;
+    }
+    if (capture != cudaStreamCaptureStatusNone)
+    {
+        NCNN_LOGE("CUDA graph capture requires a warmed up cuBLAS handle");
+        return false;
+    }
+    return true;
+}
+
+int CudaDevice::get_cublaslt_handle(cudaStream_t stream, cublasLtHandle_t& handle) const
+{
+    handle = nullptr;
+    if (g_cuda_exiting.load(std::memory_order_relaxed))
+        return -1;
+
+    // cuBLASLt 在每次 matmul 时接收流，设备上下文不保存可变的流配置。
+    CudaDeviceSlot& slot = g_gpu_devices_cuda[info.device_index()];
+    MutexLockGuard guard(slot.blaslt_lock);
+    if (!slot.blaslt_handle)
+    {
+        ScopedCudaDevice scope;
+        if (scope.select(this) != 0 || !can_create_cublas_handle(stream))
+            return -1;
+        cublasLtHandle_t created = nullptr;
+        const cublasStatus_t status = cublasLtCreate(&created);
+        if (status != CUBLAS_STATUS_SUCCESS)
+        {
+            NCNN_LOGE("CUDA cuBLASLt handle setup failed (%d)", (int)status);
+            return -1;
+        }
+        slot.blaslt_handle = created;
+    }
+    handle = slot.blaslt_handle;
+    return 0;
+}
 
 void CudaDeviceSlot::shutdown()
 {
@@ -487,9 +541,24 @@ void CudaDeviceSlot::shutdown()
     const int count = g_gpu_count_cuda.load(std::memory_order_acquire);
     for (int i = 0; i < count; i++)
     {
-        CudaDevice* device = g_gpu_devices_cuda[i].device.get();
+        CudaDeviceSlot& slot = g_gpu_devices_cuda[i];
+        CudaDevice* device = slot.device.get();
+        if (slot.blaslt_handle)
+        {
+            ScopedCudaDevice scope;
+            if (scope.select(i) == 0)
+            {
+                const cublasStatus_t status = cublasLtDestroy(slot.blaslt_handle);
+                if (status != CUBLAS_STATUS_SUCCESS)
+                    NCNN_LOGE("CUDA cuBLASLt handle destroy failed (%d)", (int)status);
+                slot.blaslt_handle = nullptr;
+            }
+        }
         if (device && device->d)
+        {
+            device->d->destroy_blas_handles();
             device->d->destroy_events();
+        }
     }
 
     // 只清理空闲缓存，仍被命令引用的分配器必须继续存活
@@ -581,6 +650,7 @@ cudaStream_t CudaDevicePrivate::acquire_stream(CudaAllocator** allocator)
             }
 
             free_streams.pop_back();
+            entry.in_use = true;
             return entry.stream;
         }
     }
@@ -595,7 +665,7 @@ cudaStream_t CudaDevicePrivate::acquire_stream(CudaAllocator** allocator)
     }
 
     std::unique_ptr<CUstream_st, decltype(&destroy_stream_cuda)> pending(stream, destroy_stream_cuda);
-    Stream entry = {stream, nullptr};
+    Stream entry = {stream, nullptr, true};
     if (allocator)
         entry.blob_allocator = std::make_unique<CudaBlobAllocator>(cudadev, stream);
 
@@ -604,6 +674,16 @@ cudaStream_t CudaDevicePrivate::acquire_stream(CudaAllocator** allocator)
     if (allocator)
         *allocator = streams.back().blob_allocator.get();
     return pending.release();
+}
+
+void CudaDevicePrivate::destroy_blas_handles()
+{
+    // cuBLAS 销毁可能触发设备同步，在设备关闭时统一释放，避免每层或每次推理销毁。
+    for (Stream& entry : streams)
+    {
+        if (entry.blob_allocator)
+            entry.blob_allocator->destroy_blas_handles();
+    }
 }
 
 void CudaDevicePrivate::destroy_events()
@@ -630,6 +710,8 @@ void CudaDevicePrivate::destroy_events()
 }
 
 #if CUDART_VERSION >= 11020
+static const uint64_t cuda_blob_pool_cache_size = 64u * 1024 * 1024;
+
 void CudaDevicePrivate::create_blob_pool()
 {
     ScopedCudaDevice scope;
@@ -651,7 +733,7 @@ void CudaDevicePrivate::create_blob_pool()
         return;
     }
 
-    uint64_t retained_bytes = 64u * 1024 * 1024;
+    uint64_t retained_bytes = cuda_blob_pool_cache_size;
     previous_error = cudaPeekAtLastError();
     ret = cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &retained_bytes);
     if (ret != cudaSuccess)
@@ -753,11 +835,19 @@ void CudaDevice::reclaim_stream(cudaStream_t stream) const
 
     for (size_t i = 0; i < d->streams.size(); i++)
     {
-        if (d->streams[i].stream == stream)
+        CudaDevicePrivate::Stream& entry = d->streams[i];
+        if (entry.stream != stream)
+            continue;
+
+        if (!entry.in_use)
         {
-            d->free_streams.push_back(i);
+            NCNN_LOGE("reclaim_stream received an idle stream %p on device %d", (void*)stream, info.device_index());
             return;
         }
+
+        d->free_streams.push_back(i);
+        entry.in_use = false;
+        return;
     }
 
     NCNN_LOGE("reclaim_stream unknown stream %p on device %d", (void*)stream, info.device_index());
@@ -841,20 +931,12 @@ void CudaDevice::reclaim_event(cudaEvent_t event) const
 
 cudaStream_t CudaDevice::allocation_stream(const CudaAllocator* allocator) const
 {
-    if (!is_valid() || !allocator)
+    if (!is_valid() || !allocator || allocator->type != CudaAllocator::Blob)
         return nullptr;
 
-    // 仅跨流读取时查找，普通同流计算无需加锁
-    {
-        MutexLockGuard lock(d->stream_lock);
-        for (const CudaDevicePrivate::Stream& entry : d->streams)
-        {
-            if (entry.blob_allocator.get() == allocator)
-                return entry.stream;
-        }
-    }
-
-    return allocator == blob_allocator() ? cudaStreamLegacy : nullptr;
+    // 调用方创建的分配器不在设备流池中，直接读取绑定流，无需 RTTI 或流池锁。
+    const cudaStream_t stream = static_cast<const CudaBlobAllocator*>(allocator)->stream();
+    return stream ? stream : cudaStreamLegacy;
 }
 
 int CudaDevice::wait_cuda_peer_stream(const CudaDevice* producer, cudaStream_t src, cudaStream_t dst) const
@@ -895,10 +977,13 @@ void CudaDevice::retain_failed_buffer(const CudaMat& buffer) const
     // 不延长外部分配器的使用期限，只隔离本设备拥有的资源
     if (!buffer.allocator || buffer.allocator->cudadev != this)
         return;
-    if (buffer.allocator != staging_allocator() && !allocation_stream(buffer.allocator))
+    const bool owned = buffer.allocator == staging_allocator() || buffer.allocator == blob_allocator();
+    MutexLockGuard lock(d->stream_lock);
+    if (!owned && std::none_of(d->streams.begin(), d->streams.end(), [&](const CudaDevicePrivate::Stream& entry) {
+            return entry.blob_allocator.get() == buffer.allocator;
+        }))
         return;
 
-    MutexLockGuard lock(d->stream_lock);
     d->failed_buffers.push_back(buffer);
 }
 
@@ -947,6 +1032,52 @@ cudaMemPool_t CudaDevice::blob_memory_pool() const
     return owner->d->blob_pool;
 }
 #endif
+
+// 图的工作区在多次推理间一直占用显存。将它排除在空闲缓存预算之外，避免每次
+// 等待都把下一帧需要的临时块退还给驱动。只调整本库私有池，保留调用方自设的阈值。
+void CudaDevice::adjust_graph_workspace(size_t bytes, bool reserve) const
+{
+#if CUDART_VERSION >= 11020
+    if (!d->blob_pool || g_cuda_exiting.load(std::memory_order_relaxed))
+        return;
+
+    MutexLockGuard guard(d->pool_lock);
+    const uint64_t previous = cuda_blob_pool_cache_size + d->graph_bytes;
+    if (reserve)
+        d->graph_bytes += bytes;
+    else
+        d->graph_bytes -= bytes;
+
+    if (d->custom_threshold)
+    {
+        if (!d->graph_bytes)
+            d->custom_threshold = false;
+        return;
+    }
+
+    uint64_t threshold = 0;
+    const cudaError_t previous_error = cudaPeekAtLastError();
+    cudaError_t ret = cudaMemPoolGetAttribute(d->blob_pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+    if (ret == cudaSuccess && threshold != previous)
+    {
+        d->custom_threshold = d->graph_bytes != 0;
+        return;
+    }
+    if (ret == cudaSuccess)
+    {
+        threshold = cuda_blob_pool_cache_size + d->graph_bytes;
+        ret = cudaMemPoolSetAttribute(d->blob_pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+    }
+    if (ret != cudaSuccess)
+    {
+        clear_cuda_pool_fallback_error(previous_error, ret);
+        NCNN_LOGE("CUDA graph pool threshold update failed: %s", cudaGetErrorString(ret));
+    }
+#else
+    (void)bytes;
+    (void)reserve;
+#endif
+}
 
 int CudaDevice::enable_pool_access(int accessing_device) const
 {

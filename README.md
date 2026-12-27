@@ -18,7 +18,8 @@ ncnn-cuda 为 [ncnn](https://github.com/Tencent/ncnn) 提供面向 NVIDIA GPU �
 
 ## Quick Start
 
-Set `net.opt.use_cuda` before loading the model. Replace the input shape, data and blob names with those of your model.
+[main.cpp](main.cpp) enables CUDA before loading the bundled SqueezeNet v1.1 [model](examples/squeezenet_v1.1.param) and [weights](examples/squeezenet_v1.1.bin).
+It passes a zero-filled 224 × 224 × 3 tensor to `data` and reads 1,000 class probabilities from `prob`.
 
 ```cpp
 #include "net.h"
@@ -28,20 +29,23 @@ int main()
     ncnn::Net net;
     net.opt.use_cuda = true;
 
-    if (net.load_param("model.ncnn.param") || net.load_model("model.ncnn.bin"))
+    if (net.load_param("examples/squeezenet_v1.1.param") ||
+        net.load_model("examples/squeezenet_v1.1.bin"))
         return -1;
 
     ncnn::Mat in(224, 224, 3);
     in.fill(0.f);
 
     ncnn::Extractor ex = net.create_extractor();
-    if (ex.input("in0", in))
+    if (ex.input("data", in))
         return -1;
 
     ncnn::Mat out;
-    return ex.extract("out0", out);
+    return ex.extract("prob", out);
 }
 ```
+
+Run this example from the repository root so it can find the model files in `examples/`. It returns `0` on success without printing the scores.
 
 Use [pnnx](tools/pnnx) to convert PyTorch, ONNX or Caffe models to ncnn. Available storage, arithmetic and accumulation precisions depend on the operator and GPU.
 
@@ -55,8 +59,11 @@ For Windows x64, install CMake, Ninja, the CUDA Toolkit and cuDNN. Set `CUDA_PAT
 git clone --recursive https://github.com/GIBEREZ/ncnn-cuda.git
 cd ncnn-cuda
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNCNN_CUDA=ON -DNCNN_VULKAN=ON
-cmake --build build --target ncnn
+cmake --build build --target ncnn_cuda
+.\build\ncnn_cuda.exe
 ```
+
+Building `ncnn_cuda` also builds the `ncnn` library. To build only the library, run `cmake --build build --target ncnn`.
 
 CUDA and Vulkan can be built together. Select one GPU backend per network.
 
@@ -86,7 +93,7 @@ Each result is the mean of 20 runs after one warm-up. GPU timings include input 
 
 ## benchncnn on the GeForce RTX 4080 SUPER
 
-The screenshot compares **upstream ncnn with Vulkan (left)** and **ncnn-cuda with CUDA (right)** on the same GPU. Both runs used Windows x64 Release builds and the 35 model graphs bundled with `benchncnn`. CUDA had lower mean latency on 13 models and Vulkan on 22.
+The screenshot compares **upstream ncnn with Vulkan (left)** and **ncnn-cuda with CUDA (right)** on the same GPU. Both runs used Windows x64 Release builds and the 35 model graphs bundled with `benchncnn`. CUDA had lower mean latency on 28 models and Vulkan on 7.
 
 **Precision settings differ.** The Vulkan build enabled FP16 packing, storage and arithmetic where supported. The CUDA build used FP32 for floating-point models. Both enabled INT8 inference for quantized models.
 

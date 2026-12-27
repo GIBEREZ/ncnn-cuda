@@ -10,6 +10,10 @@
 #include <iomanip>
 #include <ostream>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace cuda_test {
 
 std::string json_string(std::string_view text)
@@ -43,16 +47,27 @@ const char* status_name(Status status)
     }
 }
 
-std::string number(double value)
+std::string milliseconds(const Timing& t)
 {
+    if (t.status != Status::passed) return status_name(t.status);
     char text[64];
-    std::snprintf(text, sizeof(text), "%.6f", value);
+    std::snprintf(text, sizeof(text), "%.6f", t.ms);
     return text;
 }
 
-std::string milliseconds(const Timing& t)
+std::string speedup_symbol()
 {
-    return t.status == Status::passed ? number(t.ms) : status_name(t.status);
+#ifdef _WIN32
+    // Only a console needs its active code page. Redirected logs stay UTF-8.
+    DWORD mode;
+    if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &mode))
+    {
+        char symbol[4];
+        const int size = WideCharToMultiByte(GetConsoleOutputCP(), 0, L"×", 1, symbol, sizeof(symbol), nullptr, nullptr);
+        if (size > 0) return std::string(symbol, size);
+    }
+#endif
+    return "×";
 }
 
 void write_backend(std::ostream& out, const Timing& t, bool timed)
@@ -197,20 +212,25 @@ int record_case(Session& s, const std::string& parameters, int pack, const CaseO
 
     const char* path = opts.path == Path::inplace || r.first.inplace ? "inplace" : "forward";
     const std::string label = std::string(s.suite.name) + " " + precision_name(s.precision);
-    const std::string speedup = timed && paired ? number(r.vulkan.ms / r.cuda_repeat.ms) : "-";
     const char* op = verified ? r.info.operation : "-";
     const char* acc = verified ? r.info.accumulation : "-";
     if (timed)
     {
+        static const std::string symbol = speedup_symbol();
+        char speedup[64] = "-";
+        // Pad the number separately so the multibyte suffix occupies one column.
+        if (paired)
+            std::snprintf(speedup, sizeof(speedup), "%9.3f%s", r.vulkan.ms / r.cuda_repeat.ms, symbol.c_str());
+
         const std::string params = parameters + " pack=" + std::to_string(pack) + " " + r.info.model + reason;
         if (s.options.details)
             std::printf("%-36s %12s %12s %12s %12s %10s  %s %s storage=%s op=%s acc=%s\n", label.c_str(),
                         milliseconds(r.cpu).c_str(), milliseconds(r.vulkan).c_str(), milliseconds(r.cuda).c_str(),
-                        milliseconds(r.cuda_repeat).c_str(), speedup.c_str(), status, params.c_str(), r.info.storage.c_str(), op, acc);
+                        milliseconds(r.cuda_repeat).c_str(), speedup, status, params.c_str(), r.info.storage.c_str(), op, acc);
         else
             std::printf("%-30s %-6s %-15s %-12s %-13s %12s %12s %12s %10s  %s\n",
                         label.c_str(), status, r.info.storage.c_str(), op, acc, milliseconds(r.cpu).c_str(),
-                        milliseconds(r.vulkan).c_str(), milliseconds(r.cuda_repeat).c_str(), speedup.c_str(), params.c_str());
+                        milliseconds(r.vulkan).c_str(), milliseconds(r.cuda_repeat).c_str(), speedup, params.c_str());
     }
     else if (s.options.details || failure || skipped)
         std::printf("%s %s %s hint=%d %s CPU=%s CUDA=%s Vulkan=%s same_gpu=%d storage=%s op=%s acc=%s max_abs=%.9g%s\n",

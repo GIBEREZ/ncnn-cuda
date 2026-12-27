@@ -5,6 +5,8 @@
 
 #if NCNN_CUDA
 
+#include "command.h"
+
 #include <cuda_fp16.h>
 
 #include <cublas_v2.h>
@@ -312,33 +314,6 @@ __global__ void deconvolution1d_col2im_kernel(
     output[oc * outw + ox] = deconvolution1d_cuda_activation(sum, activation_type, activation_param0, activation_param1);
 }
 
-void deconvolution1d_cuda_destroy_cublas_handle(void* handle)
-{
-    if (!handle)
-        return;
-    const cublasStatus_t status = cublasDestroy((cublasHandle_t)handle);
-    if (status != CUBLAS_STATUS_SUCCESS)
-        NCNN_LOGE("  *  CUDA Deconvolution1D destroy_pipeline failed  cublasDestroy returned %d", (int)status);
-}
-
-int deconvolution1d_cuda_create_cublas_handle(void*& dst)
-{
-    if (dst)
-        return 0;
-    cublasHandle_t handle = nullptr;
-    cublasStatus_t status = cublasCreate(&handle);
-    if (status == CUBLAS_STATUS_SUCCESS)
-        status = cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH);
-    if (status != CUBLAS_STATUS_SUCCESS)
-    {
-        NCNN_LOGE("  *  CUDA Deconvolution1D upload_model failed  cuBLAS handle setup returned %d", (int)status);
-        deconvolution1d_cuda_destroy_cublas_handle(handle);
-        return -233;
-    }
-    dst = handle;
-    return 0;
-}
-
 template<typename T, typename W>
 static int launch_deconvolution1d(
     const CudaMat& input_blob,
@@ -357,8 +332,6 @@ static int launch_deconvolution1d(
     float activation_param0,
     float activation_param1,
     bool dynamic_weight,
-    void* cublas_handle,
-    std::mutex& cublas_mutex,
     CudaMat& output_blob,
     CudaCompute& cmd, const Option& opt, cudaStream_t stream)
 {
@@ -435,7 +408,7 @@ static int launch_deconvolution1d(
         return deconvolution1d_check_launch();
     }
 
-    const bool use_gemm = !dynamic_weight && cublas_handle && operations >= 131072;
+    const bool use_gemm = !dynamic_weight && operations >= 131072;
     const int total = shape.out_w * num_output;
     const int threads_per_block = 256;
     const int blocks_per_grid = (total - 1) / threads_per_block + 1;
@@ -499,33 +472,28 @@ static int launch_deconvolution1d(
     }
     const float alpha = 1.f;
     const float beta = 0.f;
-    cublasStatus_t status;
+    cublasHandle_t handle = nullptr;
+    const int handle_ret = cmd.get_cublas_handle(handle, CUBLAS_PEDANTIC_MATH);
+    if (handle_ret != 0)
     {
-        // Keep the stream binding and GEMM submission atomic for concurrent callers.
-        const std::lock_guard<std::mutex> lock(cublas_mutex);
-        cublasHandle_t handle = (cublasHandle_t)cublas_handle;
-        status = cublasSetStream(handle, stream);
-        if (status != CUBLAS_STATUS_SUCCESS)
-        {
-            NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  cublasSetStream returned %d", (int)status);
-            return -233;
-        }
-        status = cublasSgemm(
-            handle,
-            CUBLAS_OP_N,
-            CUBLAS_OP_N,
-            input_blob.w,
-            col_channels,
-            inch,
-            &alpha,
-            gemm_input,
-            input_blob.w,
-            static_cast<const float*>(weight_data.gpu_data),
-            inch,
-            &beta,
-            static_cast<float*>(col_blob.gpu_data),
-            input_blob.w);
+        NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  get cuBLAS handle returned %d", handle_ret);
+        return handle_ret;
     }
+    const cublasStatus_t status = cublasSgemm(
+        handle,
+        CUBLAS_OP_N,
+        CUBLAS_OP_N,
+        input_blob.w,
+        col_channels,
+        inch,
+        &alpha,
+        gemm_input,
+        input_blob.w,
+        static_cast<const float*>(weight_data.gpu_data),
+        inch,
+        &beta,
+        static_cast<float*>(col_blob.gpu_data),
+        input_blob.w);
     if (status != CUBLAS_STATUS_SUCCESS)
     {
         NCNN_LOGE("  *  CUDA Deconvolution1D forward failed  cuBLAS SGEMM status %d", (int)status);
@@ -568,8 +536,6 @@ int deconvolution1d_cuda(
     float activation_param0,
     float activation_param1,
     bool dynamic_weight,
-    void* cublas_handle,
-    std::mutex& cublas_mutex,
     CudaMat& output_blob, CudaCompute& cmd, const Option& opt)
 {
     cudaStream_t stream = nullptr;
@@ -600,7 +566,7 @@ int deconvolution1d_cuda(
     }
     return launch(input_blob, weight_data, bias_data, inch, num_output, kernel_w, dilation_w, stride_w,
                   pad_left, pad_right, output_pad_right, output_w, activation_type, activation_param0,
-                  activation_param1, dynamic_weight, cublas_handle, cublas_mutex, output_blob, cmd, opt, stream);
+                  activation_param1, dynamic_weight, output_blob, cmd, opt, stream);
 }
 
 } // namespace ncnn

@@ -15,6 +15,8 @@
 
 #if NCNN_CUDA
 #include <cuda_runtime_api.h>
+
+struct cublasContext;
 #endif
 
 #if NCNN_PLATFORM_API
@@ -216,6 +218,16 @@ class CudaDevice;
 class NCNN_EXPORT CudaAllocator
 {
 public:
+    // The stream and storage rules must also work in NCNN_DISABLE_RTTI builds.
+    enum Type
+    {
+        Custom,
+        Blob,
+        Weight,
+        Staging,
+        WeightStaging
+    };
+
     explicit CudaAllocator(const CudaDevice* cudadev);
     virtual ~CudaAllocator();
 
@@ -228,8 +240,15 @@ public:
 
 public:
     const CudaDevice* cudadev;
+    const Type type;
 
 private:
+    friend class CudaBlobAllocator;
+    friend class CudaWeightAllocator;
+    friend class CudaStagingAllocator;
+    friend class CudaWeightStagingAllocator;
+    CudaAllocator(const CudaDevice* cudadev, Type type);
+
     CudaAllocator(const CudaAllocator&) = delete;
     CudaAllocator& operator=(const CudaAllocator&) = delete;
 };
@@ -242,12 +261,26 @@ public:
     ~CudaBlobAllocator() override;
 
 public:
+    // Borrowed handle. The allocator never destroys the caller's stream.
+    cudaStream_t stream() const;
+
     void clear() override;
 
     void* fastMalloc(size_t size) override;
     void fastFree(void* ptr) override;
 
 private:
+    friend class CudaComputePrivate;
+    friend class CudaDevicePrivate;
+    friend class CudaCompute;
+    friend class CudaCaptureScope;
+    Mutex& submission_lock() const;
+    cudaError_t begin_capture();
+    cudaError_t end_capture(cudaGraph_t& graph);
+    int get_cublas_handle(cublasContext*& handle, int math_mode);
+    int restore_cublas_workspace(cublasContext* handle);
+    void destroy_blas_handles();
+
     CudaBlobAllocatorPrivate* const d;
 };
 
