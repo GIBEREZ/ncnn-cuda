@@ -7,6 +7,9 @@
 
 #include "innerproduct.h"
 
+#include <math.h>
+#include <string.h>
+
 namespace ncnn {
 
     InnerProduct_cuda::InnerProduct_cuda()
@@ -38,6 +41,23 @@ namespace ncnn {
         return 0;
     }
 
+    // ModelBin may return a borrowed view. Keep only the logical values
+    // alive until upload, even when the original data goes out of scope.
+    static Mat innerproduct_model_vector(const Mat& data, int count)
+    {
+        if (data.empty() || data.elempack != 1 || data.n != 1 || (size_t)data.w * data.h * data.d * data.c != (size_t)count)
+            return Mat();
+
+        Mat flat = data.reshape(count);
+        if (flat.empty() || flat.refcount)
+            return flat;
+
+        Mat owned(count, flat.elemsize);
+        if (!owned.empty())
+            memcpy(owned.data, flat.data, (size_t)count * flat.elemsize);
+        return owned;
+    }
+
     int InnerProduct_cuda::load_model(const ModelBin& mb)
     {
         weight_blob.release();
@@ -45,14 +65,14 @@ namespace ncnn {
         if (num_output <= 0 || weight_data_size <= 0 || weight_data_size % num_output != 0)
             return -1;
 
-        Mat weights = mb.load(weight_data_size, 0);
+        Mat weights = innerproduct_model_vector(mb.load(weight_data_size, 0), weight_data_size);
         if (weights.empty())
             return -100;
 
         Mat bias;
         if (bias_term)
         {
-            bias = mb.load(num_output, 1);
+            bias = innerproduct_model_vector(mb.load(num_output, 1), num_output);
             if (bias.empty())
                 return -100;
         }
@@ -99,17 +119,66 @@ namespace ncnn {
         return 0;
     }
 
+    // Only pack if every FP32 weight survives a bit-exact round trip.
+    // In particular, preserve signed zero and reject rounded FP32 values.
+    static bool innerproduct_pack_weights(const Mat& weights, Mat& packed, bool bf16)
+    {
+        const float* src = weights;
+        unsigned short* dst = packed;
+        for (int i = 0; i < weights.w; i++)
+        {
+            const float value = src[i];
+            unsigned short bits;
+            if (bf16)
+                bits = float32_to_bfloat16(value);
+            else
+            {
+                // The scalar NCNN encoder flushes half subnormals. Restore
+                // values originally loaded from FP16 in units of 2^-24.
+                const float magnitude = fabsf(value);
+                if (magnitude > 0.f && magnitude < 1.f / 16384.f)
+                    bits = (value < 0.f ? 0x8000u : 0u) | (unsigned short)(magnitude * 16777216.f);
+                else
+                    bits = float32_to_float16(value);
+            }
+            const float decoded = bf16 ? bfloat16_to_float32(bits) : float16_to_float32(bits);
+            if (memcmp(src + i, &decoded, sizeof(float)) != 0)
+                return false;
+            dst[i] = bits;
+        }
+        return true;
+    }
+
     int InnerProduct_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
+        InnerProductWeightStorage storage = InnerProductWeightStorage::Native;
+        Mat packed;
+        if (!weight_data.empty() && weight_data.elemsize == 4u && (opt.use_fp16_storage || opt.use_bf16_storage))
+        {
+            packed.create(weight_data_size, (size_t)2u);
+            if (packed.empty())
+            {
+                NCNN_LOGE("  *  CUDA InnerProduct upload_model failed  packed weight allocation failed");
+                return -100;
+            }
+            if (innerproduct_pack_weights(weight_data, packed, opt.use_bf16_storage))
+                storage = opt.use_bf16_storage ? InnerProductWeightStorage::BF16 : InnerProductWeightStorage::FP16;
+            else
+                packed.release();
+        }
+
+        // Disable automatic conversion for FP32 fallback weights, bias and
+        // descales. The transfer owns the staging copy after record_upload.
         Option opt_upload = opt;
         opt_upload.use_fp16_storage = false;
         opt_upload.use_bf16_storage = false;
-        cmd.record_upload(weight_data, weight_blob, opt_upload);
+        cmd.record_upload(packed.empty() ? weight_data : packed, weight_blob, opt_upload);
         if (weight_blob.empty())
         {
             NCNN_LOGE("  *  CUDA InnerProduct upload_model failed  weight_data upload failed");
             return -100;
         }
+        weight_storage = storage;
         if (bias_term)
         {
             cmd.record_upload(bias_data, bias_blob, opt_upload);
@@ -150,7 +219,8 @@ namespace ncnn {
             return -100;
         }
         const bool narrow = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
-        bool valid_type = weight_blob.elemsize == 4u && (input_blob.elemsize == 4u || narrow);
+        const size_t weight_size = weight_storage == InnerProductWeightStorage::Native ? 4u : 2u;
+        bool valid_type = weight_blob.elemsize == weight_size && (input_blob.elemsize == 4u || narrow);
 #if NCNN_INT8
         const bool int8 = opt.use_int8_inference && weight_blob.elemsize == 1u && !descale_blob.empty();
         valid_type = valid_type || (int8 && (input_blob.elemsize == 4u || input_blob.elemsize == 1u));
@@ -205,7 +275,8 @@ namespace ncnn {
         else
 #endif
         {
-            const int ret = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, num_input, activation_type, param0, param1, cmd, opt);
+            const int ret = innerproduct_cuda(input_blob, output_blob, weight_blob, bias_blob, weight_storage,
+                                               num_input, activation_type, param0, param1, cmd, opt);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA InnerProduct forward failed  innerproduct_cuda returned %d", ret);

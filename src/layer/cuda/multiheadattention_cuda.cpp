@@ -193,10 +193,18 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  context allocation failed");
             return -100;
         }
-        const int ret = attention->forward(projected, context, cmd, opt);
+        // Uncached projections are FP32 and Q already includes the model scale.
+        // Fresh 32-float rows and head strides preserve the K/V base alignment.
+        const bool compact = !kv_cache && width == 32 && num_heads <= 65535 && projected[0].h >= 8
+                             && projected[1].h > 64 && projected[1].h <= 128
+                             && (workspace->type != CudaAllocator::Custom
+                                 || (reinterpret_cast<size_t>(projected[1].gpu_data) | reinterpret_cast<size_t>(projected[2].gpu_data)) % 16 == 0);
+        const int ret = compact ? multiheadattention_cuda_context(projected, context[0], cmd, opt)
+                                : attention->forward(projected, context, cmd, opt);
         if (ret || context[0].empty() || !context[0].gpu_data)
         {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  SDPA returned %d or produced empty output", ret);
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  %s returned %d or produced empty output",
+                      compact ? "multiheadattention_cuda_context" : "SDPA", ret);
             return ret ? ret : -100;
         }
         CudaMat& output = output_blobs[0];

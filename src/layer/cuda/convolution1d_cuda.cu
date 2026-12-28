@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <climits>
+#include <cstdint>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -146,11 +147,17 @@ struct Convolution1DWindow
     float param1;
 };
 
-// A warp covers 32 output positions and eight filters. Its lanes reuse
-// overlapping input windows for four neighboring positions and two filters.
+template<typename T>
+struct alignas(4 * sizeof(T)) Convolution1DQuartet
+{
+    T data[4];
+};
+
+// A warp covers 32 output positions and four or eight filters. Its lanes
+// reuse overlapping input windows for four neighboring positions.
 // Divide the input channels among warps so that even short rows expose
 // enough parallelism, then reduce in FP32 before applying the epilogue.
-template<int Kernel, int Stride, typename T>
+template<int Kernel, int Stride, bool Full, typename T, int Filters = 2>
 static __global__ void convolution1d_window_kernel(
     const T* __restrict__ input, const float* __restrict__ weights, const float* bias, T* output,
     Convolution1DWindow g)
@@ -159,26 +166,52 @@ static __global__ void convolution1d_window_kernel(
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
     const int x0 = blockIdx.x * 32;
-    const int oc0 = blockIdx.y * 8;
-    const int start = (x0 + (lane % 8) * 4) * Stride - g.pad_left;
+    constexpr int channels = 4 * Filters;
+    const int oc0 = blockIdx.y * channels;
+    const int center = (x0 + (lane % 8) * 4) * Stride;
     const int oc = oc0 + lane / 8;
-    float sum[2][4] = {};
+    float sum[Filters][4] = {};
 
 #pragma unroll 2
     for (int q = warp; q < g.inch; q += 8)
     {
         float window[span];
-#pragma unroll
-        for (int i = 0; i < span; i++)
+        if constexpr (Full)
         {
-            const int x = start + i;
-            window[i] = (unsigned)x < (unsigned)g.inw ? (float)input[q * g.inw + x] : g.pad_value;
+            // A lane owns four outputs. The central one or two quartets
+            // are complete and aligned. Only the halos may cross an edge.
+            constexpr int left = Kernel / 2;
+            constexpr int end = left + 4 * Stride;
+            const T* src = input + (size_t)q * g.inw + center;
+#pragma unroll
+            for (int i = 0; i < left; i++)
+                window[i] = center ? (float)src[i - left] : g.pad_value;
+#pragma unroll
+            for (int i = 0; i < Stride; i++)
+            {
+                const Convolution1DQuartet<T> v = *reinterpret_cast<const Convolution1DQuartet<T>*>(src + 4 * i);
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    window[left + 4 * i + j] = v.data[j];
+            }
+#pragma unroll
+            for (int i = end; i < span; i++)
+                window[i] = center + 4 * Stride < g.inw ? (float)src[i - left] : g.pad_value;
+        }
+        else
+        {
+#pragma unroll
+            for (int i = 0; i < span; i++)
+            {
+                const int x = center - g.pad_left + i;
+                window[i] = (unsigned)x < (unsigned)g.inw ? (float)input[(size_t)q * g.inw + x] : g.pad_value;
+            }
         }
 #pragma unroll
-        for (int j = 0; j < 2; j++)
+        for (int j = 0; j < Filters; j++)
         {
             const int p = oc + j * 4;
-            if (p < g.outch)
+            if (Full || p < g.outch)
             {
 #pragma unroll
                 for (int k = 0; k < Kernel; k++)
@@ -193,18 +226,20 @@ static __global__ void convolution1d_window_kernel(
     }
 
     // Consecutive float4 stores put the partial results in [warp][channel][x] order.
-    __shared__ __align__(16) float partial[8][8][32];
+    __shared__ __align__(16) float partial[8][channels][32];
 #pragma unroll
-    for (int j = 0; j < 2; j++)
+    for (int j = 0; j < Filters; j++)
     {
         float* dst = &partial[warp][j * 4 + lane / 8][lane % 8 * 4];
         *reinterpret_cast<float4*>(dst) = make_float4(sum[j][0], sum[j][1], sum[j][2], sum[j][3]);
     }
     __syncthreads();
 
+    if (warp >= channels)
+        return;
     const int p = oc0 + warp;
     const int x = x0 + lane;
-    if (p >= g.outch || x >= g.outw)
+    if (!Full && (p >= g.outch || x >= g.outw))
         return;
     float value = bias ? bias[p] : 0.f;
 #pragma unroll
@@ -213,12 +248,24 @@ static __global__ void convolution1d_window_kernel(
     output[p * g.outw + x] = convolution1d_activation(value, g.activation_type, g.param0, g.param1);
 }
 
+template<typename T, bool Full>
+static auto convolution1d_select_window(int kernel_size, int stride)
+{
+    if (kernel_size == 1)
+        return convolution1d_window_kernel<1, 1, Full, T>;
+    if (kernel_size == 3)
+        return stride == 1 ? convolution1d_window_kernel<3, 1, Full, T> : convolution1d_window_kernel<3, 2, Full, T>;
+    if (kernel_size == 5)
+        return convolution1d_window_kernel<5, 1, Full, T>;
+    return convolution1d_window_kernel<7, 2, Full, T>;
+}
+
 // A dynamic 3-D filter has padding between output channels. Accumulate
 // directly from its native storage without flattening the padding.
 template<typename T, typename W>
 __global__ void convolution1d_direct_kernel(const T* input, const W* weights, const W* bias, T* output,
                                              int total, int inw, int outw, int inch, size_t weight_stride,
-                                             int kernel_w, int stride_w, int dilation_w, int pad_left, float pad_value,
+                                             int bias_plane, size_t bias_stride, int kernel_w, int stride_w, int dilation_w, int pad_left, float pad_value,
                                              int activation_type, float param0, float param1)
 {
     const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -227,7 +274,12 @@ __global__ void convolution1d_direct_kernel(const T* input, const W* weights, co
     const int oc = index / outw;
     const int start = (int)(index % outw) * stride_w - pad_left;
     const W* filter = weights + (size_t)oc * weight_stride;
-    float sum = bias ? (float)bias[oc] : 0.f;
+    float sum = 0.f;
+    if (bias)
+    {
+        const size_t i = bias_plane ? (oc / bias_plane) * bias_stride + oc % bias_plane : oc;
+        sum = (float)bias[i];
+    }
     for (int q = 0; q < inch; q++)
     {
         for (int k = 0; k < kernel_w; k++)
@@ -296,8 +348,11 @@ int Convolution1D_cuda::convolution1d_typed(
         return -100;
     if (weight_blob.elemsize != 4u && weight_blob.elemsize != sizeof(T))
         return -100;
-    if (bias_term && (bias_blob.elemsize != weight_blob.elemsize || bias_blob.w < output_channels))
+    const size_t plane = (size_t)bias_blob.w * bias_blob.h * bias_blob.d;
+    if (bias_term && (bias_blob.elemsize != weight_blob.elemsize || plane * bias_blob.c < (size_t)output_channels))
         return -100;
+    // The CPU flattens dynamic bias by skipping each channel's padding.
+    const int bias_plane = bias_term && plane < (size_t)output_channels && bias_blob.cstep != plane ? (int)plane : 0;
     if (input_blob.dims != 1 && input_blob.dims != 2)
         return -100;
 
@@ -342,7 +397,7 @@ int Convolution1D_cuda::convolution1d_typed(
 
     const int total = outw * output_channels;
     const int weight_ld = weight_blob.dims == 3 ? (int)weight_blob.cstep : K;
-    if (weight_blob.elemsize == 2u || (size_t)total * K <= 131072)
+    if (weight_blob.elemsize == 2u || bias_plane || (size_t)total * K <= 131072)
     {
         const int threads_per_block = 256;
         const int blocks_per_grid = (total - 1) / threads_per_block + 1;
@@ -350,13 +405,13 @@ int Convolution1D_cuda::convolution1d_typed(
             convolution1d_direct_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<const T*>(weight_blob.gpu_data),
                 bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
-                total, inw, outw, inch, weight_ld, kernel_size, stride_w, dilation_w, effective_pad_left,
+                total, inw, outw, inch, weight_ld, bias_plane, bias_blob.cstep, kernel_size, stride_w, dilation_w, effective_pad_left,
                 pad_value, activation_type, param0, param1);
         else
             convolution1d_direct_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
                 static_cast<const T*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
                 bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<T*>(output_blob.gpu_data),
-                total, inw, outw, inch, weight_ld, kernel_size, stride_w, dilation_w, effective_pad_left,
+                total, inw, outw, inch, weight_ld, bias_plane, bias_blob.cstep, kernel_size, stride_w, dilation_w, effective_pad_left,
                 pad_value, activation_type, param0, param1);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
@@ -375,23 +430,29 @@ int Convolution1D_cuda::convolution1d_typed(
         && output_channels <= 65535 * 8 && K <= 2048 && (size_t)total * K <= 64 * 1024 * 1024)
     {
         const dim3 threads_per_block(32, 8);
-        const dim3 blocks_per_grid((outw + 31) / 32, (output_channels + 7) / 8);
         const T* input = static_cast<const T*>(input_blob.gpu_data);
         const float* weights = static_cast<const float*>(weight_blob.gpu_data);
         const float* bias = bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0;
         T* output = static_cast<T*>(output_blob.gpu_data);
         const Convolution1DWindow g = {inw, outw, inch, output_channels, weight_ld, effective_pad_left, pad_value,
                                        activation_type, param0, param1};
-        if (kernel_size == 1)
-            convolution1d_window_kernel<1, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
-        else if (kernel_size == 3 && stride_w == 1)
-            convolution1d_window_kernel<3, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
-        else if (kernel_size == 3)
-            convolution1d_window_kernel<3, 2><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
-        else if (kernel_size == 5)
-            convolution1d_window_kernel<5, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
-        else
-            convolution1d_window_kernel<7, 2><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
+        // Full tiles align every row and lane offset. A shallow view can
+        // retain the original allocator and refcount at a shifted address.
+        const bool full = outw % 32 == 0 && output_channels % 8 == 0 &&
+                          inw == outw * stride_w && effective_pad_left == kernel_size / 2 &&
+                          reinterpret_cast<std::uintptr_t>(input) % alignof(Convolution1DQuartet<T>) == 0;
+        // Long reductions with little spatial parallelism benefit from
+        // smaller filter tiles. The eight input partitions and FP32 sum
+        // order stay unchanged while twice as many blocks share the work.
+        const bool split = full && total <= 32768 && K >= 768
+                           && ((kernel_size == 3 && stride_w == 1) || kernel_size == 7);
+        const dim3 blocks_per_grid((outw + 31) / 32, split ? output_channels / 4 : (output_channels + 7) / 8);
+        auto kernel = full ? convolution1d_select_window<T, true>(kernel_size, stride_w)
+                           : convolution1d_select_window<T, false>(kernel_size, stride_w);
+        if (split)
+            kernel = kernel_size == 3 ? convolution1d_window_kernel<3, 1, true, T, 1>
+                                      : convolution1d_window_kernel<7, 2, true, T, 1>;
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, bias, output, g);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {

@@ -83,6 +83,26 @@ namespace ncnn {
                 return -1;
             }
 
+            // Swapping height and channels keeps row order when one of
+            // them is a singleton. Both layouts must be free of padding.
+            // Leave borrowed storage and independent destinations untouched.
+            if (dims == 3 && order_type == 2 && (input_blob.h == 1 || input_blob.c == 1)
+                && input_blob.cstep == (size_t)input_blob.w * input_blob.h
+                && input_blob.w * input_blob.elemsize % 16 == 0 && input_blob.refcount
+                && input_blob.alloc_bytes == input_blob.cstep * input_blob.c * input_blob.elemsize
+                && (!output_blob.gpu_data || output_blob.gpu_data == input_blob.gpu_data))
+            {
+                const int channels = input_blob.h;
+                output_blob = input_blob;
+                output_blob.h = input_blob.c;
+                output_blob.c = channels;
+                output_blob.cstep = (size_t)output_blob.w * output_blob.h;
+
+                NCNN_LOGE("  *  forward output_blob w=%d,h=%d,d=%d,c=%d,dims=%d", output_blob.w, output_blob.h, output_blob.d, output_blob.c, output_blob.dims);
+                NCNN_LOGE("  *  CUDA Permute forward done");
+                return 0;
+            }
+
             const int* axes = dims == 2   ? axis_permutations_2d[order_type]
                               : dims == 3 ? axis_permutations_3d[order_type]
                                           : axis_permutations_4d[order_type];
@@ -110,11 +130,10 @@ namespace ncnn {
                 return -100;
             }
 
-            const int ret = input_blob.elemsize == 2u ? permute_cuda_16bit(input_blob, output_blob, axes, cmd, opt)
-                                                      : permute_cuda(input_blob, output_blob, order_type, cmd, opt);
+            const int ret = permute_cuda(input_blob, output_blob, axes, cmd, opt);
             if (ret != 0)
             {
-                NCNN_LOGE("  *  CUDA Permute forward failed  %s returned %d", input_blob.elemsize == 2u ? "permute_cuda_16bit" : "permute_cuda", ret);
+                NCNN_LOGE("  *  CUDA Permute forward failed  permute_cuda returned %d", ret);
                 return ret;
             }
         }

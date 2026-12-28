@@ -99,25 +99,41 @@ namespace ncnn {
             compact[i] = input[i + (i / spatial) * padding];
     }
 
-    // Each block owns one output and streams one contiguous row of weights.
+    // Keep four weights per thread in both storage formats. Expand before
+    // multiplication so that the same FP32 reduction handles every model.
+    template<bool stream_weights>
+    static __device__ __forceinline__ float4 innerproduct_load4(const float* weights)
+    {
+        const float4* p = reinterpret_cast<const float4*>(weights);
+        return stream_weights ? __ldcs(p) : *p;
+    }
+
+    template<bool stream_weights, bool bf16>
+    static __device__ __forceinline__ float4 innerproduct_load4(const InnerProductStorage16<bf16>* weights)
+    {
+        const ushort4* p = reinterpret_cast<const ushort4*>(weights);
+        const ushort4 values = stream_weights ? __ldcs(p) : *p;
+        using Weight = InnerProductStorage16<bf16>;
+        return make_float4(Weight{values.x}, Weight{values.y}, Weight{values.z}, Weight{values.w});
+    }
+
+    // Share activation loads and conversions across groups of dense filters.
     // Pooling's 1x1 channels may have padding even when their weights are dense.
-    template<bool vectorized, bool stream_weights = false, typename T>
-    static __global__ void innerproduct_vector_kernel(const T* input, const float* weights, T* output, int k,
+    template<bool vectorized, bool stream_weights = false, int filters = 1, typename T, typename W>
+    static __global__ void innerproduct_vector_kernel(const T* input, const W* weights, T* output, int k,
                                                int spatial, int cstep, InnerProductEpilogue epilogue)
     {
-        const int col = blockIdx.x;
+        const int col = blockIdx.x * filters;
         const int lane = threadIdx.x;
         weights += (size_t)col * k;
-        float sum = 0.f;
+        float sums[filters] = {};
 
         if (vectorized)
         {
-            const float4* row = reinterpret_cast<const float4*>(weights);
             // Stream long, single-use filters while keeping the input hot.
-            #pragma unroll 4
+            #pragma unroll 2
             for (int i = lane; i < k / 4; i += blockDim.x)
             {
-                const float4 w = stream_weights ? __ldcs(row + i) : row[i];
                 float4 x;
                 if (stream_weights || cstep == spatial)
                 {
@@ -129,11 +145,22 @@ namespace ncnn {
                     const T* p = input + (size_t)i * 4 * cstep;
                     x = make_float4(p[0], p[cstep], p[2 * cstep], p[3 * cstep]);
                 }
-                sum += x.x * w.x;
-                sum += x.y * w.y;
-                sum += x.z * w.z;
-                sum += x.w * w.w;
+                #pragma unroll
+                for (int f = 0; f < filters; f++)
+                {
+                    const float4 w = innerproduct_load4<stream_weights>(weights + (size_t)f * k + 4 * i);
+                    sums[f] += x.x * w.x;
+                    sums[f] += x.y * w.y;
+                    sums[f] += x.z * w.z;
+                    sums[f] += x.w * w.w;
+                }
             }
+        }
+        else if (spatial == cstep)
+        {
+            #pragma unroll 4
+            for (unsigned int i = lane; i < k; i += blockDim.x)
+                sums[0] += (float)input[i] * (float)weights[i];
         }
         else
         {
@@ -144,7 +171,7 @@ namespace ncnn {
             const int stride = blockDim.x / spatial * cstep + remainder;
             for (int i = lane; i < k; i += blockDim.x)
             {
-                sum += input[pos] * weights[i];
+                sums[0] += (float)input[pos] * (float)weights[i];
                 pos += stride;
                 offset += remainder;
                 if (offset >= spatial)
@@ -155,26 +182,35 @@ namespace ncnn {
             }
         }
 
-        for (int shift = 16; shift > 0; shift >>= 1)
-            sum += __shfl_down_sync(0xffffffff, sum, shift);
-
-        __shared__ float partial[32];
-        if (lane % 32 == 0)
-            partial[lane / 32] = sum;
-        __syncthreads();
-        if (lane < 32)
+        const int warp = lane / 32;
+        const int tid = lane % 32;
+        __shared__ float partial[filters][8];
+        #pragma unroll
+        for (int f = 0; f < filters; f++)
         {
-            sum = lane < blockDim.x / 32 ? partial[lane] : 0.f;
+            #pragma unroll
             for (int shift = 16; shift > 0; shift >>= 1)
+                sums[f] += __shfl_down_sync(0xffffffff, sums[f], shift);
+            if (tid == 0)
+                partial[f][warp] = sums[f];
+        }
+        __syncthreads();
+
+        // Up to eight warp sums per filter. The first warps finish in parallel.
+        if (warp < filters)
+        {
+            float sum = tid < blockDim.x / 32 ? partial[warp][tid] : 0.f;
+            #pragma unroll
+            for (int shift = 4; shift > 0; shift >>= 1)
                 sum += __shfl_down_sync(0xffffffff, sum, shift);
-            if (lane == 0)
-                output[col] = epilogue.apply(sum, col);
+            if (tid == 0)
+                output[col + warp] = epilogue.apply(sum, col + warp);
         }
     }
 
     // For 2-8 dense rows, each block reuses one filter across all input rows.
-    template<int rows, bool vectorized, typename T>
-    static __global__ void innerproduct_small_matrix_kernel(const T* __restrict__ input, const float* __restrict__ weights,
+    template<int rows, bool vectorized, typename T, typename W>
+    static __global__ void innerproduct_small_matrix_kernel(const T* __restrict__ input, const W* __restrict__ weights,
                                                             T* output, int n, int k, InnerProductEpilogue epilogue)
     {
         const int col = blockIdx.x;
@@ -187,7 +223,7 @@ namespace ncnn {
             #pragma unroll 2
             for (int i = tid; i < k / 4; i += blockDim.x)
             {
-                const float4 w = reinterpret_cast<const float4*>(weights)[i];
+                const float4 w = innerproduct_load4<false>(weights + 4 * i);
                 #pragma unroll
                 for (int r = 0; r < rows; r++)
                 {
@@ -237,13 +273,13 @@ namespace ncnn {
         }
     }
 
-    template<int rows, typename T>
-    static int launch_innerproduct_small_matrix(const T* input, const float* weights, T* output, int n, int k, InnerProductEpilogue epilogue, cudaStream_t stream)
+    template<int rows, typename T, typename W>
+    static int launch_innerproduct_small_matrix(const T* input, const W* weights, T* output, int n, int k, InnerProductEpilogue epilogue, cudaStream_t stream)
     {
         // The final reduction assigns one warp to each input row.
         const int threads_per_block = rows <= 4 && k < 8192 ? 128 : 256;
         const int blocks_per_grid = n;
-        if (k % 4 == 0 && (uintptr_t)input % alignof(InnerProductInput4<T>) == 0 && (uintptr_t)weights % alignof(float4) == 0)
+        if (k % 4 == 0 && (uintptr_t)input % alignof(InnerProductInput4<T>) == 0 && (uintptr_t)weights % alignof(InnerProductInput4<W>) == 0)
             innerproduct_small_matrix_kernel<rows, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, output, n, k, epilogue);
         else
             innerproduct_small_matrix_kernel<rows, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, weights, output, n, k, epilogue);
@@ -251,8 +287,8 @@ namespace ncnn {
     }
 
     // Matrix inputs reuse each tile of weights across 16 input rows.
-    template<typename T>
-    static __global__ void innerproduct_matrix_kernel(const T* input, const float* weights, T* output,
+    template<typename T, typename W>
+    static __global__ void innerproduct_matrix_kernel(const T* input, const W* weights, T* output,
                                                int m, int n, int k, int column_tiles, InnerProductEpilogue epilogue)
     {
         __shared__ float a[16][16];
@@ -308,19 +344,14 @@ namespace ncnn {
     }
 
     template<bool packed_dot>
-    static __global__ void innerproduct_dot_int8_kernel(const signed char* input, const signed char* weights, float* output,
-                                                 const float* descales, int k, int cols, InnerProductEpilogue epilogue)
+    static __device__ __forceinline__ int innerproduct_warp_dot_int8(const signed char* input, const signed char* weights,
+                                                                     int k, int lane, int stride)
     {
-        const int col = blockIdx.x % cols;
-        const int row = blockIdx.x / cols;
-        const int lane = threadIdx.x;
-        input += (size_t)row * k;
-        weights += (size_t)col * k;
         int sum = 0;
 #if __CUDA_ARCH__ >= 610
         if (packed_dot)
         {
-            for (int i = lane; i < k / 16; i += blockDim.x)
+            for (int i = lane; i < k / 16; i += stride)
             {
                 const int4 x = reinterpret_cast<const int4*>(input)[i];
                 const int4 w = reinterpret_cast<const int4*>(weights)[i];
@@ -332,12 +363,63 @@ namespace ncnn {
         }
         else
 #endif
+        if (k % 4 == 0 && (uintptr_t)input % alignof(char4) == 0)
         {
-            for (int i = lane; i < k; i += blockDim.x)
+            // Keep the scalar INT32 products when packed arithmetic is disabled.
+            #pragma unroll 2
+            for (int i = lane; i < k / 4; i += stride)
+            {
+                const char4 x = reinterpret_cast<const char4*>(input)[i];
+                const char4 w = reinterpret_cast<const char4*>(weights)[i];
+                sum += (int)x.x * w.x + (int)x.y * w.y + (int)x.z * w.z + (int)x.w * w.w;
+            }
+        }
+        else
+        {
+            #pragma unroll 4
+            for (unsigned int i = lane; i < k; i += stride)
                 sum += (int)input[i] * weights[i];
         }
+#if __CUDA_ARCH__ >= 800
+        sum = __reduce_add_sync(0xffffffffu, sum);
+#else
         for (int shift = 16; shift > 0; shift >>= 1)
             sum += __shfl_down_sync(0xffffffff, sum, shift);
+#endif
+        return sum;
+    }
+
+    // Quantize one short, contiguous input into shared memory and reuse it
+    // across the filters in this block. Each warp owns a complete dot product.
+    template<bool packed_dot>
+    static __global__ void innerproduct_fused_int8_kernel(const float* input, const signed char* weights, float* output,
+                                                          const float* descales, int k, int cols, float scale, InnerProductEpilogue epilogue)
+    {
+        __shared__ __align__(16) signed char packed[2048];
+        #pragma unroll 4
+        for (int i = threadIdx.x; i < k; i += blockDim.x)
+            packed[i] = (signed char)roundf(fminf(127.f, fmaxf(-127.f, input[i] * scale)));
+        __syncthreads();
+
+        const int col = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+        if (col >= cols)
+            return;
+        const int lane = threadIdx.x % 32;
+        const int sum = innerproduct_warp_dot_int8<packed_dot>(packed, weights + (size_t)col * k, k, lane, 32);
+        if (lane == 0)
+            output[col] = epilogue.apply(__fmul_rn((float)sum, descales[col]), col);
+    }
+
+    template<bool packed_dot>
+    static __global__ void innerproduct_dot_int8_kernel(const signed char* input, const signed char* weights, float* output,
+                                                 const float* descales, int k, int cols, InnerProductEpilogue epilogue)
+    {
+        const int col = blockIdx.x % cols;
+        const int row = blockIdx.x / cols;
+        const int lane = threadIdx.x;
+        input += (size_t)row * k;
+        weights += (size_t)col * k;
+        int sum = innerproduct_warp_dot_int8<packed_dot>(input, weights, k, lane, blockDim.x);
 
         __shared__ int partial[8];
         if (lane % 32 == 0)
@@ -346,8 +428,12 @@ namespace ncnn {
         if (lane < 32)
         {
             sum = lane < blockDim.x / 32 ? partial[lane] : 0;
-            for (int shift = 16; shift > 0; shift >>= 1)
+#if __CUDA_ARCH__ >= 800
+            sum = __reduce_add_sync(0xffffffffu, sum);
+#else
+            for (int shift = 4; shift > 0; shift >>= 1)
                 sum += __shfl_down_sync(0xffffffff, sum, shift);
+#endif
             if (lane == 0)
                 output[blockIdx.x] = epilogue.apply(__fmul_rn((float)sum, descales[col]), col);
         }
@@ -365,6 +451,22 @@ namespace ncnn {
         }
 
         const int spatial = input.w * input.h * input.d;
+        const bool packed_dot = opt.use_int8_arithmetic && opt.use_int8_storage;
+        const signed char* w = static_cast<const signed char*>(weights.gpu_data);
+        float* y = static_cast<float*>(output.gpu_data);
+        const float* scales = static_cast<const float*>(descales.gpu_data);
+        const InnerProductEpilogue epilogue = {static_cast<const float*>(bias.gpu_data), activation_type, param0, param1};
+        if (input.elemsize == 4u && output.h == 1 && output.w >= 128 && num_input <= 2048
+            && (input.c == 1 || input.cstep == (size_t)spatial))
+        {
+            const int threads_per_block = 128;
+            const int blocks_per_grid = (output.w - 1) / (threads_per_block / 32) + 1;
+            auto kernel = packed_dot && num_input % 16 == 0 ? innerproduct_fused_int8_kernel<true> : innerproduct_fused_int8_kernel<false>;
+            kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const float*>(input.gpu_data), w, y, scales, num_input, output.w, input_scale, epilogue);
+            return innerproduct_check_launch();
+        }
+
         CudaMat packed;
         const signed char* x = static_cast<const signed char*>(input.gpu_data);
         if (input.elemsize != 1u || (input.c > 1 && input.cstep != (size_t)spatial))
@@ -386,11 +488,6 @@ namespace ncnn {
                 return ret;
             x = static_cast<const signed char*>(packed.gpu_data);
         }
-        const bool packed_dot = opt.use_int8_arithmetic && opt.use_int8_storage;
-        const signed char* w = static_cast<const signed char*>(weights.gpu_data);
-        float* y = static_cast<float*>(output.gpu_data);
-        const float* scales = static_cast<const float*>(descales.gpu_data);
-        const InnerProductEpilogue epilogue = {static_cast<const float*>(bias.gpu_data), activation_type, param0, param1};
         const int blocks = output.w * output.h;
         if (packed_dot && num_input % 16 == 0)
         {
@@ -403,25 +500,24 @@ namespace ncnn {
     }
 #endif
 
-    template<typename T>
-    static int launch_innerproduct(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+    template<typename T, typename W>
+    static int launch_innerproduct(const CudaMat& input, CudaMat& output, const W* w, const CudaMat& bias,
                           int num_input, int activation_type, float param0, float param1, const Option& opt, cudaStream_t stream)
     {
         const T* x = static_cast<const T*>(input.gpu_data);
-        const float* w = static_cast<const float*>(weights.gpu_data);
         T* y = static_cast<T*>(output.gpu_data);
         const InnerProductEpilogue epilogue = {static_cast<const float*>(bias.gpu_data), activation_type, param0, param1};
         if (output.h == 1)
         {
             const int spatial = input.w * input.h * input.d;
-            const int cstep = input.c == 1 ? spatial : (int)input.cstep;
+            int cstep = input.c == 1 ? spatial : (int)input.cstep;
             const int threads_per_block = num_input <= 512 ? 128 : 256;
+            CudaMat compact;
             // Amortize the extra launch over large weight matrices. Keep the
             // direct strided kernel when no stream-ordered pool is available.
             if (opt.workspace_cudaallocator && spatial > 1 && cstep > spatial && num_input % 4 == 0 &&
                 output.w >= 128 && (size_t)output.w * num_input >= 4 * 1024 * 1024)
             {
-                CudaMat compact;
                 compact.create(num_input, sizeof(T), opt.workspace_cudaallocator);
                 if (compact.empty())
                 {
@@ -435,15 +531,38 @@ namespace ncnn {
                 const int ret = innerproduct_check_launch();
                 if (ret != 0)
                     return ret;
-                innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, stream>>>(dense, w, y, num_input, num_input, num_input, epilogue);
+                x = dense;
+                cstep = spatial;
+            }
+            // A shifted input can be dense without being aligned for a four-value load.
+            if (spatial == cstep && num_input % 4 == 0 && (uintptr_t)x % alignof(InnerProductInput4<T>) != 0)
+            {
+                innerproduct_vector_kernel<false><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
                 return innerproduct_check_launch();
             }
-            if (num_input % 4 == 0 && spatial == cstep && num_input >= 4096 && (size_t)output.w * num_input >= 4 * 1024 * 1024)
+            const bool stream_weights = num_input >= 4096 && (size_t)output.w * num_input >= 4 * 1024 * 1024;
+            // For long filters with enough independent blocks, four outputs
+            // per block halve the activation reads of the paired kernel.
+            if (spatial == cstep && num_input >= 8192 && num_input % 4 == 0 && output.w >= 2048 && output.w % 4 == 0)
+            {
+                const int blocks_per_grid = output.w / 4;
+                innerproduct_vector_kernel<true, true, 4><<<blocks_per_grid, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
+            }
+            else if (num_input % 4 == 0 && spatial == cstep && num_input >= 1024 && output.w >= 256 && output.w % 2 == 0)
+            {
+                const int blocks_per_grid = output.w / 2;
+                if (stream_weights)
+                    innerproduct_vector_kernel<true, true, 2><<<blocks_per_grid, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
+                else
+                    innerproduct_vector_kernel<true, false, 2><<<blocks_per_grid, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
+            }
+            else if (num_input % 4 == 0 && spatial == cstep && stream_weights)
                 innerproduct_vector_kernel<true, true><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else if (num_input % 4 == 0 && (spatial == cstep || spatial == 1))
                 innerproduct_vector_kernel<true><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
             else
                 innerproduct_vector_kernel<false><<<output.w, threads_per_block, 0, stream>>>(x, w, y, num_input, spatial, cstep, epilogue);
+            return innerproduct_check_launch();
         }
         else if (output.h == 2)
             return launch_innerproduct_small_matrix<2>(x, w, y, output.w, num_input, epilogue, stream);
@@ -471,17 +590,10 @@ namespace ncnn {
         return innerproduct_check_launch();
     }
 
-    int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1, CudaCompute& cmd, const Option& opt)
+    template<typename W>
+    static int launch_innerproduct_input(const CudaMat& input, CudaMat& output, const W* weights, const CudaMat& bias,
+                                         int num_input, int activation_type, float param0, float param1, const Option& opt, cudaStream_t stream)
     {
-        cudaStream_t stream = nullptr;
-        const int stream_ret = cmd.get_stream(stream);
-        if (stream_ret != 0)
-        {
-            NCNN_LOGE("  *  CUDA InnerProduct forward failed  get_stream returned %d", stream_ret);
-            return stream_ret;
-        }
-
         if (input.elemsize == 4u)
             return launch_innerproduct<float>(input, output, weights, bias, num_input, activation_type, param0, param1, opt, stream);
         if (input.elemsize == 2u && opt.use_bf16_storage)
@@ -491,6 +603,31 @@ namespace ncnn {
         NCNN_LOGE("  *  CUDA InnerProduct forward failed  invalid input storage");
         return -1;
     }
+
+    int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
+                          InnerProductWeightStorage weight_storage, int num_input, int activation_type, float param0, float param1,
+                          CudaCompute& cmd, const Option& opt)
+    {
+        cudaStream_t stream = nullptr;
+        const int stream_ret = cmd.get_stream(stream);
+        if (stream_ret != 0)
+        {
+            NCNN_LOGE("  *  CUDA InnerProduct forward failed  get_stream returned %d", stream_ret);
+            return stream_ret;
+        }
+
+        // Upload and forward options may differ. Only the recorded upload
+        // format determines how to read the persistent model buffer.
+        if (weight_storage == InnerProductWeightStorage::BF16)
+            return launch_innerproduct_input(input, output, static_cast<const InnerProductStorage16<true>*>(weights.gpu_data), bias,
+                                             num_input, activation_type, param0, param1, opt, stream);
+        if (weight_storage == InnerProductWeightStorage::FP16)
+            return launch_innerproduct_input(input, output, static_cast<const InnerProductStorage16<false>*>(weights.gpu_data), bias,
+                                             num_input, activation_type, param0, param1, opt, stream);
+        return launch_innerproduct_input(input, output, static_cast<const float*>(weights.gpu_data), bias,
+                                         num_input, activation_type, param0, param1, opt, stream);
+    }
+
 } // namespace ncnn
 
 #endif // NCNN_CUDA

@@ -10,6 +10,36 @@
 
 namespace ncnn {
 
+    // Consecutive lanes scan consecutive columns. The carry belongs to one
+    // row only, so neither the tail nor channel padding enters the next row.
+    static __global__ void cumulativesum_rows_kernel(float* data, int width, int rows, int rows_per_channel, size_t cstep)
+    {
+        const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+        if (row >= rows)
+            return;
+
+        const int lane = threadIdx.x & 31;
+        const int channel = row / rows_per_channel;
+        float* ptr = data + channel * cstep + (size_t)(row - channel * rows_per_channel) * width;
+        float carry = 0.f;
+        for (unsigned int base = 0; base < width; base += 32)
+        {
+            const unsigned int x = base + lane;
+            float value = x < width ? ptr[x] : 0.f;
+            #pragma unroll
+            for (int delta = 1; delta < 32; delta *= 2)
+            {
+                const float left = __shfl_up_sync(0xffffffffu, value, delta);
+                if (lane >= delta)
+                    value += left;
+            }
+            value += carry;
+            if (x < width)
+                ptr[x] = value;
+            carry = __shfl_sync(0xffffffffu, value, 31);
+        }
+    }
+
     /**
      * @brief Generic cumulative sum kernel for all dim/axis combinations.
      *
@@ -197,8 +227,18 @@ namespace ncnn {
         const int outer_groups_per_channel = positive_axis == 0 ? 1 : channel_size / (ax_size * inner_size);
         const size_t axis_stride = dims >= 3 && positive_axis == 0 ? input_blob.cstep : (size_t)inner_size;
 
-        cumulativesum_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
-            data, outer_size, ax_size, inner_size, outer_groups_per_channel, input_blob.cstep, axis_stride);
+        if (positive_axis == dims - 1 && ax_size >= 16)
+        {
+            threads_per_block = 128;
+            blocks_per_grid = (num_segments - 1) / (threads_per_block / 32) + 1;
+            cumulativesum_rows_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                data, ax_size, num_segments, outer_groups_per_channel, input_blob.cstep);
+        }
+        else
+        {
+            cumulativesum_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                data, outer_size, ax_size, inner_size, outer_groups_per_channel, input_blob.cstep, axis_stride);
+        }
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {

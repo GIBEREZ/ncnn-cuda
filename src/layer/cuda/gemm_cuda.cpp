@@ -205,6 +205,172 @@ namespace ncnn {
         return !m.empty() && m.dims == 2 && m.n == 1 && m.elempack == 1 && m.w == w && m.h == h && m.elemsize == elemsize;
     }
 
+    // A 32-code W6 group occupies 24 bytes. Only omit the high half
+    // when every one of its 96 bits is zero in every group of every row.
+    static bool gemm_w6_zero_tail(const Mat& B)
+    {
+        const unsigned char* data = B;
+        const size_t count = (size_t)B.w * B.h / 24;
+        for (size_t i = 0; i < count; i++)
+        {
+            unsigned int tail[3];
+            memcpy(tail, data + i * 24 + 12, sizeof(tail));
+            if (tail[0] | tail[1] | tail[2])
+                return false;
+        }
+        return true;
+    }
+
+    // Store FP16 steps only if each reciprocal reconstructs its original
+    // FP32 divisor exactly. The signed weight codes stay unchanged.
+    static int gemm_pack_w4_steps(Mat& divisors, int threads)
+    {
+        const float* d = divisors;
+        Mat steps(divisors.w, divisors.h, (size_t)2u);
+        if (steps.empty())
+        {
+            NCNN_LOGE("  *  CUDA Gemm upload_model failed  W4 step allocation failed");
+            return -100;
+        }
+        unsigned short* out = steps;
+        // Use the caller's thread count for the independent ranges at upload.
+        const int count = divisors.w * divisors.h;
+        const int chunk = 16384;
+        int failed = 0;
+        #pragma omp parallel for num_threads(threads) if(count >= 4 * chunk) reduction(|:failed)
+        for (int range = 0; range < (count - 1) / chunk + 1; ++range)
+        {
+            const int begin = range * chunk;
+            const int end = count - begin < chunk ? count : begin + chunk;
+            for (int i = begin; i < end; ++i)
+            {
+                const float x = 1.f / d[i];
+                unsigned int bits;
+                memcpy(&bits, &x, sizeof(bits));
+                // Round normal values to ten fraction bits and reconstruct the FP32 step.
+                bits = (bits + 0x1000u) & 0xffffe000u;
+                const unsigned int magnitude = bits & 0x7fffffffu;
+                float restored;
+                unsigned short step;
+                if (magnitude >= 0x38800000u && magnitude < 0x47800000u)
+                {
+                    step = (unsigned short)(((bits >> 16) & 0x8000u) | ((magnitude - 0x38000000u) >> 13));
+                    memcpy(&restored, &bits, sizeof(restored));
+                }
+                else
+                {
+                    step = gemm_cuda_fp16_weight(x);
+                    restored = float16_to_float32(step);
+                }
+                if ((step & 0x7fff) == 0 || (step & 0x7fff) >= 0x7c00 || 1.f / restored != d[i])
+                {
+                    failed = 1;
+                    break;
+                }
+                out[i] = step;
+            }
+        }
+        if (!failed)
+            divisors = steps;
+        return 0;
+    }
+
+    // Each block of 16 compact groups must admit one half step and 16 signed
+    // coefficients. Store the two code fields, coefficients and steps separately.
+    static bool gemm_w6_share_block(const unsigned char* src, unsigned char* dst, int count, int first)
+    {
+        float values[16];
+        bool zero = false;
+        float peak = 0.f;
+        for (int i = 0; i < 16; ++i)
+        {
+            const unsigned char* row = src + (size_t)(first + i) * 16;
+            float divisor;
+            memcpy(&divisor, row + 12, sizeof(float));
+            float value = 1.f / divisor;
+            if (divisor == 1.f)
+            {
+                unsigned int codes[3];
+                memcpy(codes, row, sizeof(codes));
+                if (!(codes[0] | codes[1] | codes[2]))
+                {
+                    zero = true;
+                    value = 0.f;
+                }
+            }
+            values[i] = value;
+            if (fabsf(value) > fabsf(peak))
+                peak = value;
+        }
+
+        // The largest coefficient normally has value -128. A zero group can
+        // hide this peak, so allow a smaller coefficient in mixed zero blocks.
+        const int limit = zero && peak != 0.f ? 1 : 128;
+        for (int factor = 128; factor >= limit; --factor)
+        {
+            const float expected = peak == 0.f ? 1.f : -peak / factor;
+            const unsigned short bits = gemm_cuda_fp16_weight(expected);
+            if (!(bits & 0x7fffu) || (bits & 0x7c00u) == 0x7c00u)
+                continue;
+            const float step = float16_to_float32(bits);
+            signed char codes[16];
+            int i = 0;
+            for (; i < 16; ++i)
+            {
+                const unsigned char* row = src + (size_t)(first + i) * 16;
+                float divisor;
+                memcpy(&divisor, row + 12, sizeof(float));
+                const float ratio = values[i] / step;
+                const int code = (int)(ratio + (ratio < 0.f ? -0.5f : 0.5f));
+                if (code < -128 || code > 127 || (code ? 1.f / (step * code) != divisor : values[i] != 0.f || divisor != 1.f))
+                    break;
+                codes[i] = (signed char)code;
+            }
+            if (i != 16)
+                continue;
+
+            memcpy(dst + count * 13 + first / 8, &bits, sizeof(bits));
+            memcpy(dst + count * 12 + first, codes, sizeof(codes));
+            for (i = 0; i < 16; ++i)
+            {
+                const int index = first + i;
+                const unsigned char* row = src + (size_t)index * 16;
+                memcpy(dst + index * 8, row, 8);
+                memcpy(dst + count * 8 + index * 4, row + 8, 4);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static int gemm_pack_w6_steps(Mat& matrix, int groups, int threads)
+    {
+        if (groups % 16 || matrix.w != groups * 16)
+            return 0;
+        const int count = groups * matrix.h;
+        Mat packed(groups / 16 * 210, matrix.h, (size_t)1u);
+        if (packed.empty())
+        {
+            NCNN_LOGE("  *  CUDA Gemm upload_model failed  shared W6 allocation failed");
+            return -100;
+        }
+
+        const unsigned char* src = matrix;
+        unsigned char* dst = packed;
+        if (!gemm_w6_share_block(src, dst, count, 0))
+            return 0;
+        int failed = 0;
+        #pragma omp parallel for num_threads(threads) if(count >= 65536) reduction(|:failed)
+        for (int first = 16; first < count; first += 16)
+        {
+            if (!gemm_w6_share_block(src, dst, count, first))
+                failed = 1;
+        }
+        if (!failed)
+            matrix = packed;
+        return 0;
+    }
+
     int Gemm_cuda::load_weight_model(const ModelBin& mb)
     {
         // Each row starts on a byte boundary. ModelBin aligns the entire
@@ -236,10 +402,13 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid B scales");
             return -100;
         }
+        // A signed divisor preserves the sign of Q4_0 and Q6_K blocks,
+        // including their asymmetric minimum codes (-8 and -32).
+        const bool signed_divisor = quantize_term == 400 || quantize_term == 600;
         for (int i = 0; i < groups * constantN; i++)
         {
             if (q8_0 ? (((const unsigned char*)scales.data)[2 * i + 1] & 0x7c) == 0x7c
-                     : !isfinite(scales[i]) || (quantize_term < 900 && scales[i] <= 0.f))
+                     : !isfinite(scales[i]) || (quantize_term < 900 && (signed_divisor ? scales[i] == 0.f : scales[i] <= 0.f)))
             {
                 NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid B scale at %d", i);
                 return -100;
@@ -265,14 +434,37 @@ namespace ncnn {
             }
         }
 
-        B_data = B;
+        // Interleave 16 signed codes and the original FP32 divisor in one
+        // aligned 16-byte record. Only this representation is uploaded.
+        const bool w6_zero_tail = quantize_term == 600 && !transA && constantK % 32 == 0 && gemm_w6_zero_tail(B);
+        if (w6_zero_tail)
+        {
+            B_data.create(groups * 16, constantN, (size_t)1u);
+            if (B_data.empty())
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  compact W6 allocation failed");
+                return -100;
+            }
+            const unsigned char* src = B;
+            const float* divisors = scales;
+            unsigned char* dst = B_data;
+            for (size_t i = 0; i < (size_t)groups * constantN; i++)
+            {
+                memcpy(dst + i * 16, src + i * 24, 12);
+                memcpy(dst + i * 16 + 12, divisors + i, sizeof(float));
+            }
+        }
+        else
+        {
+            B_data = B;
+            host_scales = scales;
+        }
         C_data = bias;
-        host_scales = scales;
         host_input_scales = input_scales;
         int ret = gemm_cuda_keep_matrix(B_data, "packed B", false);
         if (ret == 0 && !C_data.empty())
             ret = gemm_cuda_keep_matrix(C_data, "C", false);
-        if (ret == 0)
+        if (ret == 0 && !w6_zero_tail)
             ret = gemm_cuda_keep_matrix(host_scales, "B scales", false);
         if (ret == 0 && quant.input_scale)
             ret = gemm_cuda_keep_matrix(host_input_scales, "input scales", false);
@@ -369,7 +561,9 @@ namespace ncnn {
 #if NCNN_WEIGHT_QUANT
         if (quantize_term >= 400)
         {
-            if (B_data.empty() || host_scales.empty())
+            // Only a compact W6 matrix carries its divisors inside B.
+            const bool compact_w6 = quantize_term == 600 && !transA && constantK % 32 == 0 && B_data.w == constantK / 2;
+            if (B_data.empty() || (!compact_w6 && host_scales.empty()))
             {
                 NCNN_LOGE("  *  CUDA Gemm create_pipeline failed  missing packed weights");
                 return -1;
@@ -415,20 +609,38 @@ namespace ncnn {
         upload.use_fp16_storage = false;
         upload.use_bf16_storage = false;
         CudaMat uploaded_A, uploaded_B, uploaded_C;
+        const Mat* weight_B = &B_data;
 #if NCNN_WEIGHT_QUANT
         CudaMat uploaded_scales, uploaded_input_scales;
+        const bool compact_w6 = quantize_term == 600 && !transA && constantK % 32 == 0 && B_data.w == constantK / 2;
+        Mat packed_B;
+        if (compact_w6)
+        {
+            packed_B = B_data;
+            const int status = gemm_pack_w6_steps(packed_B, constantK / 32, opt.num_threads > 0 ? opt.num_threads : 1);
+            if (status != 0)
+                return status;
+            weight_B = &packed_B;
+        }
 #endif // NCNN_WEIGHT_QUANT
         int ret = 0;
         if (constantA)
             ret = gemm_cuda_upload(A_data, uploaded_A, "A", narrow, bf16, 4u, cmd, upload);
         if (ret == 0 && constantB)
-            ret = gemm_cuda_upload(B_data, uploaded_B, "B", narrow, bf16, quantized ? 1u : 4u, cmd, upload);
+            ret = gemm_cuda_upload(*weight_B, uploaded_B, "B", narrow, bf16, quantized ? 1u : 4u, cmd, upload);
         if (ret == 0 && constantC && constant_broadcast_type_C != -1)
             ret = gemm_cuda_upload(C_data, uploaded_C, "C", false, false, 4u, cmd, upload);
 #if NCNN_WEIGHT_QUANT
-        if (ret == 0 && storage == WeightQuantized)
+        if (ret == 0 && storage == WeightQuantized && !compact_w6)
         {
-            ret = gemm_cuda_upload(host_scales, uploaded_scales, "B scales", false, false, host_scales.elemsize, cmd, upload);
+            Mat divisors = host_scales;
+            if (quantize_term == 400 && !transA && constantK % 32 == 0 && !quant.w4a8 && divisors.elemsize == 4u)
+            {
+                ret = gemm_pack_w4_steps(divisors, opt.num_threads > 0 ? opt.num_threads : 1);
+                if (ret != 0)
+                    return ret;
+            }
+            ret = gemm_cuda_upload(divisors, uploaded_scales, "B scales", false, false, divisors.elemsize, cmd, upload);
             if (ret == 0 && quant.input_scale)
                 ret = gemm_cuda_upload(host_input_scales, uploaded_input_scales, "input scales", false, false, 4u, cmd, upload);
         }

@@ -10,8 +10,17 @@
 
 namespace ncnn {
 
+    // Native retains the model's FP32 or quantized INT8 storage.
+    enum class InnerProductWeightStorage
+    {
+        Native,
+        FP16,
+        BF16
+    };
+
     int innerproduct_cuda(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
-                          int num_input, int activation_type, float param0, float param1, CudaCompute& cmd, const Option& opt);
+                          InnerProductWeightStorage weight_storage, int num_input, int activation_type, float param0, float param1,
+                          CudaCompute& cmd, const Option& opt);
 
 #if NCNN_INT8
     int innerproduct_cuda_int8(const CudaMat& input, CudaMat& output, const CudaMat& weights, const CudaMat& bias,
@@ -35,6 +44,7 @@ namespace ncnn {
         Mat weight_data;
         Mat bias_data;
         CudaMat weight_blob;
+        InnerProductWeightStorage weight_storage = InnerProductWeightStorage::Native;
         CudaMat bias_blob;
 #if NCNN_INT8
         Mat descale_data;

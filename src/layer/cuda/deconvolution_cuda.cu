@@ -222,11 +222,24 @@ static __global__ void deconvolution_direct3x3_kernel(const T* input, const T* w
     }
     output[oc * out_step + pos] = encode<T>(deconvolution_cuda_activation(sum, activation, param0, param1));
 }
+template<typename T>
+struct alignas(2 * sizeof(T)) DeconvolutionPair
+{
+    T x;
+    T y;
+};
+
+template<typename T>
+struct alignas(4 * sizeof(T)) DeconvolutionQuad
+{
+    T v[4];
+};
 
 // Without overlap each input position produces one complete 2x2 output tile.
 // A warp covers eight positions, with four lanes sharing each channel reduction.
-static __global__ void deconvolution_direct2x2s2_kernel(const float* input, const float4* weights,
-                                                       const float* bias, float2* output, int w, int n,
+template<typename T>
+static __global__ void deconvolution_direct2x2s2_kernel(const T* input, const DeconvolutionQuad<T>* weights,
+                                                       const T* bias, DeconvolutionPair<T>* output, int w, int n,
                                                        int inch4, size_t in_step, size_t out_step)
 {
     const int pos = blockIdx.x * 32 + threadIdx.z * 8 + threadIdx.x;
@@ -234,24 +247,24 @@ static __global__ void deconvolution_direct2x2s2_kernel(const float* input, cons
     if (pos >= n) return;
 
     const int oc = blockIdx.y;
-    const float4* filter = weights + oc * 4 * inch4;
+    const DeconvolutionQuad<T>* filter = weights + oc * 4 * inch4;
     float sum[4] = {};
     #pragma unroll 2
     for (int q = threadIdx.y; q < inch4; q += 4)
     {
-        const float* in = input + (size_t)(q * 4) * in_step + pos;
-        const float x0 = in[0];
-        const float x1 = in[in_step];
-        const float x2 = in[in_step * 2];
-        const float x3 = in[in_step * 3];
+        const T* in = input + (size_t)(q * 4) * in_step + pos;
+        const float x0 = (float)in[0];
+        const float x1 = (float)in[in_step];
+        const float x2 = (float)in[in_step * 2];
+        const float x3 = (float)in[in_step * 3];
         #pragma unroll
         for (int t = 0; t < 4; t++)
         {
-            const float4 k = filter[t * inch4 + q];
-            sum[t] += x0 * k.x;
-            sum[t] += x1 * k.y;
-            sum[t] += x2 * k.z;
-            sum[t] += x3 * k.w;
+            const DeconvolutionQuad<T> k = filter[t * inch4 + q];
+            sum[t] += x0 * (float)k.v[0];
+            sum[t] += x1 * (float)k.v[1];
+            sum[t] += x2 * (float)k.v[2];
+            sum[t] += x3 * (float)k.v[3];
         }
     }
 
@@ -263,19 +276,271 @@ static __global__ void deconvolution_direct2x2s2_kernel(const float* input, cons
     }
     if (threadIdx.y != 0) return;
 
-    const float b = bias ? bias[oc] : 0.f;
+    const float b = bias ? (float)bias[oc] : 0.f;
     // Both the row stride and the channel stride are even in scalar elements.
-    float2* dst = output + oc * (out_step / 2) + pos + (pos / w) * w;
-    dst[0] = make_float2(sum[0] + b, sum[1] + b);
-    dst[w] = make_float2(sum[2] + b, sum[3] + b);
+    DeconvolutionPair<T>* dst = output + oc * (out_step / 2) + pos + (pos / w) * w;
+    dst[0] = DeconvolutionPair<T>{encode<T>(sum[0] + b), encode<T>(sum[1] + b)};
+    dst[w] = DeconvolutionPair<T>{encode<T>(sum[2] + b), encode<T>(sum[3] + b)};
 }
 
-template<typename T>
-struct alignas(2 * sizeof(T)) DeconvolutionPair
+// A raw 2x2 output tile needs at most four input samples per channel.
+// Four lanes split the channels of one tile. A block shares one filter
+// across 32 tiles, widening narrow coefficients only once.
+template<int K, typename T>
+static __global__ void deconvolution_direct_stride2_kernel(
+    const T* input, const T* weights, const T* bias, T* output,
+    int w, int h, int inch, size_t in_step, size_t out_step)
 {
-    T x;
-    T y;
-};
+    __shared__ float filter[K * K * 64];
+    const int oc = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int count = K * K * inch;
+    for (int i = tid; i < count; i += blockDim.x)
+        filter[i] = (float)weights[(size_t)oc * count + i];
+    __syncthreads();
+
+    const int lane = tid % 32;
+    const int site = blockIdx.x * 32 + (tid / 32) * 8 + lane % 8;
+    const int sites = (w + 1) * (h + 1);
+    const unsigned mask = __ballot_sync(0xffffffffu, site < sites);
+    if (site >= sites) return;
+
+    const int ty = site / (w + 1);
+    const int tx = site - ty * (w + 1);
+    float sums[2][2] = {};
+    #pragma unroll 2
+    for (int q = lane / 8; q < inch; q += 4)
+    {
+        const T* src = input + (size_t)q * in_step;
+        #pragma unroll
+        for (int j = 0; j < 2; j++)
+        {
+            const int sy = ty - j;
+            if ((unsigned)sy >= (unsigned)h) continue;
+            #pragma unroll
+            for (int i = 0; i < 2; i++)
+            {
+                const int sx = tx - i;
+                if ((unsigned)sx >= (unsigned)w) continue;
+                const float v = (float)src[sy * w + sx];
+                #pragma unroll
+                for (int y = 0; y < 2; y++)
+                {
+                    #pragma unroll
+                    for (int x = 0; x < 2; x++)
+                    {
+                        const int ky = 2 * j + y;
+                        const int kx = 2 * i + x;
+                        if (ky < K && kx < K)
+                            sums[y][x] += v * filter[(ky * K + kx) * inch + q];
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int y = 0; y < 2; y++)
+    {
+        #pragma unroll
+        for (int x = 0; x < 2; x++)
+        {
+            sums[y][x] += __shfl_xor_sync(mask, sums[y][x], 16);
+            sums[y][x] += __shfl_xor_sync(mask, sums[y][x], 8);
+        }
+    }
+    if (lane >= 8) return;
+
+    // A one-pixel crop splits the first and last tiles on each axis.
+    const float b = bias ? (float)bias[oc] : 0.f;
+    T* dst = output + (size_t)oc * out_step;
+    #pragma unroll
+    for (int y = 0; y < 2; y++)
+    {
+        const int oy = 2 * ty - 1 + y;
+        if ((unsigned)oy >= (unsigned)(2 * h)) continue;
+        #pragma unroll
+        for (int x = 0; x < 2; x++)
+        {
+            const int ox = 2 * tx - 1 + x;
+            if ((unsigned)ox < (unsigned)(2 * w))
+                dst[oy * (2 * w) + ox] = encode<T>(sums[y][x] + b);
+        }
+    }
+}
+
+// With a one-pixel crop and doubled dimensions, tap k contributes to
+// phase (k + 1) % 2 from input offset 1 - (k + 1) / 2. Visit each tap
+// once in ascending order and share coordinates and bias across four sums.
+template<int K, typename T>
+static __global__ void deconvolution_col2im_tile_kernel(
+    const float* col, const T* bias, DeconvolutionPair<T>* output,
+    int w, int h, size_t out_step)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = w * h;
+    if (pos >= n) return;
+
+    const int oc = blockIdx.y;
+    const int y = pos / w;
+    const int x = pos - y * w;
+    const float b = bias ? (float)bias[oc] : 0.f;
+    float sums[2][2] = {{b, b}, {b, b}};
+    const float* src = col + oc * K * K * n;
+    #pragma unroll
+    for (int ky = 0; ky < K; ky++)
+    {
+        const int sy = y + 1 - (ky + 1) / 2;
+        if ((unsigned)sy >= (unsigned)h) continue;
+        #pragma unroll
+        for (int kx = 0; kx < K; kx++)
+        {
+            const int sx = x + 1 - (kx + 1) / 2;
+            if ((unsigned)sx < (unsigned)w)
+                sums[(ky + 1) % 2][(kx + 1) % 2] += src[(ky * K + kx) * n + sy * w + sx];
+        }
+    }
+
+    DeconvolutionPair<T>* dst = output + (size_t)oc * (out_step / 2) + pos + y * w;
+    dst[0] = DeconvolutionPair<T>{encode<T>(sums[0][0]), encode<T>(sums[0][1])};
+    dst[w] = DeconvolutionPair<T>{encode<T>(sums[1][0]), encode<T>(sums[1][1])};
+}
+
+// Reconstruct two neighbors from either a shared tile or cuBLAS columns.
+// Even output widths keep both the row start and each pair aligned.
+template<int K, typename T>
+static __device__ __forceinline__ void deconvolution_store_stride2_pair(
+    const float* col, int pitch, float bias, T* output, int pair, int w, int h, int outw,
+    int left, int top, int activation, float param0, float param1)
+{
+    const int oy = pair / (outw / 2);
+    const int raw_y = oy + top;
+    const int raw_x = pair * 2 - oy * outw + left;
+    T values[2];
+    #pragma unroll
+    for (int p = 0; p < 2; p++)
+    {
+        const int x = raw_x + p;
+        float sum = bias;
+        #pragma unroll
+        for (int j = 0; j < (K + 1) / 2; j++)
+        {
+            const int ky = (raw_y & 1) + 2 * j;
+            const int sy = (raw_y >> 1) - j;
+            if (ky >= K || (unsigned)sy >= (unsigned)h) continue;
+            #pragma unroll
+            for (int i = 0; i < (K + 1) / 2; i++)
+            {
+                const int kx = (x & 1) + 2 * i;
+                const int sx = (x >> 1) - i;
+                if (kx < K && (unsigned)sx < (unsigned)w)
+                    sum += col[(ky * K + kx) * pitch + sy * w + sx];
+            }
+        }
+        values[p] = encode<T>(deconvolution_cuda_activation(sum, activation, param0, param1));
+    }
+    reinterpret_cast<DeconvolutionPair<T>*>(output)[pair] = DeconvolutionPair<T>{values[0], values[1]};
+}
+
+template<int K, typename T>
+static __global__ void deconvolution_col2im_stride2_kernel(
+    const float* col, const T* bias, T* output, int w, int h, int outw, int pairs,
+    size_t out_step, int left, int top, int activation, float param0, float param1)
+{
+    const int pair = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pair >= pairs) return;
+
+    const int oc = blockIdx.y;
+    const int n = w * h;
+    deconvolution_store_stride2_pair<K>(col + oc * K * K * n, n, bias ? (float)bias[oc] : 0.f,
+        output + oc * out_step, pair, w, h, outw, left, top, activation, param0, param1);
+}
+
+// One block projects a compact input into all 16 taps of one output channel.
+// A warp owns one filter row at Tile positions. Channel groups reduce four
+// positions per lane, leaving the FP32 columns in shared memory for overlap.
+template<int Tile, typename T>
+static __global__ void deconvolution_direct4x4s2_kernel(
+    const T* __restrict__ input, const T* __restrict__ weights, const T* bias, T* output,
+    int w, int h, int inch, size_t in_step, int outw, int pairs, size_t out_step,
+    int left, int top, int activation, float param0, float param1)
+{
+    constexpr int lanes = Tile / 4;
+    constexpr int pitch = Tile == 16 ? 16 : 64;
+    __shared__ float columns[16 * pitch];
+
+    const int oc = blockIdx.x;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int tap = (warp % 4) * 4;
+    const int pos = (warp / 4) * Tile + (lane % lanes) * 4;
+    const int n = w * h;
+    const T* filter = weights + (oc * 16 + tap) * inch;
+    float sums[4][4] = {};
+
+    if (pos < n)
+    {
+        for (int q = lane / lanes * 4; q < inch; q += 32 / lanes * 4)
+        {
+            // Both the channel count and each channel group are multiples
+            // of four. Only the last spatial vector can be incomplete.
+            DeconvolutionQuad<T> coeff[4];
+            #pragma unroll
+            for (int k = 0; k < 4; k++)
+                coeff[k] = *reinterpret_cast<const DeconvolutionQuad<T>*>(filter + k * inch + q);
+
+            #pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+                const T* src = input + (size_t)(q + i) * in_step + pos;
+                float pixels[4];
+                if (pos + 3 < n)
+                {
+                    const DeconvolutionQuad<T> v = *reinterpret_cast<const DeconvolutionQuad<T>*>(src);
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        pixels[r] = (float)v.v[r];
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        pixels[r] = pos + r < n ? (float)src[r] : 0.f;
+                }
+
+                #pragma unroll
+                for (int k = 0; k < 4; k++)
+                {
+                    const float a = (float)coeff[k].v[i];
+                    #pragma unroll
+                    for (int r = 0; r < 4; r++)
+                        sums[k][r] += pixels[r] * a;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; k++)
+    {
+        #pragma unroll
+        for (int r = 0; r < 4; r++)
+        {
+            float sum = sums[k][r];
+            #pragma unroll
+            for (int delta = 16; delta >= lanes; delta /= 2)
+                sum += __shfl_down_sync(0xffffffffu, sum, delta);
+            if (lane < lanes)
+                columns[(tap + k) * pitch + pos + r] = sum;
+        }
+    }
+    __syncthreads();
+
+    const int pair = threadIdx.x;
+    if (pair < pairs)
+        deconvolution_store_stride2_pair<4>(columns, pitch, bias ? (float)bias[oc] : 0.f,
+            output + oc * out_step, pair, w, h, outw, left, top, activation, param0, param1);
+}
 
 // Each lane reconstructs one stride of a single row. Neighboring lanes read
 // adjacent columns for each tap, including when the crop starts mid-stride.
@@ -312,18 +577,17 @@ static __global__ void deconvolution_col2im_line_kernel(const float* col, const 
 
     if constexpr (S == 2)
     {
-        // A channel starts aligned and ox is even. Keep the odd tail scalar.
-        if (ox + 1 < outw)
+        // Shifted views and odd pitches can change alignment between channels.
+        if (ox + 1 < outw && reinterpret_cast<size_t>(dst) % alignof(DeconvolutionPair<T>) == 0)
+        {
             *reinterpret_cast<DeconvolutionPair<T>*>(dst) = DeconvolutionPair<T>{values[0], values[1]};
-        else
-            dst[0] = values[0];
+            return;
+        }
     }
-    else
-    {
-        #pragma unroll
-        for (int i = 0; i < S; i++)
-            if (i < outw - ox) dst[i] = values[i];
-    }
+
+    #pragma unroll
+    for (int i = 0; i < S; i++)
+        if (i < outw - ox) dst[i] = values[i];
 }
 
 // With unit dilation, only taps congruent to the output coordinate modulo
@@ -663,11 +927,12 @@ int Deconvolution_cuda::deconvolution_cuda(
         return launch_direct<true>(*this, input_blob, weight_blob, bias_blob, output_blob, kernel_w, kernel_h, shape, act_param0, act_param1, weight_storage == WeightBF16, opt, stream);
 
     const int total = num_output * shape.out_w * shape.out_h;
-    const int threads_per_block = 256;
-    const int blocks_per_grid = (total - 1) / threads_per_block + 1;
     if (inch <= 16 && kernel_w == 3 && kernel_h == 3 && stride_w == 1 && stride_h == 1 &&
         dilation_w == 1 && dilation_h == 1 && total <= 8192)
     {
+        // Spread the small output grid across more blocks for the serial tap loop.
+        const int threads_per_block = 64;
+        const int blocks_per_grid = (total - 1) / threads_per_block + 1;
         auto launch = [&](auto type) {
             using T = decltype(type);
             deconvolution_direct3x3_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const T*>(input_blob.gpu_data),
@@ -686,20 +951,116 @@ int Deconvolution_cuda::deconvolution_cuda(
         return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
     }
 
-    // Limit the direct reduction to 32 input channels per lane and small output grids.
-    if (bytes == 4u && kernel_w == 2 && kernel_h == 2 && stride_w == 2 && stride_h == 2 &&
+    // Reused views can start at a scalar offset or have an odd channel pitch.
+    // The square stride-2 kernels write pairs at the start of each channel.
+    const bool pair_aligned = output_blob.cstep % 2 == 0 && (reinterpret_cast<size_t>(output_blob.gpu_data) & (2 * bytes - 1)) == 0;
+    const bool fp16_arithmetic = bytes == 2u && !opt.use_bf16_storage && opt.use_fp16_arithmetic;
+
+    // Bound filter traffic per lane. Narrow storage uses the same FP32 reduction.
+    if (!fp16_arithmetic && kernel_w == 2 && kernel_h == 2 && stride_w == 2 && stride_h == 2 &&
         dilation_w == 1 && dilation_h == 1 && shape.crop_left == 0 && shape.crop_top == 0 &&
         shape.out_w == 2 * w && shape.out_h == 2 * h && activation_type == 0 &&
-        inch % 16 == 0 && inch <= 128 && total <= 262144 && num_output <= 65535)
+        inch % 16 == 0 && inch * bytes <= 512u && total <= 262144 && num_output <= 65535 && pair_aligned)
     {
         const dim3 threads_per_block(8, 4, 4);
         const dim3 blocks_per_grid((n + 31) / 32, num_output);
-        deconvolution_direct2x2s2_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
-            static_cast<const float*>(input_blob.gpu_data), static_cast<const float4*>(weight_blob.gpu_data),
-            bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float2*>(output_blob.gpu_data),
-            w, n, inch / 4, input_blob.cstep, output_blob.cstep);
+        auto launch = [&](auto type) {
+            using T = decltype(type);
+            deconvolution_direct2x2s2_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const T*>(input_blob.gpu_data), static_cast<const DeconvolutionQuad<T>*>(weight_blob.gpu_data),
+                bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0, static_cast<DeconvolutionPair<T>*>(output_blob.gpu_data),
+                w, n, inch / 4, input_blob.cstep, output_blob.cstep);
+        };
+        if (bytes == 4u)
+            launch(float{});
+        else if (opt.use_bf16_storage)
+            launch(BFloat16{});
+        else
+            launch(__half{});
+
         const cudaError_t err = cudaGetLastError();
         return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
+    }
+
+    const bool stride2_pairs = kernel_w == kernel_h && kernel_w >= 2 && kernel_w <= 4
+                               && stride_w == 2 && stride_h == 2 && dilation_w == 1 && dilation_h == 1
+                               && shape.crop_left >= 0 && shape.crop_top >= 0 && shape.out_w % 2 == 0;
+    const int pairs = shape.out_w * shape.out_h / 2;
+    // Bound the shared filter to 64 channels and use the fused reduction
+    // only for small projections where avoiding the GEMM workspace pays off.
+    const bool doubled = stride2_pairs && kernel_w >= 3 && shape.crop_left == 1 && shape.crop_top == 1
+                         && shape.out_w == 2 * w && shape.out_h == 2 * h && activation_type == 0 && num_output <= 65535;
+    if (doubled && !fp16_arithmetic && n > 64 && inch <= 64 && (size_t)n * m * inch <= 32u * 1024 * 1024)
+    {
+        const int threads_per_block = 128;
+        const int sites = (w + 1) * (h + 1);
+        const dim3 blocks_per_grid((sites + 31) / 32, num_output);
+        auto launch = [&](auto type) {
+            using T = decltype(type);
+            const T* input = static_cast<const T*>(input_blob.gpu_data);
+            const T* weights = static_cast<const T*>(weight_blob.gpu_data);
+            const T* bias = bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0;
+            T* output = static_cast<T*>(output_blob.gpu_data);
+            if (kernel_w == 3)
+                deconvolution_direct_stride2_kernel<3><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, w, h, inch, input_blob.cstep, output_blob.cstep);
+            else
+                deconvolution_direct_stride2_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, w, h, inch, input_blob.cstep, output_blob.cstep);
+        };
+        if (bytes == 4u)
+            launch(float{});
+        else if (opt.use_bf16_storage)
+            launch(BFloat16{});
+        else
+            launch(__half{});
+
+        const cudaError_t err = cudaGetLastError();
+        return err == cudaSuccess ? 0 : deconvolution_cuda_error(-1, cudaGetErrorString(err));
+    }
+
+    // A complete projection must fit in one block. Preserve the scalar
+    // fallback for views whose offsets or pitches break vector alignment.
+    const bool compact = stride2_pairs && kernel_w == 4 && n <= 64 && pairs <= 128 && num_output >= 32
+                         && inch % 32 == 0 && inch <= 1024 && !fp16_arithmetic;
+    if (compact && (!pair_aligned || input_blob.cstep % 4 != 0 || (reinterpret_cast<size_t>(input_blob.gpu_data) & (4 * bytes - 1)) != 0))
+        return launch_direct<true>(*this, input_blob, weight_blob, bias_blob, output_blob, kernel_w, kernel_h, shape, act_param0, act_param1, weight_storage == WeightBF16, opt, stream);
+
+    // On the two-tile path, long narrow reductions repeatedly widen the
+    // same coefficients. Use cuBLAS and the phase reconstruction below.
+    if (compact && !(doubled && bytes == 2u && n > 32 && inch > 256))
+    {
+        const int threads_per_block = n <= 32 ? 128 : 256;
+        const int blocks_per_grid = num_output;
+        auto launch = [&](auto type) {
+            using T = decltype(type);
+            const T* input = static_cast<const T*>(input_blob.gpu_data);
+            const T* weights = static_cast<const T*>(weight_blob.gpu_data);
+            const T* bias = bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0;
+            T* output = static_cast<T*>(output_blob.gpu_data);
+            if (n <= 16)
+                deconvolution_direct4x4s2_kernel<16><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, w, h, inch, input_blob.cstep, shape.out_w, pairs, output_blob.cstep,
+                    shape.crop_left, shape.crop_top, activation_type, act_param0, act_param1);
+            else
+                deconvolution_direct4x4s2_kernel<32><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, w, h, inch, input_blob.cstep, shape.out_w, pairs, output_blob.cstep,
+                    shape.crop_left, shape.crop_top, activation_type, act_param0, act_param1);
+        };
+        if (bytes == 4u)
+            launch(float{});
+        else if (opt.use_bf16_storage)
+            launch(BFloat16{});
+        else
+            launch(__half{});
+
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Deconvolution forward failed  direct 4x4 stride-2 kernel launch failed  %s", cudaGetErrorString(err));
+            return -1;
+        }
+        return 0;
     }
 
     CudaAllocator* workspace_allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
@@ -754,11 +1115,43 @@ int Deconvolution_cuda::deconvolution_cuda(
         return -1;
     }
 
+    const int threads_per_block = 256;
+    const int blocks_per_grid = (total - 1) / threads_per_block + 1;
     auto launch = [&](auto type) {
         using T = decltype(type);
         const float* col = static_cast<const float*>(columns.gpu_data);
         const T* bias = bias_term ? static_cast<const T*>(bias_blob.gpu_data) : 0;
         T* output = static_cast<T*>(output_blob.gpu_data);
+        if (stride2_pairs && pair_aligned && num_output <= 65535)
+        {
+            const int threads_per_block = 128;
+            if (doubled)
+            {
+                const dim3 blocks_per_grid((n + threads_per_block - 1) / threads_per_block, num_output);
+                DeconvolutionPair<T>* dst = reinterpret_cast<DeconvolutionPair<T>*>(output);
+                if (kernel_w == 3)
+                    deconvolution_col2im_tile_kernel<3><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                        col, bias, dst, w, h, output_blob.cstep);
+                else
+                    deconvolution_col2im_tile_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                        col, bias, dst, w, h, output_blob.cstep);
+                return;
+            }
+            const dim3 blocks_per_grid((pairs - 1) / threads_per_block + 1, num_output);
+            if (kernel_w == 2)
+                deconvolution_col2im_stride2_kernel<2><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    col, bias, output, w, h, shape.out_w, pairs, output_blob.cstep, shape.crop_left, shape.crop_top,
+                    activation_type, act_param0, act_param1);
+            else if (kernel_w == 3)
+                deconvolution_col2im_stride2_kernel<3><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    col, bias, output, w, h, shape.out_w, pairs, output_blob.cstep, shape.crop_left, shape.crop_top,
+                    activation_type, act_param0, act_param1);
+            else
+                deconvolution_col2im_stride2_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    col, bias, output, w, h, shape.out_w, pairs, output_blob.cstep, shape.crop_left, shape.crop_top,
+                    activation_type, act_param0, act_param1);
+            return;
+        }
         if (h == 1 && shape.out_h == 1 && shape.crop_top == 0 && shape.crop_left >= 0 &&
             kernel_h == 1 && dilation_w == 1 && num_output <= 65535 &&
             ((kernel_w == 4 && stride_w == 2) || (kernel_w == 9 && stride_w == 5)))

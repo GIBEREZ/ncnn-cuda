@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 namespace ncnn {
 
@@ -179,7 +180,7 @@ __global__ void deconvolutiondepthwise_12x1s2_kernel(
         }
     }
 
-    T* outptr = output + (size_t)c * out_cstep + oy * outw + ox;
+    T* outptr = output + (size_t)c * out_cstep + (size_t)oy * outw + ox;
     const T first = encode<T>(deconvolutiondepthwise_cuda_activation(sum0, activation_type, act_param0, act_param1));
     if (ox + 1 == outw)
     {
@@ -188,8 +189,8 @@ __global__ void deconvolutiondepthwise_12x1s2_kernel(
     }
 
     const T second = encode<T>(deconvolutiondepthwise_cuda_activation(sum1, activation_type, act_param0, act_param1));
-    // Only even widths guarantee pair alignment on every row.
-    if ((outw & 1) == 0)
+    // The view offset, channel pitch and row width all affect pair alignment.
+    if (reinterpret_cast<size_t>(outptr) % alignof(OutputPair<T>) == 0)
         *reinterpret_cast<OutputPair<T>*>(outptr) = OutputPair<T>{first, second};
     else
     {
@@ -355,6 +356,133 @@ __global__ void deconvolutiondepthwise_group_kernel(
     output[(size_t)oc * out_cstep + spatial] = encode<T>(deconvolutiondepthwise_cuda_activation(sum, activation_type, act_param0, act_param1));
 }
 
+// Align each 2x2 tile to the uncropped stride phases. All four outputs
+// draw from the same 2x2 input neighborhood, even with an odd crop.
+template<int K, typename T, typename W>
+__global__ void deconvolutiondepthwise_stride2_kernel(
+    const T* __restrict__ input, const W* __restrict__ weight, Bias<T, W> bias, T* output,
+    size_t in_cstep, size_t out_cstep, size_t weight_cstep, int inw, int inh, int outw, int outh,
+    int crop_left, int crop_top, int activation_type, float act_param0, float act_param1, bool half_arithmetic)
+{
+    const int tx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ty = blockIdx.y * blockDim.y + threadIdx.y;
+    if (tx > (outw - 1 + (crop_left & 1)) / 2 || ty > (outh - 1 + (crop_top & 1)) / 2)
+        return;
+
+    const int c = blockIdx.z;
+    const int ox = tx * 2 - (crop_left & 1);
+    const int oy = ty * 2 - (crop_top & 1);
+    const T* inptr = input + (size_t)c * in_cstep;
+    const W* kptr = weight + (size_t)c * weight_cstep;
+    const float b = bias(c);
+    float sums[2][2] = {{b, b}, {b, b}};
+
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+    {
+        const int sy = ty + crop_top / 2 - j;
+        if ((unsigned)sy >= (unsigned)inh)
+            continue;
+#pragma unroll
+        for (int i = 0; i < 2; i++)
+        {
+            const int sx = tx + crop_left / 2 - i;
+            if ((unsigned)sx >= (unsigned)inw)
+                continue;
+            const T v = inptr[(size_t)sy * inw + sx];
+#pragma unroll
+            for (int y = 0; y < 2; y++)
+            {
+#pragma unroll
+                for (int x = 0; x < 2; x++)
+                {
+                    const int ky = j * 2 + y;
+                    const int kx = i * 2 + x;
+                    if (ky < K && kx < K)
+                        sums[y][x] += product(v, kptr[ky * K + kx], half_arithmetic);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int y = 0; y < 2; y++)
+    {
+        if ((unsigned)(oy + y) >= (unsigned)outh)
+            continue;
+        T* row = output + (size_t)c * out_cstep + (size_t)(oy + y) * outw;
+#pragma unroll
+        for (int x = 0; x < 2; x++)
+            if ((unsigned)(ox + x) < (unsigned)outw)
+                row[ox + x] = encode<T>(deconvolutiondepthwise_cuda_activation(sums[y][x], activation_type, act_param0, act_param1));
+    }
+}
+
+// Each of four warps stages one input plane and its eight filters. The
+// block then produces 16x4 outputs for eight channels within one group.
+// Keep the q, ky, kx order of the direct kernel for every accumulator.
+template<typename T>
+__global__ void deconvolutiondepthwise_group_3x3s1_tiled_kernel(
+    const T* __restrict__ input, const T* __restrict__ weight, Bias<T, T> bias, T* output,
+    size_t in_cstep, size_t out_cstep, size_t weight_cstep, int inw, int inh, int outw, int outh,
+    int inch_g, int outch_g, int crop_left, int crop_top, int activation_type, float act_param0, float act_param1)
+{
+    __shared__ float pixels[4][6 * 18];
+    __shared__ float filters[4][8 * 9];
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int x = threadIdx.x % 16;
+    const int p = threadIdx.x / 16;
+    const int oc0 = blockIdx.z * 8;
+    const int g = oc0 / outch_g;
+    const int ox = blockIdx.x * 16 + x;
+    const int oy = blockIdx.y * 4;
+    const float initial = bias(oc0 + p);
+    float sums[4] = {initial, initial, initial, initial};
+
+    for (int base = 0; base < inch_g; base += 4)
+    {
+        const int ic = g * inch_g + base + warp;
+        const T* inptr = input + (size_t)ic * in_cstep;
+        const T* kptr = weight + (size_t)ic * weight_cstep + (size_t)(oc0 - g * outch_g) * 9;
+#pragma unroll
+        for (int i = lane; i < 8 * 9; i += 32)
+            filters[warp][i] = (float)kptr[i];
+#pragma unroll
+        for (int i = lane; i < 6 * 18; i += 32)
+        {
+            const unsigned int sy = blockIdx.y * 4 + crop_top + i / 18 - 2;
+            const unsigned int sx = blockIdx.x * 16 + crop_left + i % 18 - 2;
+            pixels[warp][i] = sy < (unsigned)inh && sx < (unsigned)inw ? (float)inptr[(size_t)sy * inw + sx] : 0.f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int q = 0; q < 4; q++)
+        {
+#pragma unroll
+            for (int k = 0; k < 9; k++)
+            {
+                const float coeff = filters[q][p * 9 + k];
+#pragma unroll
+                for (int r = 0; r < 4; r++)
+                    sums[r] += pixels[q][(r + 2 - k / 3) * 18 + x + 2 - k % 3] * coeff;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (ox >= outw)
+        return;
+
+    T* outptr = output + (size_t)(oc0 + p) * out_cstep + (size_t)oy * outw + ox;
+#pragma unroll
+    for (int r = 0; r < 4; r++)
+        if (oy + r < outh)
+            outptr[r * outw] = encode<T>(deconvolutiondepthwise_cuda_activation(sums[r], activation_type, act_param0, act_param1));
+}
+
 // Two output channels share a six-row input strip. Traverse it backwards
 // so each of the four output rows keeps the generic q, ky, kx order.
 template<typename T, typename W>
@@ -473,6 +601,45 @@ int deconvolutiondepthwise_cuda(const DeconvolutionDepthWise& layer, const CudaM
                 input_blob.w, input_blob.h, output_blob.w, crop_left, crop_top,
                 layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
             return;
+        }
+
+        if (inch == group && outch == group && kernel_w == kernel_h && (kernel_w == 3 || kernel_w == 4)
+            && layer.stride_w == 2 && layer.stride_h == 2 && layer.dilation_w == 1 && layer.dilation_h == 1
+            && output_blob.h - 1 + (crop_top & 1) < 65535 * 8 && outch <= 65535)
+        {
+            const dim3 threads_per_block(32, 4);
+            const dim3 blocks_per_grid((output_blob.w - 1 + (crop_left & 1)) / 64 + 1,
+                                       (output_blob.h - 1 + (crop_top & 1)) / 8 + 1, outch);
+            if (kernel_w == 3)
+                deconvolutiondepthwise_stride2_kernel<3><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
+                    input_blob.w, input_blob.h, output_blob.w, output_blob.h, crop_left, crop_top,
+                    layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
+            else
+                deconvolutiondepthwise_stride2_kernel<4><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
+                    input_blob.w, input_blob.h, output_blob.w, output_blob.h, crop_left, crop_top,
+                    layer.activation_type, act_param0, act_param1, opt.use_fp16_arithmetic);
+            return;
+        }
+
+        // Shared tiles widen operands to FP32. Keep mixed storage and FP16
+        // multiplication on the direct path, which implements their conversions.
+        if constexpr (std::is_same<T, W>::value)
+        {
+            if (kernel_w == 3 && kernel_h == 3 && layer.stride_w == 1 && layer.stride_h == 1
+                && layer.dilation_w == 1 && layer.dilation_h == 1 && !(std::is_same<T, __half>::value && opt.use_fp16_arithmetic)
+                && (inch / group) % 4 == 0 && (outch / group) % 8 == 0 && outch / 8 <= 65535
+                && output_blob.w >= 16 && output_blob.h >= 4 && output_blob.h <= 65535 * 4)
+            {
+                const int threads_per_block = 128;
+                const dim3 blocks_per_grid((output_blob.w - 1) / 16 + 1, (output_blob.h - 1) / 4 + 1, outch / 8);
+                deconvolutiondepthwise_group_3x3s1_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    input, weights, bias, output, input_blob.cstep, output_blob.cstep, weight_cstep,
+                    input_blob.w, input_blob.h, output_blob.w, output_blob.h, inch / group, outch / group,
+                    crop_left, crop_top, layer.activation_type, act_param0, act_param1);
+                return;
+            }
         }
 
         // Channel pairs must never straddle a group.

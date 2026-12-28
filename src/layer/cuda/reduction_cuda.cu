@@ -360,15 +360,26 @@ __global__ void reduction_strided_kernel(const T* __restrict__ input_blob,
 }
 
 template<int OP, typename T>
-__global__ void reduction_multiblock_partial_kernel(const T* __restrict__ input_blob,
-                                                         float* __restrict__ partials, int reduce_size)
+__global__ void reduction_multiblock_partial_kernel(const T* __restrict__ input_blob, float* __restrict__ partials,
+                                                   unsigned int reduce_size, unsigned int plane, unsigned int padding)
 {
     __shared__ float warp_values[32];
 
     float acc = reduction_cuda_init<OP>();
-    const int stride = blockDim.x * gridDim.x;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < reduce_size; i += stride)
-        acc = reduction_cuda_apply<OP>(acc, input_blob[i]);
+    const unsigned int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int stride = blockDim.x * gridDim.x;
+    if (padding == 0)
+    {
+        for (unsigned int i = first; i < reduce_size; i += stride)
+            acc = reduction_cuda_apply<OP>(acc, input_blob[i]);
+    }
+    else
+    {
+        // Distribute logical elements, skipping the padding after every complete plane.
+        #pragma unroll 4
+        for (unsigned int i = first; i < reduce_size; i += stride)
+            acc = reduction_cuda_apply<OP>(acc, input_blob[i + (i / plane) * padding]);
+    }
 
     acc = reduction_cuda_block_reduce<OP>(acc, warp_values);
     if (threadIdx.x == 0)
@@ -394,6 +405,8 @@ template<typename T>
 __global__ void reduction_logsumexp_contiguous_kernel(const T* __restrict__ input_blob,
                                                            T* __restrict__ output_blob, ReductionCudaParam p)
 {
+    // A warp can reach the sum before the other warps finish reading the maximum.
+    __shared__ float warp_maxima[32];
     __shared__ float warp_values[32];
 
     const int output_index = blockIdx.x;
@@ -409,7 +422,7 @@ __global__ void reduction_logsumexp_contiguous_kernel(const T* __restrict__ inpu
     float max_value = -FLT_MAX;
     for (int i = threadIdx.x; i < p.reduce_size; i += blockDim.x)
         max_value = fmaxf(max_value, input_blob[input_base + i]);
-    max_value = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(max_value, warp_values);
+    max_value = reduction_cuda_block_reduce<ReductionCudaOp_MAX>(max_value, warp_maxima);
 
     float sum = 0.f;
     for (int i = threadIdx.x; i < p.reduce_size; i += blockDim.x)
@@ -523,18 +536,20 @@ static int reduction_cuda_launch(int op, const T* input_blob, T* output_blob, co
 
 template<int OP, typename T>
 static int reduction_cuda_launch_multiblock(const T* input_blob, T* output_blob,
-                                            float* partials, int reduce_size, int partial_count, float coeff, cudaStream_t stream)
+                                            float* partials, const ReductionCudaParam& p, int partial_count, cudaStream_t stream)
 {
     // clang-format off
     const int threads_per_block = 256;
+    const int plane = p.in_w * p.in_h * p.in_d;
+    const int padding = p.in_c > 1 ? p.in_cstep - plane : 0;
     reduction_multiblock_partial_kernel<OP><<<partial_count, threads_per_block, 0, stream>>>(
-        input_blob, partials, reduce_size);
+        input_blob, partials, p.reduce_size, plane, padding);
     const int ret = reduction_check_launch();
     if (ret != 0)
         return ret;
 
     reduction_multiblock_final_kernel<OP><<<1, threads_per_block, 0, stream>>>(
-        partials, output_blob, partial_count, coeff);
+        partials, output_blob, partial_count, p.coeff);
     // clang-format on
 
     return reduction_check_launch();
@@ -542,40 +557,40 @@ static int reduction_cuda_launch_multiblock(const T* input_blob, T* output_blob,
 
 template<typename T>
 static int reduction_cuda_launch_multiblock(int op, const T* input_blob, T* output_blob,
-                                            float* partials, int reduce_size, int partial_count, float coeff, cudaStream_t stream)
+                                            float* partials, const ReductionCudaParam& p, int partial_count, cudaStream_t stream)
 {
     switch (op)
     {
     case ReductionCudaOp_SUM:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_SUM>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_ASUM:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_ASUM>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_SUMSQ:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_SUMSQ>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_MEAN:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_MEAN>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_MAX:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_MAX>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_MIN:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_MIN>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_PROD:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_PROD>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_L1:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_L1>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_L2:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_L2>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     case ReductionCudaOp_LogSum:
         return reduction_cuda_launch_multiblock<ReductionCudaOp_LogSum>(
-            input_blob, output_blob, partials, reduce_size, partial_count, coeff, stream);
+            input_blob, output_blob, partials, p, partial_count, stream);
     default:
         return -1;
     }
@@ -588,7 +603,7 @@ static int reduction_cuda_dispatch(int op, const CudaMat& input, CudaMat& output
     const T* src = static_cast<const T*>(input.gpu_data);
     T* dst = static_cast<T*>(output.gpu_data);
     if (partials)
-        return reduction_cuda_launch_multiblock(op, src, dst, partials, p.reduce_size, partial_count, p.coeff, stream);
+        return reduction_cuda_launch_multiblock(op, src, dst, partials, p, partial_count, stream);
     return reduction_cuda_launch(op, src, dst, p, contiguous, stream);
 }
 
@@ -720,7 +735,10 @@ int reduction_cuda(const Reduction& layer, const CudaMat& input_blob, CudaMat& o
 
     CudaMat partials;
     int partial_count = 0;
-    if (contiguous && p.out_total == 1 && p.reduce_size >= 65536 && operation != Reduction::ReductionOp_LogSumExp)
+    // One output means all non-singleton axes are reduced. Keep the existing
+    // reduction order for strided products and sums followed by a logarithm.
+    const bool split_full = contiguous || (operation != Reduction::ReductionOp_PROD && operation != Reduction::ReductionOp_LogSum);
+    if (split_full && p.out_total == 1 && p.reduce_size >= 65536 && operation != Reduction::ReductionOp_LogSumExp)
     {
         CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
         if (!allocator)
@@ -728,7 +746,8 @@ int reduction_cuda(const Reduction& layer, const CudaMat& input_blob, CudaMat& o
             NCNN_LOGE("  *  CUDA Reduction forward failed  stream workspace allocator unavailable");
             return -100;
         }
-        partial_count = std::min((p.reduce_size - 1) / 4096 + 1, 256);
+        const int tile_size = contiguous ? 4096 : 1024;
+        partial_count = std::min((p.reduce_size - 1) / tile_size + 1, 256);
         partials.create(partial_count, sizeof(float), allocator);
         if (partials.empty())
         {

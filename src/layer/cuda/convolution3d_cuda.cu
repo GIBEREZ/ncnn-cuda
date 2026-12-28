@@ -133,14 +133,14 @@ static __device__ __forceinline__ void convolution3d_cuda_winograd_input_1d(cons
 }
 
 template<typename T>
-__global__ void convolution3d_winograd_weight_kernel(
+static __device__ void convolution3d_winograd_weight(
     const T* weight,
     float* transformed_weight,
     int inch,
     int outch,
-    bool bf16)
+    bool bf16,
+    int index)
 {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= inch * outch)
         return;
 
@@ -203,6 +203,13 @@ __global__ void convolution3d_winograd_weight_kernel(
     }
 }
 
+static __global__ void convolution3d_winograd_weight_kernel(
+    const float* weight, float* transformed_weight, int inch, int outch)
+{
+    convolution3d_winograd_weight(weight, transformed_weight, inch, outch, false,
+                                  blockIdx.x * blockDim.x + threadIdx.x);
+}
+
 template<typename T>
 __global__ void convolution3d_winograd_input_kernel(
     const T* input,
@@ -220,11 +227,20 @@ __global__ void convolution3d_winograd_input_kernel(
     int pad_top,
     int pad_front,
     float pad_value,
-    bool bf16)
+    bool bf16,
+    const T* weight,
+    float* transformed_weight,
+    int outch)
 {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= inch * block_count)
+    {
+        // Narrow filters use per-forward scratch. Their independent transform
+        // runs in the tail of the input grid, before the same-stream GEMM.
+        if constexpr (sizeof(T) == 2u)
+            convolution3d_winograd_weight(weight, transformed_weight, inch, outch, bf16, index - inch * block_count);
         return;
+    }
 
     const int q = index / block_count;
     const int block = index - q * block_count;
@@ -304,7 +320,71 @@ __global__ void convolution3d_winograd_input_kernel(
     }
 }
 
-template<typename T>
+// For short reductions, project all four x coefficients of a Winograd
+// row in one block. The first inverse transform halves the output panel
+// before it leaves shared memory. Each warp owns one x coefficient.
+template<int Alignment>
+struct alignas(Alignment) Convolution3DQuadStorage
+{
+    float v[4];
+};
+
+template<int Alignment>
+static __global__ void convolution3d_winograd_project_x_kernel(
+    const float* __restrict__ input, const float* __restrict__ weight,
+    float* __restrict__ output, int inch, int outch, int blocks)
+{
+    using Convolution3DQuad = Convolution3DQuadStorage<Alignment>;
+    __shared__ Convolution3DQuad partial[4][16][8];
+    const int t = blockIdx.z * 4 + threadIdx.z;
+    const int x = blockIdx.x * 32 + threadIdx.x * 4;
+    const int oc = blockIdx.y * 16 + threadIdx.y;
+    const float* src = input + t * inch * blocks + x;
+    const float* filter = weight + (t * outch + oc) * inch;
+    Convolution3DQuad sum[4] = {};
+    for (int q = 0; q < inch; q += 4)
+    {
+        Convolution3DQuad w[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+            w[i] = *reinterpret_cast<const Convolution3DQuad*>(filter + i * 4 * inch + q);
+#pragma unroll
+        for (int k = 0; k < 4; k++)
+        {
+            const Convolution3DQuad a = *reinterpret_cast<const Convolution3DQuad*>(src + (q + k) * blocks);
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+            {
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    sum[i].v[j] = fmaf(a.v[j], w[i].v[k], sum[i].v[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        partial[threadIdx.z][threadIdx.y + 4 * i][threadIdx.x] = sum[i];
+    __syncthreads();
+
+    // Redistribute the 16 output channels across all four warps.
+    const int row = threadIdx.y + 4 * threadIdx.z;
+    const Convolution3DQuad a = partial[0][row][threadIdx.x];
+    const Convolution3DQuad b = partial[1][row][threadIdx.x];
+    const Convolution3DQuad c = partial[2][row][threadIdx.x];
+    const Convolution3DQuad d = partial[3][row][threadIdx.x];
+    Convolution3DQuad u, v;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+    {
+        u.v[j] = a.v[j] + b.v[j] + c.v[j];
+        v.v[j] = b.v[j] - c.v[j] - d.v[j];
+    }
+    float* dst = output + (blockIdx.z * 2 * outch + blockIdx.y * 16 + row) * blocks + x;
+    *reinterpret_cast<Convolution3DQuad*>(dst) = u;
+    *reinterpret_cast<Convolution3DQuad*>(dst + outch * blocks) = v;
+}
+
+template<typename T, bool ProjectedX>
 __global__ void convolution3d_winograd_output_kernel(
     const float* transformed_output,
     const float* bias,
@@ -335,22 +415,7 @@ __global__ void convolution3d_winograd_output_kernel(
     const int by = rem / block_w;
     const int bx = rem - by * block_w;
 
-    float m[4][4][4];
-#pragma unroll
-    for (int z = 0; z < 4; z++)
-    {
-#pragma unroll
-        for (int y = 0; y < 4; y++)
-        {
-#pragma unroll
-            for (int x = 0; x < 4; x++)
-            {
-                const int transform_index = (z * 4 + y) * 4 + x;
-                m[z][y][x] = transformed_output[((size_t)transform_index * outch + oc) * block_count + block];
-            }
-        }
-    }
-
+    constexpr int width = ProjectedX ? 2 : 4;
     float tx[4][4][2];
 #pragma unroll
     for (int z = 0; z < 4; z++)
@@ -358,8 +423,23 @@ __global__ void convolution3d_winograd_output_kernel(
 #pragma unroll
         for (int y = 0; y < 4; y++)
         {
-            tx[z][y][0] = m[z][y][0] + m[z][y][1] + m[z][y][2];
-            tx[z][y][1] = m[z][y][1] - m[z][y][2] - m[z][y][3];
+            float m[width];
+#pragma unroll
+            for (int x = 0; x < width; x++)
+            {
+                const int transform_index = (z * 4 + y) * width + x;
+                m[x] = transformed_output[((size_t)transform_index * outch + oc) * block_count + block];
+            }
+            if constexpr (ProjectedX)
+            {
+                tx[z][y][0] = m[0];
+                tx[z][y][1] = m[1];
+            }
+            else
+            {
+                tx[z][y][0] = m[0] + m[1] + m[2];
+                tx[z][y][1] = m[1] - m[2] - m[3];
+            }
         }
     }
 
@@ -616,11 +696,36 @@ __global__ void convolution3d_im2col_3x3x3_kernel(
     }
 }
 
-// Each block projects 64 spatial positions to 32 channels. Adjacent lanes load
-// four consecutive values, including for the 64 independent Winograd transforms.
-template<bool Final>
-static __global__ void convolution3d_projection_kernel(const float* input, const float* weights, const float* bias,
-                                                float* output, int spatial, int inch, int outch,
+template<bool BF16>
+static __device__ __forceinline__ float4 convolution3d_load4(const float* src)
+{
+    return *reinterpret_cast<const float4*>(src);
+}
+
+template<bool BF16>
+static __device__ __forceinline__ float4 convolution3d_load4(const unsigned short* src)
+{
+    const ushort4 v = *reinterpret_cast<const ushort4*>(src);
+    return make_float4(unpack16(v.x, BF16), unpack16(v.y, BF16), unpack16(v.z, BF16), unpack16(v.w, BF16));
+}
+
+template<bool BF16>
+static __device__ __forceinline__ void convolution3d_store4(float* dst, float4 v)
+{
+    *reinterpret_cast<float4*>(dst) = v;
+}
+
+template<bool BF16>
+static __device__ __forceinline__ void convolution3d_store4(unsigned short* dst, float4 v)
+{
+    *reinterpret_cast<ushort4*>(dst) = make_ushort4(pack16(v.x, BF16), pack16(v.y, BF16), pack16(v.z, BF16), pack16(v.w, BF16));
+}
+
+// Each block projects 64 spatial positions to 32 channels. Convert narrow
+// tiles once on the way to shared memory. All products and sums stay FP32.
+template<bool Final, bool BF16 = false, typename T = float>
+static __global__ void convolution3d_projection_kernel(const T* input, const T* weights, const float* bias,
+                                                T* output, int spatial, int inch, int outch,
                                                 int in_step, int out_step, int activation, float p0, float p1)
 {
     __shared__ float4 src[8][16];
@@ -635,12 +740,12 @@ static __global__ void convolution3d_projection_kernel(const float* input, const
     for (int k = 0; k < inch; k += 8)
     {
         src[threadIdx.y][threadIdx.x] = x < spatial
-            ? *(const float4*)(input + (size_t)(k + threadIdx.y) * in_step + x) : make_float4(0, 0, 0, 0);
+            ? convolution3d_load4<BF16>(input + (size_t)(k + threadIdx.y) * in_step + x) : make_float4(0, 0, 0, 0);
         if (tid < 64)
         {
             const int channel = blockIdx.y * 32 + tid / 2;
             const int offset = (tid % 2) * 4;
-            *(float4*)&filter[tid / 2][offset] = *(const float4*)(weights + (size_t)channel * inch + k + offset);
+            *(float4*)&filter[tid / 2][offset] = convolution3d_load4<BF16>(weights + (size_t)channel * inch + k + offset);
         }
         __syncthreads();
 #pragma unroll
@@ -672,7 +777,7 @@ static __global__ void convolution3d_projection_kernel(const float* input, const
             sums[i].z = convolution3d_cuda_activation(sums[i].z + b, activation, p0, p1);
             sums[i].w = convolution3d_cuda_activation(sums[i].w + b, activation, p0, p1);
         }
-        *(float4*)(output + (size_t)(oc + i * 8) * out_step + x) = sums[i];
+        convolution3d_store4<BF16>(output + (size_t)(oc + i * 8) * out_step + x, sums[i]);
     }
 }
 
@@ -703,51 +808,74 @@ __global__ void convolution3d_bias_activation_kernel(
     *p = convolution3d_cuda_activation(v, activation_type, param0, param1);
 }
 
-// One warp per input channel accumulates the 27 taps for 32 output positions.
-// A block reduces up to eight channels and writes the activated result once.
-static __global__ void convolution3d_downsample_kernel(const float* in, const float* weight, const float* bias, float* out,
-                                               int w, int h, int d, int channels, int in_step, int ow, int oh,
-                                               int count, int out_step, int left, int top, int front, float pad,
-                                               int activation, float p0, float p1)
+// A warp covers 32 adjacent output positions. Each input patch is used
+// for several output filters before reducing the channel partitions.
+template<typename T, bool BF16, int Filters>
+static __global__ void convolution3d_downsample_kernel(const T* __restrict__ in, const T* __restrict__ weight, const float* bias, T* __restrict__ out,
+                                                       int w, int h, int d, int channels, size_t in_step, int ow, int oh,
+                                                       int count, size_t out_step, int left, int top, int front, float pad,
+                                                       int activation, float p0, float p1)
 {
-    __shared__ float partial[8][32];
-    const int n = blockIdx.x * 32 + threadIdx.x;
-    const int q = threadIdx.y;
-    const int oc = blockIdx.y;
-    float sum = 0.f;
-    if (q < channels && n < count)
+    constexpr int Warps = 8;
+    __shared__ float partial[Filters][Warps][32];
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int n = blockIdx.x * 32 + lane;
+    const int oc = blockIdx.y * Filters;
+    const int row = n / ow;
+    const int x = (n - row * ow) * 2 - left;
+    const int z = row / oh;
+    const int y = (row - z * oh) * 2 - top;
+    const int z0 = z * 2 - front;
+    float sum[Filters] = {};
+    for (int q = warp; q < channels && n < count; q += Warps)
     {
-        const int x = (n % ow) * 2 - left;
-        const int y = ((n / ow) % oh) * 2 - top;
-        const int z = (n / (ow * oh)) * 2 - front;
-        const float* f = weight + ((size_t)oc * channels + q) * 27;
+        const T* input = in + (size_t)q * in_step;
+        const T* filter = weight + ((size_t)oc * channels + q) * 27;
 #pragma unroll
         for (int kz = 0; kz < 3; kz++)
         {
 #pragma unroll
             for (int ky = 0; ky < 3; ky++)
             {
-                const bool row_valid = (unsigned)(z + kz) < (unsigned)d && (unsigned)(y + ky) < (unsigned)h;
+                const bool valid = (unsigned)(z0 + kz) < (unsigned)d && (unsigned)(y + ky) < (unsigned)h;
 #pragma unroll
                 for (int kx = 0; kx < 3; kx++)
                 {
-                    const float v = row_valid && (unsigned)(x + kx) < (unsigned)w
-                        ? in[(size_t)q * in_step + ((size_t)(z + kz) * h + y + ky) * w + x + kx] : pad;
-                    sum = fmaf(v, f[(kz * 3 + ky) * 3 + kx], sum);
+                    const int k = (kz * 3 + ky) * 3 + kx;
+                    const float v = valid && (unsigned)(x + kx) < (unsigned)w
+                        ? convolution3d_load(input[((z0 + kz) * h + (y + ky)) * w + (x + kx)], BF16) : pad;
+#pragma unroll
+                    for (int f = 0; f < Filters; f++)
+                    {
+                        const float b = convolution3d_load(filter[f * channels * 27 + k], BF16);
+                        sum[f] = fmaf(v, b, sum[f]);
+                    }
                 }
             }
         }
     }
-    partial[q][threadIdx.x] = sum;
-    __syncthreads();
-    if (q == 0 && n < count)
-    {
-        float value = bias ? bias[oc] : 0.f;
 #pragma unroll
-        for (int ic = 0; ic < 8; ic++)
-            value += partial[ic][threadIdx.x];
-        out[(size_t)oc * out_step + n] = convolution3d_cuda_activation(value, activation, p0, p1);
+    for (int f = 0; f < Filters; f++)
+        partial[f][warp][lane] = sum[f];
+    __syncthreads();
+    if (warp < Filters && n < count)
+    {
+        const int c = oc + warp;
+        float value = bias ? bias[c] : 0.f;
+#pragma unroll
+        for (int i = 0; i < Warps; i++)
+            value += partial[warp][i][lane];
+        convolution3d_store(out[(size_t)c * out_step + n], convolution3d_cuda_activation(value, activation, p0, p1), BF16);
     }
+}
+
+// Limit the direct path to volumes whose spatial and channel reductions fit
+// a small grid. Larger problems continue to use tiled im2col and cuBLAS.
+static bool convolution3d_use_downsample(int channels, int outputs, int count)
+{
+    return outputs % 4 == 0 && outputs <= 64 && channels <= 64 && count <= 1024 &&
+           count * channels <= 20480 && count * outputs <= 32768;
 }
 
 // Small reductions do not amortize im2col and a separate GEMM launch.
@@ -962,7 +1090,11 @@ static int convolution3d_3x3x3(cudaStream_t stream, cudaEvent_t& weight_ready, M
         const int block_d = (outd + CONVOLUTION3D_CUDA_WINOGRAD_TILE - 1) / CONVOLUTION3D_CUDA_WINOGRAD_TILE;
         const int block_count = block_w * block_h * block_d;
         const size_t input_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * inch * block_count;
-        const size_t output_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * num_output * block_count;
+        // Full panels and four-channel reductions preserve the base alignment
+        // of every quad, including the narrow filter scratch offset.
+        const bool project_x = inch <= 32 && inch % 4 == 0 && num_output <= 64 && num_output % 16 == 0 &&
+                               block_count % 32 == 0 && block_count <= 1024;
+        const size_t output_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * num_output * block_count / (project_x ? 2 : 1);
         const size_t weight_transform_size = (size_t)CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM * num_output * inch;
         // Do not cache a second filter format for FP16/BF16. Recompute
         // the FP32 transform in bounded scratch shared with the activations.
@@ -984,21 +1116,20 @@ static int convolution3d_3x3x3(cudaStream_t stream, cudaEvent_t& weight_ready, M
             std::unique_lock<Mutex> guard(winograd_mutex, std::defer_lock);
             if (!narrow)
                 guard.lock();
-            const auto transform = [stream, num_output, inch, &weight_blob, bf16](float* dst) -> int {
-                const int threads = 128;
-                convolution3d_winograd_weight_kernel<<<(num_output * inch - 1) / threads + 1, threads, 0, stream>>>(
-                    static_cast<const T*>(weight_blob.gpu_data), dst, inch, num_output, bf16);
-                return convolution3d_check_launch();
-            };
             float* transformed_weight;
             if (narrow)
             {
                 transformed_weight = transformed_input + input_transform_size + output_transform_size;
-                if (transform(transformed_weight) != 0)
-                    return -1;
             }
             else
             {
+                const auto transform = [stream, num_output, inch, &weight_blob](float* dst) -> int {
+                    const int threads_per_block = 128;
+                    const int blocks_per_grid = (num_output * inch - 1) / threads_per_block + 1;
+                    convolution3d_winograd_weight_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                        static_cast<const float*>(weight_blob.gpu_data), dst, inch, num_output);
+                    return convolution3d_check_launch();
+                };
                 if (weight_winograd_blob.empty() || weight_winograd_blob.total() < (int)weight_transform_size)
                 {
                     if (!weight_ready)
@@ -1059,7 +1190,7 @@ static int convolution3d_3x3x3(cudaStream_t stream, cudaEvent_t& weight_ready, M
             }
 
             float* transformed_output = transformed_input + input_transform_size;
-            const int total = inch * block_count;
+            const int total = inch * block_count + (narrow ? inch * num_output : 0);
             const int threads = 256;
             convolution3d_winograd_input_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
                 (const T*)input_blob.gpu_data,
@@ -1067,11 +1198,26 @@ static int convolution3d_3x3x3(cudaStream_t stream, cudaEvent_t& weight_ready, M
                 inw, inh, ind, inch, in_cstep,
                 block_w, block_h, block_d, block_count,
                 input_pad_left, input_pad_top, input_pad_front,
-                pad_value, bf16);
+                pad_value, bf16, static_cast<const T*>(weight_blob.gpu_data), transformed_weight, num_output);
             if (convolution3d_check_launch() != 0)
                 return -1;
 
-            if (inch % 8 == 0 && num_output % 32 == 0 && num_output >= 64 && num_output / 32 <= 65535 && block_count % 4 == 0 && block_count <= 256)
+            if (project_x)
+            {
+                const dim3 threads_per_block(8, 4, 4);
+                const dim3 blocks_per_grid(block_count / 32, num_output / 16, 16);
+                // Custom scratch may have only scalar alignment. Keep the same
+                // transform layout and workspace budget in both cases.
+                const bool scalar = opt.workspace_cudaallocator && opt.workspace_cudaallocator->type == CudaAllocator::Custom &&
+                                    reinterpret_cast<size_t>(transformed_input) % 16 != 0;
+                auto project_kernel = scalar ? convolution3d_winograd_project_x_kernel<alignof(float)> : convolution3d_winograd_project_x_kernel<16>;
+                project_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    transformed_input, transformed_weight, transformed_output, inch, num_output, block_count);
+                if (convolution3d_check_launch() != 0)
+                    return -1;
+            }
+            else if (inch % 8 == 0 && num_output % 32 == 0 && num_output >= 64 && num_output / 32 <= 65535 && block_count % 4 == 0 && block_count <= 256
+                     && ((size_t)transformed_input | (size_t)transformed_weight | (size_t)transformed_output) % alignof(float4) == 0)
             {
                 const dim3 grid((block_count + 63) / 64, num_output / 32, CONVOLUTION3D_CUDA_WINOGRAD_TRANSFORM);
                 convolution3d_projection_kernel<false><<<grid, dim3(16, 8), 0, stream>>>(
@@ -1106,7 +1252,8 @@ static int convolution3d_3x3x3(cudaStream_t stream, cudaEvent_t& weight_ready, M
             }
 
             const int output_total = num_output * block_count;
-            convolution3d_winograd_output_kernel<<<(output_total + threads - 1) / threads, threads, 0, stream>>>(
+            auto output_kernel = project_x ? convolution3d_winograd_output_kernel<T, true> : convolution3d_winograd_output_kernel<T, false>;
+            output_kernel<<<(output_total + threads - 1) / threads, threads, 0, stream>>>(
                 transformed_output,
                 bias_term ? static_cast<const float*>(bias.gpu_data) : 0,
                 (T*)output_blob.gpu_data,
@@ -1341,11 +1488,38 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
         return convolution3d_check_launch();
     }
 
+    if (!half_arithmetic && g.kw == 3 && g.kh == 3 && g.kd == 3 && g.sw == 2 && g.sh == 2 && g.sd == 2 &&
+        g.dw == 1 && g.dh == 1 && g.dd == 1 && (size_t)g.w * g.h * g.d <= INT_MAX &&
+        convolution3d_use_downsample(input.c, g.outch, g.n))
+    {
+        const float pad = bf16 ? bfloat16_to_float32(float32_to_bfloat16(g.pad)) : __half2float(__float2half_rn(g.pad));
+        const dim3 threads_per_block(32, 8);
+        const dim3 blocks_per_grid((g.n - 1) / 32 + 1, g.outch / 4);
+        auto kernel = bf16 ? convolution3d_downsample_kernel<unsigned short, true, 4> : convolution3d_downsample_kernel<unsigned short, false, 4>;
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+            in, static_cast<const unsigned short*>(weights.gpu_data), static_cast<const float*>(bias.gpu_data), out,
+            g.w, g.h, g.d, input.c, input.cstep, g.outw, g.outh, g.n, output.cstep, g.left, g.top, g.front, pad, g.activation, g.param0, g.param1);
+        return convolution3d_check_launch();
+    }
+
     // Small convolutions can fuse bias and activation in one launch.
     if (handle && (size_t)g.n * g.k * g.outch >= 128 * 1024)
     {
         const bool pointwise = g.kw * g.kh * g.kd == 1 && g.sw == 1 && g.sh == 1 && g.sd == 1 &&
                                !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
+        // Fold bias, activation and the final conversion into the projection
+        // for short channel reductions. A shifted view can change both pitches.
+        if (pointwise && !half_arithmetic && g.k <= 128 && g.k % 8 == 0 && g.outch % 32 == 0 && g.outch / 32 <= 65535
+            && (g.n | g.input_step | g.output_step) % 4 == 0 && ((size_t)in | (size_t)out) % alignof(ushort4) == 0)
+        {
+            const dim3 threads_per_block(16, 8);
+            const dim3 blocks_per_grid((g.n - 1) / 64 + 1, g.outch / 32);
+            auto kernel = bf16 ? convolution3d_projection_kernel<true, true, unsigned short> : convolution3d_projection_kernel<true, false, unsigned short>;
+            kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                in, static_cast<const unsigned short*>(weights.gpu_data), static_cast<const float*>(bias.gpu_data), out,
+                g.n, g.k, g.outch, g.input_step, g.output_step, g.activation, g.param0, g.param1);
+            return convolution3d_check_launch();
+        }
         // Bound im2col and accumulation scratch for long audio clips and video volumes.
         const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
         // A pooled tile is shared across layers. Allow larger 3D panels to
@@ -1606,12 +1780,17 @@ int convolution3d_cuda(
         return convolution3d_check_launch();
     }
 
+    const bool grouped_downsample = convolution3d_use_downsample(inch, num_output, outsize);
     if (kernel_w == 3 && kernel_h == 3 && kernel_d == 3 && stride_w == 2 && stride_h == 2 && stride_d == 2 &&
-        dilation_w == 1 && dilation_h == 1 && dilation_d == 1 && inch <= 8 && num_output <= 16 && outsize <= 512)
+        dilation_w == 1 && dilation_h == 1 && dilation_d == 1 && (size_t)inw * inh * ind <= INT_MAX &&
+        (grouped_downsample || (inch <= 8 && num_output <= 16 && outsize <= 512)))
     {
-        convolution3d_downsample_kernel<<<dim3((outsize - 1) / 32 + 1, num_output), dim3(32, 8), 0, stream>>>(
-            input, (const float*)weight_blob.gpu_data, bias_term ? (const float*)bias.gpu_data : 0, output,
-            inw, inh, ind, inch, in_cstep, outw, outh, outsize, out_cstep, effective_pad_left, effective_pad_top,
+        const dim3 threads_per_block(32, 8);
+        const dim3 blocks_per_grid((outsize - 1) / 32 + 1, num_output / (grouped_downsample ? 4 : 1));
+        auto kernel = grouped_downsample ? convolution3d_downsample_kernel<float, false, 4> : convolution3d_downsample_kernel<float, false, 1>;
+        kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+            input, static_cast<const float*>(weight_blob.gpu_data), bias_term ? static_cast<const float*>(bias.gpu_data) : 0, output,
+            inw, inh, ind, inch, input_blob.cstep, outw, outh, outsize, output_blob.cstep, effective_pad_left, effective_pad_top,
             effective_pad_front, pad_value, activation_type, param0, param1);
         return convolution3d_check_launch();
     }
@@ -1645,7 +1824,8 @@ int convolution3d_cuda(
 
     if (is_1x1x1s1d1 && no_padding)
     {
-        if (outsize % 4 == 0 && inch % 8 == 0 && inch <= 64 && num_output % 32 == 0 && num_output / 32 <= 65535)
+        if ((outsize | in_cstep | out_cstep) % 4 == 0 && inch % 8 == 0 && inch <= 64 && num_output % 32 == 0 && num_output / 32 <= 65535
+            && ((size_t)input | (size_t)output) % alignof(float4) == 0)
         {
             const dim3 grid((outsize - 1) / 64 + 1, num_output / 32);
             convolution3d_projection_kernel<true><<<grid, dim3(16, 8), 0, stream>>>(

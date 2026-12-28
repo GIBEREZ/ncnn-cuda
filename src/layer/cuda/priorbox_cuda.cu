@@ -71,12 +71,10 @@ __global__ void priorbox_caffe_kernel(T* output_blob,
                                       int num_aspect_ratio,
                                       int num_prior)
 {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= w * h * num_min_size)
+    const int position_index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (position_index >= w * h)
         return;
 
-    const int min_size_index = index % num_min_size;
-    const int position_index = index / num_min_size;
     const int x = position_index % w;
     const int y = position_index / w;
 
@@ -88,62 +86,53 @@ __global__ void priorbox_caffe_kernel(T* output_blob,
         center_y = offset * (step_h - 1.f) + y * step_h;
     }
 
-    const int group_prior_count = 1 + (num_max_size ? 1 : 0) + num_aspect_ratio * (flip ? 2 : 1);
-    const int first_box_index = position_index * num_prior + min_size_index * group_prior_count;
-    T* anchor_data = output_blob + (size_t)first_box_index * 4;
-    T* variance_data = output_blob + (size_t)w * h * num_prior * 4 + (size_t)first_box_index * 4;
-    int box_index = 0;
+    const int squares = num_max_size ? 2 : 1;
+    const int group_prior_count = squares + num_aspect_ratio * (flip ? 2 : 1);
+    T* variance_data = output_blob + (size_t)w * h * num_prior * 4;
 
-    const float min_size = min_sizes[min_size_index];
-
-    float box_w = min_size * 0.5f;
-    float box_h = min_size * 0.5f;
-    priorbox_write_box(anchor_data, variance_data, box_index,
-                       priorbox_clip_value((center_x - box_w) / image_w, clip),
-                       priorbox_clip_value((center_y - box_h) / image_h, clip),
-                       priorbox_clip_value((center_x + box_w) / image_w, clip),
-                       priorbox_clip_value((center_y + box_h) / image_h, clip),
-                       variances.x, variances.y, variances.z, variances.w);
-    box_index++;
-
-    if (num_max_size)
+    // A block shares one minimum size and one box type. Grid strides
+    // preserve coverage when either parameter count exceeds 65535.
+    for (int k = blockIdx.y; k < num_min_size; k += gridDim.y)
     {
-        const float max_size = max_sizes[min_size_index];
-        box_w = sqrtf(min_size * max_size) * 0.5f;
-        box_h = box_w;
-        priorbox_write_box(anchor_data, variance_data, box_index,
-                           priorbox_clip_value((center_x - box_w) / image_w, clip),
-                           priorbox_clip_value((center_y - box_h) / image_h, clip),
-                           priorbox_clip_value((center_x + box_w) / image_w, clip),
-                           priorbox_clip_value((center_y + box_h) / image_h, clip),
-                           variances.x, variances.y, variances.z, variances.w);
-        box_index++;
-    }
-
-    for (int p = 0; p < num_aspect_ratio; p++)
-    {
-        const float sqrt_ar = sqrtf(aspect_ratios[p]);
-        box_w = min_size * sqrt_ar * 0.5f;
-        box_h = min_size / sqrt_ar * 0.5f;
-        priorbox_write_box(anchor_data, variance_data, box_index,
-                           priorbox_clip_value((center_x - box_w) / image_w, clip),
-                           priorbox_clip_value((center_y - box_h) / image_h, clip),
-                           priorbox_clip_value((center_x + box_w) / image_w, clip),
-                           priorbox_clip_value((center_y + box_h) / image_h, clip),
-                           variances.x, variances.y, variances.z, variances.w);
-        box_index++;
-
-        if (flip)
+        const float min_size = min_sizes[k];
+        const int first = position_index * num_prior + k * group_prior_count;
+        for (int type = blockIdx.z; type < squares + num_aspect_ratio; type += gridDim.z)
         {
-            const float flipped_box_w = box_h;
-            const float flipped_box_h = box_w;
-            priorbox_write_box(anchor_data, variance_data, box_index,
-                               priorbox_clip_value((center_x - flipped_box_w) / image_w, clip),
-                               priorbox_clip_value((center_y - flipped_box_h) / image_h, clip),
-                               priorbox_clip_value((center_x + flipped_box_w) / image_w, clip),
-                               priorbox_clip_value((center_y + flipped_box_h) / image_h, clip),
+            float box_w;
+            float box_h;
+            int box_index = first + type;
+            if (type < squares)
+            {
+                const float side = type == 0 ? min_size : sqrtf(min_size * max_sizes[k]);
+                box_w = box_h = side * 0.5f;
+            }
+            else
+            {
+                const int p = type - squares;
+                const float sqrt_ar = sqrtf(aspect_ratios[p]);
+                box_w = min_size * sqrt_ar * 0.5f;
+                box_h = min_size / sqrt_ar * 0.5f;
+                if (flip)
+                    box_index += p;
+            }
+
+            priorbox_write_box(output_blob, variance_data, box_index,
+                               priorbox_clip_value((center_x - box_w) / image_w, clip),
+                               priorbox_clip_value((center_y - box_h) / image_h, clip),
+                               priorbox_clip_value((center_x + box_w) / image_w, clip),
+                               priorbox_clip_value((center_y + box_h) / image_h, clip),
                                variances.x, variances.y, variances.z, variances.w);
-            box_index++;
+
+            // Reuse both rounded extents for the adjacent flipped anchor.
+            if (flip && type >= squares)
+            {
+                priorbox_write_box(output_blob, variance_data, box_index + 1,
+                                   priorbox_clip_value((center_x - box_h) / image_w, clip),
+                                   priorbox_clip_value((center_y - box_w) / image_h, clip),
+                                   priorbox_clip_value((center_x + box_h) / image_w, clip),
+                                   priorbox_clip_value((center_y + box_w) / image_h, clip),
+                                   variances.x, variances.y, variances.z, variances.w);
+            }
         }
     }
 }
@@ -217,9 +206,9 @@ static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, c
     if (!aspect_ratios.empty() && !aspect_ratios_ptr)
         return -1;
 
-    const int threads_per_block = 256;
     if (mxnet_style)
     {
+        const int threads_per_block = 256;
         const int num_sizes = min_sizes.w;
         const int num_ratios = aspect_ratios.w;
         const int num_prior = num_sizes - 1 + num_ratios;
@@ -247,8 +236,11 @@ static int launch_priorbox(const CudaMat& min_sizes, const CudaMat& max_sizes, c
             return -1;
 
         const float4 variances_gpu = make_float4(variances[0], variances[1], variances[2], variances[3]);
-        const int index_count = w * h * num_min_size;
-        const int blocks_per_grid = (index_count + threads_per_block - 1) / threads_per_block;
+        const int types = 1 + (num_max_size ? 1 : 0) + num_aspect_ratio;
+        const int threads_per_block = w * h < 1024 ? 64 : 128;
+        const dim3 blocks_per_grid(1 + (w * h - 1) / threads_per_block,
+                                   num_min_size < 65535 ? num_min_size : 65535,
+                                   types < 65535 ? types : 65535);
         priorbox_caffe_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
             top_blob_ptr, min_sizes_ptr, max_sizes_ptr, aspect_ratios_ptr, variances_gpu,
             w, h, (float)image_w, (float)image_h, step_w, step_h, offset, flip, clip, center_mmdetection,

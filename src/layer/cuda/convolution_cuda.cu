@@ -66,11 +66,36 @@ static __device__ __forceinline__ float convolution_cuda_activation(float v, int
     return v;
 }
 
+static __device__ __forceinline__ unsigned short pack16(float value, bool bf16)
+{
+    // NCNN rounds BF16 halfway cases up in unsigned bit representation.
+    return bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16)
+                : __half_as_ushort(__float2half_rn(value));
+}
+
+static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
+{
+    return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
+}
+
+template<bool BF16, typename T>
+static __device__ __forceinline__ float4 convolution_load4(const T* p)
+{
+    if constexpr (sizeof(T) == sizeof(float))
+        return *reinterpret_cast<const float4*>(p);
+    else
+    {
+        const ushort4 v = *reinterpret_cast<const ushort4*>(p);
+        return make_float4(unpack16(v.x, BF16), unpack16(v.y, BF16), unpack16(v.z, BF16), unpack16(v.w, BF16));
+    }
+}
+
 // A 64-position by 32-filter tile keeps the complete projection in registers.
 // Each half warp owns four filters, with a float4 of adjacent pixels per lane.
 // Alternate shared tiles so the next load needs no separate reuse barrier.
+template<bool BF16, typename T>
 static __global__ void convolution_pointwise_tiled_kernel(
-    const float* __restrict__ input, const float* __restrict__ weights, const float* bias, float* output,
+    const T* __restrict__ input, const T* __restrict__ weights, const float* bias, T* output,
     int spatial, int inch, int outch, int in_cstep, int out_cstep, int activation, float param0, float param1)
 {
     __shared__ float4 pixels[2][16][16];
@@ -89,7 +114,7 @@ static __global__ void convolution_pointwise_tiled_kernel(
         const int slot = (k / 16) & 1;
         float4 w = {};
         if (filter < outch)
-            w = reinterpret_cast<const float4*>(weights + filter * inch + k)[tid % 4];
+            w = convolution_load4<BF16>(weights + filter * inch + k + tid % 4 * 4);
         reinterpret_cast<float4*>(filters[slot][tid / 4])[tid % 4] = w;
 #pragma unroll
         for (int s = 0; s < 2; s++)
@@ -98,9 +123,10 @@ static __global__ void convolution_pointwise_tiled_kernel(
             float4 v = {};
             if (pos < spatial)
             {
-                const float* p = input + (size_t)(k + i) * in_cstep + pos;
-                if (pos + 3 < spatial)
-                    v = *reinterpret_cast<const float4*>(p);
+                const T* p = input + (size_t)(k + i) * in_cstep + pos;
+                // The narrow path requires complete four-position vectors.
+                if (sizeof(T) == 2 || pos + 3 < spatial)
+                    v = convolution_load4<BF16>(p);
                 else
                 {
                     v.x = p[0];
@@ -145,8 +171,10 @@ static __global__ void convolution_pointwise_tiled_kernel(
             v.z = convolution_cuda_activation(v.z, activation, param0, param1);
             v.w = convolution_cuda_activation(v.w, activation, param0, param1);
         }
-        float* out = output + (size_t)oc * out_cstep + pos;
-        if (pos + 3 < spatial)
+        T* out = output + (size_t)oc * out_cstep + pos;
+        if constexpr (sizeof(T) == 2)
+            *reinterpret_cast<ushort4*>(out) = make_ushort4(pack16(v.x, BF16), pack16(v.y, BF16), pack16(v.z, BF16), pack16(v.w, BF16));
+        else if (pos + 3 < spatial)
             *reinterpret_cast<float4*>(out) = v;
         else
         {
@@ -352,7 +380,7 @@ __global__ void convolution_im2col_vec4_kernel(
     }
 
     float* outptr = col + (size_t)k * N + n0;
-    if ((N & 7) == 0 && n0 + 7 < N)
+    if ((N & 7) == 0 && n0 + 7 < N && reinterpret_cast<size_t>(col) % alignof(float4) == 0)
     {
         reinterpret_cast<float4*>(outptr)[0] = make_float4(values[0], values[1], values[2], values[3]);
         reinterpret_cast<float4*>(outptr)[1] = make_float4(values[4], values[5], values[6], values[7]);
@@ -820,6 +848,44 @@ __device__ __forceinline__ signed char convolution_sample_int8<signed char>(cons
     return input[offset];
 }
 
+// Short pointwise projections need no patch or accumulator matrix. Each lane
+// packs a single pixel across four channels, then reuses it for four filters.
+template<typename T>
+static __global__ void convolution_pointwise_int8_kernel(const T* input, const int* weights, ConvolutionInt8Geometry g,
+                                                        float scale, ConvolutionInt8Output out)
+{
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= g.outw * g.outh)
+        return;
+    const int oc = blockIdx.y * 4;
+    int sums[4] = {};
+    for (int q = 0; q < g.channels; q += 4)
+    {
+        unsigned int packed = 0;
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            const signed char v = convolution_sample_int8(input + (size_t)(q + i) * g.in_cstep, pos, scale);
+            packed |= (unsigned int)(unsigned char)v << (i * 8);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+        {
+            const int w = weights[(size_t)(oc + j) * (g.weight_stride / 4) + q / 4];
+#if __CUDA_ARCH__ >= 610
+            sums[j] = __dp4a((int)packed, w, sums[j]);
+#else
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                sums[j] += (int)(signed char)(packed >> (i * 8)) * (int)(signed char)((unsigned int)w >> (i * 8));
+#endif
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        convolution_store_int8(out, oc + j, (size_t)(oc + j) * g.out_cstep + pos, sums[j]);
+}
+
 // A column-major patch matrix, with neighbouring threads accessing neighbouring image positions.
 template<typename T>
 static __global__ void convolution_im2col_int8_kernel(const T* input, signed char* columns, ConvolutionInt8Geometry g,
@@ -973,6 +1039,92 @@ static __global__ void convolution_finish_int8_kernel(const int* sums, int leadi
         convolution_store_int8(out, q, (size_t)q * g.out_cstep + pos, sums[(size_t)q * leading_dim + pos]);
 }
 
+// A warp owns 8x4 positions for several filters. At stride one it also
+// computes four more rows. Alternate the shared tiles so each four-channel
+// step needs only one barrier, including partial spatial and output tiles.
+template<int Stride>
+static __global__ void convolution_tile3x3_int8_kernel(const float* input, const signed char* weights, ConvolutionInt8Geometry g,
+                                                       float scale, ConvolutionInt8Output out)
+{
+    constexpr int strips = Stride == 1 ? 2 : 1;
+    constexpr int filters = Stride == 1 ? 4 : 2;
+    constexpr int height = 4 * strips;
+    constexpr int channels = 4 * filters;
+    constexpr int pitch = 7 * Stride + 3;
+    constexpr int rows = (height - 1) * Stride + 3;
+    constexpr int plane = rows * pitch;
+    constexpr int taps = 4 * 9;
+    __shared__ int pixels[2][4 * plane];
+    __shared__ int coeffs[2][channels][taps];
+
+    const int tid = threadIdx.x;
+    const int x = tid % 8;
+    const int y = tid / 8 % 4;
+    const int oc = tid / 32 * filters;
+    const int x0 = blockIdx.x * 8;
+    const int y0 = blockIdx.y * height;
+    const int oc0 = blockIdx.z * channels;
+    int sums[filters][strips] = {};
+
+    for (int base = 0; base < g.channels; base += 4)
+    {
+        const int slot = base / 4 % 2;
+#pragma unroll
+        for (int i = tid; i < 4 * plane; i += 128)
+        {
+            const int q = base + i / plane;
+            const int ix = x0 * Stride - g.left + i % pitch;
+            const int iy = y0 * Stride - g.top + i / pitch % rows;
+            int value = g.padding;
+            if ((unsigned)ix < (unsigned)g.w && (unsigned)iy < (unsigned)g.h)
+                value = convolution_quantize(input[(size_t)q * g.in_cstep + (size_t)iy * g.w + ix] * scale);
+            pixels[slot][i] = value;
+        }
+#pragma unroll
+        for (int i = tid; i < channels * taps; i += 128)
+        {
+            const int p = oc0 + i / taps;
+            coeffs[slot][i / taps][i % taps] = p < g.outputs ? (int)weights[(size_t)p * g.weight_stride + base * 9 + i % taps] : 0;
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int q = 0; q < 4; q++)
+        {
+#pragma unroll
+            for (int k = 0; k < 9; k++)
+            {
+                const int offset = q * plane + (y * Stride + k / 3) * pitch + x * Stride + k % 3;
+#pragma unroll
+                for (int f = 0; f < filters; f++)
+                {
+                    const int w = coeffs[slot][oc + f][q * 9 + k];
+#pragma unroll
+                    for (int r = 0; r < strips; r++)
+                        sums[f][r] += pixels[slot][offset + r * 4 * Stride * pitch] * w;
+                }
+            }
+        }
+    }
+
+    if (x0 + x >= g.outw)
+        return;
+#pragma unroll
+    for (int f = 0; f < filters; f++)
+    {
+        const int p = oc0 + oc + f;
+        if (p >= g.outputs)
+            continue;
+#pragma unroll
+        for (int r = 0; r < strips; r++)
+        {
+            const int oy = y0 + y + r * 4;
+            if (oy < g.outh)
+                convolution_store_int8(out, p, (size_t)p * g.out_cstep + (size_t)oy * g.outw + x0 + x, sums[f][r]);
+        }
+    }
+}
+
 // When native INT8 arithmetic or storage is disabled, widen the model bytes before multiplication.
 template<typename T>
 static __global__ void convolution_scalar_int8_kernel(const T* input, const signed char* weights, ConvolutionInt8Geometry g,
@@ -1052,10 +1204,38 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
     const signed char* weights = (const signed char*)weight_blob.gpu_data;
     if (!opt.use_int8_arithmetic || !opt.use_int8_storage)
     {
-        if (input.elemsize == 1u)
+        // Keep the INT32 fallback arithmetic. Reuse each quantized window
+        // across the output filters without allocating a patch matrix.
+        if (input.elemsize == 4u && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1
+            && stride_w == stride_h && (stride_w == 1 || stride_w == 2) && input.c % 4 == 0
+            && outh <= 4 * 65535 && num_output <= 8 * 65535)
+        {
+            const int threads_per_block = 128;
+            const int height = stride_w == 1 ? 8 : 4;
+            const int channels = stride_w == 1 ? 16 : 8;
+            const dim3 blocks_per_grid((outw - 1) / 8 + 1, (outh - 1) / height + 1, (num_output - 1) / channels + 1);
+            if (stride_w == 1)
+                convolution_tile3x3_int8_kernel<1><<<blocks_per_grid, threads_per_block, 0, stream>>>((const float*)input.gpu_data, weights, g, input_scale, out);
+            else
+                convolution_tile3x3_int8_kernel<2><<<blocks_per_grid, threads_per_block, 0, stream>>>((const float*)input.gpu_data, weights, g, input_scale, out);
+        }
+        else if (input.elemsize == 1u)
             convolution_scalar_int8_kernel<<<grid, 128, 0, stream>>>((const signed char*)input.gpu_data, weights, g, input_scale, out);
         else
             convolution_scalar_int8_kernel<<<grid, 128, 0, stream>>>((const float*)input.gpu_data, weights, g, input_scale, out);
+    }
+    else if (kernel_w == 1 && kernel_h == 1 && stride_w == 1 && stride_h == 1 && left == 0 && top == 0
+             && input.w == outw && input.h == outh && K % 4 == 0 && K <= 64 && num_output % 4 == 0
+             && num_output / 4 <= 65535 && (size_t)spatial * weight_data_size <= 4 * 1024 * 1024)
+    {
+        const int threads_per_block = spatial <= 32 ? 32 : 128;
+        const dim3 blocks_per_grid((spatial - 1) / threads_per_block + 1, num_output / 4);
+        if (input.elemsize == 1u)
+            convolution_pointwise_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                (const signed char*)input.gpu_data, (const int*)weights, g, input_scale, out);
+        else
+            convolution_pointwise_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                (const float*)input.gpu_data, (const int*)weights, g, input_scale, out);
     }
     else if (input.elemsize == 4u && input.c == 3 && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1 &&
              num_output % 32 == 0 && num_output / 32 <= 65535)
@@ -1075,9 +1255,11 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
         CudaMat cols, sums;
         CudaAllocator* allocator = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
         const int ld = (spatial + 3) / 4 * 4;
-        // INT8 GEMM reads complete four-byte groups. Pad an incomplete tail in im2col.
+        // A shifted or pitched input may not meet cuBLAS's four-byte
+        // alignment requirement. In that case gather only the valid pixels.
         const bool direct = input.elemsize == 1u && spatial % 4 == 0 && kernel_w == 1 && kernel_h == 1 && stride_w == 1 && stride_h == 1 &&
-                            input.w == outw && input.h == outh && left == 0 && top == 0 && aligned_k == K;
+                            input.w == outw && input.h == outh && left == 0 && top == 0 && aligned_k == K &&
+                            input.cstep % 4 == 0 && reinterpret_cast<size_t>(input.gpu_data) % 4 == 0;
         const signed char* columns = (const signed char*)input.gpu_data;
         int column_stride = (int)input.cstep;
         if (!direct)
@@ -1115,7 +1297,8 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
             columns = (const signed char*)cols.gpu_data;
             column_stride = ld;
         }
-        if (out.requantize && spatial % 32 == 0 && column_stride % 32 == 0 && num_output % 32 == 0 && num_output / 32 <= 65535 &&
+        if (out.requantize && spatial % 32 == 0 && column_stride % 32 == 0 && reinterpret_cast<size_t>(columns) % 32 == 0 &&
+            num_output % 32 == 0 && num_output / 32 <= 65535 &&
             kernel_w == 3 && kernel_h == 3 && K >= 128 && K <= 1024)
         {
             convolution_gemm_requant_int8_kernel<<<dim3(spatial / 32, num_output / 32), dim3(32, 4), 0, stream>>>(
@@ -1128,8 +1311,10 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
             }
             return 0;
         }
+        // Aliasing the destination is safe only when every GEMM store
+        // belongs to a logical output and the finish pass reads that same slot.
         int* accum = (int*)output.gpu_data;
-        if (out.requantize)
+        if (out.requantize || ld != spatial || output.cstep != (size_t)ld)
         {
             if (ld > INT_MAX / num_output)
             {
@@ -1210,18 +1395,6 @@ static __global__ void convolution_dynamic_kernel(const float* input, const floa
         }
     }
     output[(size_t)oc * out_cstep + pos] = convolution_cuda_activation(sum, activation, param0, param1);
-}
-
-static __device__ __forceinline__ unsigned short pack16(float value, bool bf16)
-{
-    // NCNN rounds BF16 halfway cases up in unsigned bit representation.
-    return bf16 ? (unsigned short)((__float_as_uint(value) + 0x8000u) >> 16)
-                : __half_as_ushort(__float2half_rn(value));
-}
-
-static __device__ __forceinline__ float unpack16(unsigned short bits, bool bf16)
-{
-    return bf16 ? __uint_as_float((unsigned)bits << 16) : __half2float(__ushort_as_half(bits));
 }
 
 // For stride two, a 4-row output tile needs only 6 + K input rows.
@@ -1410,40 +1583,45 @@ static __global__ void convolution_im2col16_kernel(const unsigned short* in, uns
         cols[(size_t)k * count + pos] = convolution_sample(in, start + pos, k, g, pad);
 }
 
-// Each lane gathers a whole filter row. Reuse the output coordinates
-// across its taps and keep adjacent positions contiguous for GEMM.
-template<int KW>
+// Compute the output coordinates just once per patch for 3x3 kernels.
+// Wider and rectangular kernels gather one filter row at a time.
+template<int KW, int Rows = 1>
 static __global__ void convolution_gather_rows16_kernel(const unsigned short* in, unsigned short* cols,
-                                                         ConvolutionGeometry16 g, bool bf16, int start, int count)
+                                                         ConvolutionGeometry16 g, bool bf16, int start, int count, int ld)
 {
     const int pos = blockIdx.x * blockDim.x + threadIdx.x;
     if (pos >= count)
         return;
-    const int row = blockIdx.y;
-    const int ic = row / g.kh;
-    const int ky = row - ic * g.kh;
+    const int row = blockIdx.y * Rows;
+    const int ic = Rows == 1 ? row / g.kh : blockIdx.y;
+    const int ky = Rows == 1 ? row - ic * g.kh : 0;
     const int oy = (start + pos) / g.outw;
-    const int y = oy * g.sh - g.top + ky * g.dh;
+    const int y0 = oy * g.sh - g.top + ky * g.dh;
     const int x0 = (start + pos - oy * g.outw) * g.sw - g.left;
     const unsigned short pad = pack16(g.pad, bf16);
     const unsigned short* channel = in + (size_t)ic * g.input_step;
 #pragma unroll
-    for (int kx = 0; kx < KW; kx++)
+    for (int r = 0; r < Rows; r++)
     {
-        const int x = x0 + kx * g.dw;
-        const bool valid = (unsigned)y < (unsigned)g.h && (unsigned)x < (unsigned)g.w;
-        cols[(size_t)(row * KW + kx) * count + pos] = valid ? channel[(size_t)y * g.w + x] : pad;
+        const int y = y0 + r * g.dh;
+#pragma unroll
+        for (int kx = 0; kx < KW; kx++)
+        {
+            const int x = x0 + kx * g.dw;
+            const bool valid = (unsigned)y < (unsigned)g.h && (unsigned)x < (unsigned)g.w;
+            cols[(size_t)((row + r) * KW + kx) * ld + pos] = valid ? channel[(size_t)y * g.w + x] : pad;
+        }
     }
 }
 
-static __global__ void convolution_finish16_kernel(const float* sums, const float* bias, unsigned short* out, ConvolutionGeometry16 g, bool bf16, int start, int count)
+static __global__ void convolution_finish16_kernel(const float* sums, const float* bias, unsigned short* out, ConvolutionGeometry16 g, bool bf16, int start, int count, int ld)
 {
     const int pos = blockIdx.x * blockDim.x + threadIdx.x;
     if (pos >= count)
         return;
     for (int oc = blockIdx.y; oc < g.outch; oc += gridDim.y)
     {
-        const float v = sums[(size_t)oc * count + pos] + (bias ? bias[oc] : 0.f);
+        const float v = sums[(size_t)oc * ld + pos] + (bias ? bias[oc] : 0.f);
         out[(size_t)oc * g.output_step + start + pos] = pack16(convolution_cuda_activation(v, g.activation, g.param0, g.param1), bf16);
     }
 }
@@ -1505,6 +1683,26 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
     {
         const bool pointwise = g.kw * g.kh * g.kd == 1 && g.sw == 1 && g.sh == 1 && g.sd == 1 &&
                                !g.left && !g.top && !g.front && g.outw == g.w && g.outh == g.h && g.n == g.w * g.h * g.d;
+        // Fuse the FP32 bias and activation before narrowing the output.
+        // A custom allocator can return scalar-aligned storage even for a refcounted tensor.
+        if (pointwise && input.dims == 3 && input.refcount && !half_arithmetic && g.n % 4 == 0
+            && g.k % 16 == 0 && g.k <= 128 && g.outch >= 32 && g.outch <= 512 && (int64_t)g.outch * g.n >= 64 * 1024
+            && (g.input_step | g.output_step) % 4 == 0
+            && (reinterpret_cast<size_t>(in) | reinterpret_cast<size_t>(out)) % alignof(ushort4) == 0)
+        {
+            const dim3 threads_per_block(16, 8);
+            const dim3 blocks_per_grid((g.n - 1) / 64 + 1, (g.outch - 1) / 32 + 1);
+            if (bf16)
+                convolution_pointwise_tiled_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(in,
+                    (const unsigned short*)weights.gpu_data, (const float*)bias.gpu_data, out, g.n, g.k, g.outch,
+                    g.input_step, g.output_step, g.activation, g.param0, g.param1);
+            else
+                convolution_pointwise_tiled_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(in,
+                    (const unsigned short*)weights.gpu_data, (const float*)bias.gpu_data, out, g.n, g.k, g.outch,
+                    g.input_step, g.output_step, g.activation, g.param0, g.param1);
+            return convolution_check_launch();
+        }
+
         // Bound im2col and accumulation scratch for long audio clips and video volumes.
         const size_t bytes_per_position = (pointwise ? 0u : (size_t)g.k * 2) + (size_t)g.outch * 4;
         // Keep the tiled GEMM workspace local to this command.
@@ -1513,8 +1711,12 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
         int tile = g.n;
         if (capacity < (size_t)tile)
             tile = capacity >= 128 ? (int)(capacity / 128 * 128) : capacity ? (int)capacity : 1;
-        const size_t column_bytes = pointwise ? 0u : alignSize((size_t)g.k * tile * 2u, 256);
-        const size_t bytes = column_bytes + (size_t)tile * g.outch * sizeof(float);
+        const bool gather3x3 = g.d == 1 && g.kw == 3 && g.kh == 3 && g.k / 9 <= 65535;
+        // Align every patch row for low-precision GEMM on short, odd-sized
+        // maps. Only count valid positions participate in GEMM and conversion.
+        const int pitch = gather3x3 && tile >= 32 ? (tile + 7) / 8 * 8 : tile;
+        const size_t column_bytes = pointwise ? 0u : alignSize((size_t)g.k * pitch * 2u, 256);
+        const size_t bytes = column_bytes + (size_t)pitch * g.outch * sizeof(float);
         if (bytes / sizeof(float) > INT_MAX)
         {
             NCNN_LOGE("  *  CUDA Convolution forward failed  workspace size overflow");
@@ -1536,21 +1738,28 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
         for (int start = 0; start < g.n;)
         {
             const int count = tile < g.n - start ? tile : g.n - start;
+            const int ld = gather3x3 ? pitch : count;
             const dim3 blocks((count - 1) / 128 + 1, grid.y);
             if (!pointwise)
             {
                 const dim3 gather(blocks.x, gather_rows ? g.k / g.kw : g.k < 65535 ? g.k : 65535);
-                if (gather_rows && g.kw == 3)
-                    convolution_gather_rows16_kernel<3><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
+                if (gather3x3)
+                {
+                    const int threads_per_block = count <= 64 ? 64 : 128;
+                    const dim3 blocks_per_grid((count - 1) / threads_per_block + 1, g.k / 9);
+                    convolution_gather_rows16_kernel<3, 3><<<blocks_per_grid, threads_per_block, 0, stream>>>(in, columns, g, bf16, start, count, ld);
+                }
+                else if (gather_rows && g.kw == 3)
+                    convolution_gather_rows16_kernel<3><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count, ld);
                 else if (gather_rows)
-                    convolution_gather_rows16_kernel<7><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
+                    convolution_gather_rows16_kernel<7><<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count, ld);
                 else
                     convolution_im2col16_kernel<<<gather, 128, 0, stream>>>(in, columns, g, bf16, start, count);
                 if (convolution_check_launch() != 0)
                     return -1;
             }
             const unsigned short* patches = pointwise ? in + start : columns;
-            const int patch_stride = pointwise ? g.input_step : count;
+            const int patch_stride = pointwise ? g.input_step : ld;
             // Long dot products with a partial spatial tile can leave the
             // pedantic FP32 GEMM underoccupied. Independent channel groups
             // share the patch matrix and write disjoint FP32 output rows.
@@ -1563,14 +1772,14 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
                 status = cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, group, g.k,
                         &alpha, patches, dtype, patch_stride, 0,
                         weights.gpu_data, dtype, g.weight_step, (long long)group * g.weight_step,
-                        &beta, sums, CUDA_R_32F, count, (long long)group * count,
+                        &beta, sums, CUDA_R_32F, ld, (long long)group * ld,
                         g.outch / group, compute, CUBLAS_GEMM_DEFAULT);
             }
             if (status == CUBLAS_STATUS_ARCH_MISMATCH || status == CUBLAS_STATUS_NOT_SUPPORTED)
             {
                 status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, count, g.outch, g.k,
                         &alpha, patches, dtype, patch_stride, weights.gpu_data, dtype, g.weight_step,
-                        &beta, sums, CUDA_R_32F, count, compute, CUBLAS_GEMM_DEFAULT);
+                        &beta, sums, CUDA_R_32F, ld, compute, CUBLAS_GEMM_DEFAULT);
             }
             if (status == CUBLAS_STATUS_ARCH_MISMATCH || status == CUBLAS_STATUS_NOT_SUPPORTED)
                 break;
@@ -1580,7 +1789,7 @@ static int execute16(cudaStream_t stream, const CudaMat& input, const CudaMat& w
                 return -1;
             }
             convolution_finish16_kernel<<<blocks, 128, 0, stream>>>(sums, (const float*)bias.gpu_data,
-                                                         out, g, bf16, start, count);
+                                                         out, g, bf16, start, count, ld);
             if (convolution_check_launch() != 0)
                 return -1;
             start += count;
@@ -1882,11 +2091,13 @@ int Convolution_cuda::convolution_cuda(
     // Fuse the epilogue on short, dense projections. Whole K tiles align
     // every filter row for float4 loads. Keep the small and strided paths below.
     if (input_blob.dims == 3 && input_blob.refcount && is_1x1s1d1 && no_padding && K % 16 == 0 && K <= 128 &&
-        M >= 32 && M <= 512 && (int64_t)M * N >= 64 * 1024)
+        M >= 32 && M <= 512 && (int64_t)M * N >= 64 * 1024 &&
+        (in_cstep | out_cstep) % 4 == 0 &&
+        (reinterpret_cast<size_t>(input_blob.gpu_data) | reinterpret_cast<size_t>(output_blob.gpu_data)) % alignof(float4) == 0)
     {
         const dim3 threads_per_block(16, 8);
         const dim3 blocks_per_grid((N - 1) / 64 + 1, (M - 1) / 32 + 1);
-        convolution_pointwise_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+        convolution_pointwise_tiled_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
             static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
             bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
             N, inch, M, in_cstep, out_cstep, activation_type, param0, param1);

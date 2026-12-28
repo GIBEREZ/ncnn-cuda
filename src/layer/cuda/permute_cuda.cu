@@ -10,28 +10,14 @@
 
 namespace ncnn {
 
-// The input and output width axes span a tile. The third axis selects
-// independent planes. Pad 32-bit shared words to avoid bank conflicts.
+// Both widths are contiguous. The other axes select independent matrices.
+// Use padded 32-bit words in shared memory even for 16-bit storage.
 template<typename T>
-static __global__ void permute_transpose_kernel(const T* __restrict__ src, T* __restrict__ dst,
-                                                unsigned w, unsigned h, unsigned tiles_x, unsigned tiles_y,
-                                                size_t in_row, size_t out_row, size_t in_plane, size_t out_plane)
+static __device__ __forceinline__ void permute_transpose_tile(const T* __restrict__ src, T* __restrict__ dst,
+                                                              unsigned w, unsigned h, unsigned tx, unsigned ty,
+                                                              size_t in_row, size_t out_row)
 {
     __shared__ unsigned tile[32][33];
-    unsigned tx = blockIdx.x;
-    unsigned ty = blockIdx.y;
-    unsigned plane = blockIdx.z;
-    if (gridDim.x != tiles_x)
-    {
-        // Flatten only when a dimension exceeds the CUDA grid y/z limit.
-        const unsigned row = blockIdx.x / tiles_x;
-        tx = blockIdx.x % tiles_x;
-        ty = row % tiles_y;
-        plane = row / tiles_y;
-    }
-    src += plane * in_plane;
-    dst += plane * out_plane;
-
     const unsigned x = tx * 32 + threadIdx.x;
     const unsigned y = ty * 32 + threadIdx.y;
 #pragma unroll
@@ -52,6 +38,28 @@ static __global__ void permute_transpose_kernel(const T* __restrict__ src, T* __
     }
 }
 
+template<typename T>
+static __global__ void permute_transpose_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                                unsigned w, unsigned h, unsigned tiles_x, unsigned tiles_y,
+                                                size_t in_row, size_t out_row, size_t in_plane, size_t out_plane)
+{
+    unsigned tx = blockIdx.x;
+    unsigned ty = blockIdx.y;
+    unsigned plane = blockIdx.z;
+    if (gridDim.x != tiles_x)
+    {
+        // Flatten only when a dimension exceeds the CUDA grid y/z limit.
+        const unsigned row = blockIdx.x / tiles_x;
+        tx = blockIdx.x % tiles_x;
+        ty = row % tiles_y;
+        plane = row / tiles_y;
+    }
+    src += plane * in_plane;
+    dst += plane * out_plane;
+
+    permute_transpose_tile(src, dst, w, h, tx, ty, in_row, out_row);
+}
+
 static int check_permute_launch()
 {
     const cudaError_t err = cudaGetLastError();
@@ -60,122 +68,6 @@ static int check_permute_launch()
 
     NCNN_LOGE("  *  CUDA Permute forward failed  kernel launch failed  %s", cudaGetErrorString(err));
     return -1;
-}
-
-template<int DIMS, int ORDER>
-__global__ void permute_direct_kernel(const float* __restrict__ bottom,
-                                      float* __restrict__ top,
-                                      int in_w,
-                                      int in_h,
-                                      int in_c,
-                                      size_t in_cstep,
-                                      int out_w,
-                                      int out_h,
-                                      int out_d,
-                                      int out_c,
-                                      size_t out_cstep)
-{
-    const int ow = blockIdx.x * blockDim.x + threadIdx.x;
-    const int oh = blockIdx.y * blockDim.y + threadIdx.y;
-    const int outer = blockIdx.z;
-
-    if (ow >= out_w || oh >= out_h)
-        return;
-
-    int od = 0;
-    int oc = 0;
-    if (DIMS == 4)
-    {
-        od = outer % out_d;
-        oc = outer / out_d;
-    }
-    else if (DIMS == 3)
-    {
-        oc = outer;
-    }
-
-    int coordinate[4] = {0, 0, 0, 0};
-
-    if (DIMS == 2)
-    {
-        constexpr int permutations[2][2] = {
-            {0, 1},
-            {1, 0}
-        };
-        coordinate[permutations[ORDER][0]] = ow;
-        coordinate[permutations[ORDER][1]] = oh;
-    }
-    else if (DIMS == 3)
-    {
-        constexpr int permutations[6][3] = {
-            {0, 1, 2},
-            {1, 0, 2},
-            {0, 2, 1},
-            {2, 0, 1},
-            {1, 2, 0},
-            {2, 1, 0}
-        };
-        coordinate[permutations[ORDER][0]] = ow;
-        coordinate[permutations[ORDER][1]] = oh;
-        coordinate[permutations[ORDER][2]] = oc;
-    }
-    else
-    {
-        constexpr int permutations[24][4] = {
-            {0, 1, 2, 3},
-            {1, 0, 2, 3},
-            {0, 2, 1, 3},
-            {2, 0, 1, 3},
-            {1, 2, 0, 3},
-            {2, 1, 0, 3},
-            {0, 1, 3, 2},
-            {1, 0, 3, 2},
-            {0, 3, 1, 2},
-            {3, 0, 1, 2},
-            {1, 3, 0, 2},
-            {3, 1, 0, 2},
-            {0, 2, 3, 1},
-            {2, 0, 3, 1},
-            {0, 3, 2, 1},
-            {3, 0, 2, 1},
-            {2, 3, 0, 1},
-            {3, 2, 0, 1},
-            {1, 2, 3, 0},
-            {2, 1, 3, 0},
-            {1, 3, 2, 0},
-            {3, 1, 2, 0},
-            {2, 3, 1, 0},
-            {3, 2, 1, 0}
-        };
-        coordinate[permutations[ORDER][0]] = ow;
-        coordinate[permutations[ORDER][1]] = oh;
-        coordinate[permutations[ORDER][2]] = od;
-        coordinate[permutations[ORDER][3]] = oc;
-    }
-
-    size_t input_offset;
-    if (DIMS == 2)
-    {
-        input_offset = (size_t)coordinate[1] * in_w + coordinate[0];
-    }
-    else if (DIMS == 3)
-    {
-        input_offset = coordinate[2] * in_cstep + (size_t)coordinate[1] * in_w + coordinate[0];
-    }
-    else
-    {
-        input_offset = coordinate[3] * in_cstep
-                       + (size_t)coordinate[2] * in_h * in_w
-                       + (size_t)coordinate[1] * in_w
-                       + coordinate[0];
-    }
-
-    const size_t output_offset = oc * out_cstep
-                                 + (size_t)od * out_h * out_w
-                                 + (size_t)oh * out_w
-                                 + ow;
-
-    top[output_offset] = bottom[input_offset];
 }
 
 template<typename T>
@@ -188,44 +80,31 @@ static int launch_permute_transpose(const CudaMat& input, CudaMat& output, int o
     const size_t in_plane = read_channels ? input.w : input.cstep;
     const size_t out_row = write_channels ? output.cstep : output.w;
     const size_t out_plane = write_channels ? output.w : output.cstep;
-    const unsigned planes = read_channels ? input.h : input.c;
-    const unsigned tiles_x = ((unsigned)input.w + 31) / 32;
-    const unsigned tiles_y = ((unsigned)output.w + 31) / 32;
+    unsigned w = input.w;
+    unsigned h = output.w;
+    unsigned planes = read_channels ? input.h : input.c;
+    // A gap-free CWH output makes the whole input spatial plane one row.
+    // Likewise, a gap-free WHC input can flatten its H and C axes for HCW.
+    if (read_channels && !write_channels && output.cstep == (size_t)output.w * output.h)
+    {
+        w *= planes;
+        planes = 1;
+    }
+    else if (!read_channels && write_channels && input.cstep == (size_t)input.w * input.h)
+    {
+        h *= planes;
+        planes = 1;
+    }
+    const unsigned tiles_x = (w + 31) / 32;
+    const unsigned tiles_y = (h + 31) / 32;
     const dim3 threads_per_block(32, 8);
     const dim3 blocks_per_grid = tiles_y > 65535 || planes > 65535
                                     ? dim3(tiles_x * tiles_y * planes)
                                     : dim3(tiles_x, tiles_y, planes);
     permute_transpose_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
         static_cast<const T*>(input.gpu_data), static_cast<T*>(output.gpu_data),
-        input.w, output.w, tiles_x, tiles_y, in_row, out_row, in_plane, out_plane);
+        w, h, tiles_x, tiles_y, in_row, out_row, in_plane, out_plane);
     return check_permute_launch();
-}
-
-__global__ void permute_3d_hcw_kernel(const float* __restrict__ bottom,
-                                      float* __restrict__ top,
-                                      int in_w,
-                                      int in_h,
-                                      int in_c,
-                                      size_t in_cstep,
-                                      size_t out_cstep)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int w_begin = blockIdx.z * 8;
-
-    if (x >= in_h || y >= in_c)
-        return;
-
-    const float* src = bottom + y * in_cstep + (size_t)x * in_w + w_begin;
-    float* dst = top + (size_t)w_begin * out_cstep + y * in_h + x;
-
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-    {
-        const int w = w_begin + i;
-        if (w < in_w)
-            dst[i * out_cstep] = src[i];
-    }
 }
 
 __global__ void permute_3d_chw_kernel(const float* __restrict__ bottom,
@@ -316,73 +195,17 @@ __global__ void permute_3d_chw_vec4_kernel(const float* __restrict__ bottom,
     }
 }
 
-__global__ void permute_4d_hdwc_kernel(const float* __restrict__ bottom,
-                                       float* __restrict__ top,
-                                       int in_w,
-                                       int in_h,
-                                       int in_d,
-                                       int in_c,
-                                       size_t in_cstep,
-                                       size_t out_cstep)
+// Order 2 exchanges rows and channels. Map both axes to the grid so the
+// lanes of a warp can copy aligned vectors without dividing a linear index.
+static __global__ void permute_row_vectors_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst,
+                                                  unsigned w, unsigned c, size_t in_cstep, size_t out_cstep)
 {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-
-    if (x >= in_h || y >= in_d)
+    const unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned channel = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || channel >= c)
         return;
 
-    const int w_tiles = (in_w + 7) / 8;
-    const int c = blockIdx.z / w_tiles;
-    const int w_begin = (blockIdx.z % w_tiles) * 8;
-
-    const float* src = bottom + c * in_cstep + (size_t)y * in_h * in_w + (size_t)x * in_w + w_begin;
-    float* dst = top + c * out_cstep + (size_t)w_begin * in_d * in_h + y * in_h + x;
-
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-    {
-        const int w = w_begin + i;
-        if (w < in_w)
-            dst[i * in_d * in_h] = src[i];
-    }
-}
-
-template<int DIMS, int ORDER>
-static int launch_permute_direct(const CudaMat& input_blob, CudaMat& output_blob, cudaStream_t stream)
-{
-    const dim3 block(32, 8);
-    const dim3 grid((output_blob.w + block.x - 1) / block.x,
-                    (output_blob.h + block.y - 1) / block.y,
-                    output_blob.d * output_blob.c);
-
-    permute_direct_kernel<DIMS, ORDER><<<grid, block, 0, stream>>>(
-        static_cast<const float*>(input_blob.gpu_data),
-        static_cast<float*>(output_blob.gpu_data),
-        input_blob.w,
-        input_blob.h,
-        input_blob.c,
-        input_blob.cstep,
-        output_blob.w,
-        output_blob.h,
-        output_blob.d,
-        output_blob.c,
-        output_blob.cstep);
-
-    return check_permute_launch();
-}
-
-// order 2 exchanges the row and channel axes but preserves contiguous rows.
-static __global__ void permute_row_vectors_kernel(const uint4* src, uint4* dst, int w, int h, int c,
-                                          size_t in_cstep, size_t out_cstep, int count)
-{
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (unsigned)count)
-        return;
-
-    const int row = i / w;
-    const int x = i % w;
-    const int channel = row % c;
-    const int y = row / c;
+    const unsigned y = blockIdx.z;
     dst[y * out_cstep + channel * w + x] = src[channel * in_cstep + y * w + x];
 }
 
@@ -397,14 +220,18 @@ static int permute_contiguous_rows(const CudaMat& input, CudaMat& output, cudaSt
 {
     const int lanes = 16 / (int)input.elemsize;
     const int w = input.w / lanes;
-    const int count = w * input.h * input.c;
-    permute_row_vectors_kernel<<<1 + (count - 1) / 256, 256, 0, stream>>>(static_cast<const uint4*>(input.gpu_data),
-        static_cast<uint4*>(output.gpu_data), w, input.h, input.c, input.cstep / lanes, output.cstep / lanes, count);
+    const dim3 threads_per_block = w <= 16 ? dim3(16, 8) : dim3(32, 4);
+    const dim3 blocks_per_grid((w + threads_per_block.x - 1) / threads_per_block.x,
+                               (input.c + threads_per_block.y - 1) / threads_per_block.y, input.h);
+    permute_row_vectors_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+        static_cast<const uint4*>(input.gpu_data), static_cast<uint4*>(output.gpu_data),
+        w, input.c, input.cstep / lanes, output.cstep / lanes);
     return check_permute_launch();
 }
 
-// Strides are measured in 16-bit words for either storage format.
-static __global__ void permute_words_kernel(const unsigned short* src, unsigned short* dst,
+// Fallback for narrow tensors, unaligned rows and large grid dimensions.
+template<typename T>
+static __global__ void permute_words_kernel(const T* src, T* dst,
                                             int w, int h, int d, int count, size_t cstep,
                                             size_t sx, size_t sy, size_t sz, size_t sc)
 {
@@ -420,35 +247,141 @@ static __global__ void permute_words_kernel(const unsigned short* src, unsigned 
     dst[c * cstep + ((size_t)z * h + y) * w + x] = src[x * sx + y * sy + z * sz + c * sc];
 }
 
-int permute_cuda_16bit(const CudaMat& input, CudaMat& output, const int* axes, CudaCompute& cmd, const Option& opt)
+// A 4D permutation fixes two outer coordinates per block. When width
+// moves, transpose the matrix spanned by the input and output widths.
+// Otherwise copy contiguous rows using the permuted source row stride.
+template<typename T, bool TRANSPOSE>
+static __global__ void permute_matrix_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                              unsigned w, unsigned h, unsigned tiles_x,
+                                              size_t in_row, size_t out_row, size_t in_u, size_t in_v,
+                                              size_t out_u, size_t out_v)
 {
-    cudaStream_t stream = nullptr;
-    const int ret = cmd.get_stream(stream);
-    if (ret != 0)
+    src += blockIdx.y * in_u + blockIdx.z * in_v;
+    dst += blockIdx.y * out_u + blockIdx.z * out_v;
+    const unsigned tx = tiles_x == 1 ? 0 : blockIdx.x % tiles_x;
+    const unsigned ty = tiles_x == 1 ? blockIdx.x : blockIdx.x / tiles_x;
+
+    if constexpr (TRANSPOSE)
     {
-        NCNN_LOGE("  *  CUDA Permute forward failed  get_stream returned %d", ret);
-        return ret;
+        permute_transpose_tile(src, dst, w, h, tx, ty, in_row, out_row);
+    }
+    else
+    {
+        const unsigned x = tx * 32 + threadIdx.x;
+        const unsigned y = ty * 32 + threadIdx.y;
+#pragma unroll
+        for (unsigned i = 0; i < 32; i += 8)
+        {
+            if (x < w && y + i < h)
+                dst[(y + i) * out_row + x] = src[(y + i) * in_row + x];
+        }
+    }
+}
+
+template<typename T>
+static int launch_permute(const CudaMat& input, CudaMat& output, const int* axes, cudaStream_t stream)
+{
+    const T* src = static_cast<const T*>(input.gpu_data);
+    T* dst = static_cast<T*>(output.gpu_data);
+    if (sizeof(T) == 4 && input.dims == 2 && (input.w == 1 || input.h == 1))
+    {
+        const size_t bytes = (size_t)input.w * input.h * sizeof(T);
+        const cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+        if (err != cudaSuccess)
+            NCNN_LOGE("  *  CUDA Permute forward failed  cudaMemcpyAsync failed  %s", cudaGetErrorString(err));
+        return err == cudaSuccess ? 0 : -1;
     }
 
-    if (input.dims == 3 && axes[1] == 2 && axes[0] == 0 && vector_rows_aligned(input, output))
+    if (input.dims == 3 && axes[0] == 0 && axes[1] == 2
+        && input.h <= 65535 && input.c <= 4 * 65535 && vector_rows_aligned(input, output))
         return permute_contiguous_rows(input, output, stream);
 
-    if (input.dims <= 3 && axes[0] != 0 && input.w >= 8 && output.w >= 8)
+    // Retain the register transpose for short FP32 CHW rows.
+    if (sizeof(T) == 4 && input.dims == 3 && axes[0] == 2 && axes[1] == 1)
     {
-        return launch_permute_transpose<unsigned short>(input, output, axes[0], axes[1], stream);
+        if (input.c % 4 == 0 && input.w >= 8 && vector_rows_aligned(input, output)
+            && input.h <= 32 * 65535 && input.w <= 8 * 65535)
+        {
+            const dim3 block(8, 32);
+            const dim3 grid(((input.c / 4) + block.x - 1) / block.x,
+                            (input.h + block.y - 1) / block.y,
+                            (input.w + 7) / 8);
+
+            permute_3d_chw_vec4_kernel<<<grid, block, 0, stream>>>(
+                static_cast<const float*>(input.gpu_data),
+                static_cast<float*>(output.gpu_data),
+                input.w,
+                input.h,
+                input.c,
+                input.cstep,
+                output.cstep);
+
+            return check_permute_launch();
+        }
+
+        if (input.w <= 128 && input.h <= 8 * 65535)
+        {
+            const dim3 block(32, 8);
+            const dim3 grid((input.c + block.x - 1) / block.x,
+                            (input.h + block.y - 1) / block.y,
+                            (input.w + 7) / 8);
+
+            permute_3d_chw_kernel<<<grid, block, 0, stream>>>(
+                static_cast<const float*>(input.gpu_data),
+                static_cast<float*>(output.gpu_data),
+                input.w,
+                input.h,
+                input.c,
+                input.cstep,
+                output.cstep);
+
+            return check_permute_launch();
+        }
     }
 
+    if (input.dims <= 3 && axes[0] != 0 && input.w >= 8 && output.w >= 8)
+        return launch_permute_transpose<T>(input, output, axes[0], axes[1], stream);
+
     const size_t strides[] = {1u, (size_t)input.w, input.dims == 3 ? input.cstep : (size_t)input.w * input.h, input.cstep};
+    if (input.dims == 4)
+    {
+        const int shape[] = {output.w, output.h, output.d, output.c};
+        const size_t out_strides[] = {1u, (size_t)output.w, (size_t)output.w * output.h, output.cstep};
+        const bool transpose = axes[0] != 0;
+        // r is the output axis containing input width, or the row axis if
+        // width stays in place. u and v are the remaining output axes.
+        const int r = axes[3] == 0 ? 3 : axes[2] == 0 ? 2 : 1;
+        const int u = r == 1 ? 2 : 1;
+        const int v = r == 3 ? 2 : 3;
+        if (shape[u] <= 65535 && shape[v] <= 65535)
+        {
+            const unsigned w = input.w;
+            const unsigned h = transpose ? output.w : output.h;
+            const unsigned tiles_x = (w + 31) / 32;
+            const unsigned tiles_y = (h + 31) / 32;
+            const dim3 threads_per_block(32, 8);
+            const dim3 blocks_per_grid(tiles_x * tiles_y, shape[u], shape[v]);
+            if (transpose)
+                permute_matrix_kernel<T, true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    src, dst, w, h, tiles_x, strides[axes[0]], out_strides[r],
+                    strides[axes[u]], strides[axes[v]], out_strides[u], out_strides[v]);
+            else
+                permute_matrix_kernel<T, false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                    src, dst, w, h, tiles_x, strides[axes[1]], out_strides[1],
+                    strides[axes[u]], strides[axes[v]], out_strides[u], out_strides[v]);
+            return check_permute_launch();
+        }
+    }
+
     const size_t sz = input.dims == 4 ? strides[axes[2]] : 0;
     const size_t sc = input.dims >= 3 ? strides[axes[input.dims - 1]] : 0;
     const int count = output.w * output.h * output.d * output.c;
-    permute_words_kernel<<<1 + (count - 1) / 256, 256, 0, stream>>>(static_cast<const unsigned short*>(input.gpu_data),
-        static_cast<unsigned short*>(output.gpu_data), output.w, output.h, output.d, count, output.cstep,
-        strides[axes[0]], strides[axes[1]], sz, sc);
+    permute_words_kernel<<<1 + (count - 1) / 256, 256, 0, stream>>>(
+        src, dst, output.w, output.h, output.d, count, output.cstep, strides[axes[0]], strides[axes[1]], sz, sc);
     return check_permute_launch();
 }
 
-int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, int order_type, CudaCompute& cmd, const Option& opt)
+int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, const int* axes, CudaCompute& cmd, const Option& opt)
 {
     cudaStream_t stream = nullptr;
     const int ret = cmd.get_stream(stream);
@@ -458,149 +391,10 @@ int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, int order_type
         return ret;
     }
 
-    const int dims = input_blob.dims;
+    if (input_blob.elemsize == 2u)
+        return launch_permute<unsigned short>(input_blob, output_blob, axes, stream);
 
-    if (dims == 2)
-    {
-        if (input_blob.w == 1 || input_blob.h == 1)
-        {
-            const size_t bytes = (size_t)input_blob.w * input_blob.h * input_blob.elemsize;
-            const cudaError_t err = cudaMemcpyAsync(output_blob.gpu_data, input_blob.gpu_data, bytes, cudaMemcpyDeviceToDevice, stream);
-            if (err != cudaSuccess)
-                NCNN_LOGE("  *  CUDA Permute forward failed  cudaMemcpyAsync failed  %s", cudaGetErrorString(err));
-            return err == cudaSuccess ? 0 : -1;
-        }
-        return launch_permute_transpose<unsigned>(input_blob, output_blob, 1, 0, stream);
-    }
-
-    if (dims == 3)
-    {
-        if (order_type == 2 && vector_rows_aligned(input_blob, output_blob))
-            return permute_contiguous_rows(input_blob, output_blob, stream);
-
-        if (order_type == 1)
-            return launch_permute_transpose<unsigned>(input_blob, output_blob, 1, 0, stream);
-
-        if (order_type == 3 && input_blob.w >= 16 && input_blob.c >= 16)
-            return launch_permute_transpose<unsigned>(input_blob, output_blob, 2, 0, stream);
-
-        if (order_type == 4)
-        {
-            const dim3 block(32, 8);
-            const dim3 grid((input_blob.h + block.x - 1) / block.x,
-                            (input_blob.c + block.y - 1) / block.y,
-                            (input_blob.w + 7) / 8);
-
-            permute_3d_hcw_kernel<<<grid, block, 0, stream>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
-                input_blob.w,
-                input_blob.h,
-                input_blob.c,
-                input_blob.cstep,
-                output_blob.cstep);
-
-            return check_permute_launch();
-        }
-
-        if (order_type == 5 && input_blob.c % 4 == 0 && input_blob.w >= 8 && input_blob.w % 4 == 0)
-        {
-            const dim3 block(8, 32);
-            const dim3 grid(((input_blob.c / 4) + block.x - 1) / block.x,
-                            (input_blob.h + block.y - 1) / block.y,
-                            (input_blob.w + 7) / 8);
-
-            permute_3d_chw_vec4_kernel<<<grid, block, 0, stream>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
-                input_blob.w,
-                input_blob.h,
-                input_blob.c,
-                input_blob.cstep,
-                output_blob.cstep);
-
-            return check_permute_launch();
-        }
-
-        if (order_type == 5 && input_blob.w <= 128)
-        {
-            const dim3 block(32, 8);
-            const dim3 grid((input_blob.c + block.x - 1) / block.x,
-                            (input_blob.h + block.y - 1) / block.y,
-                            (input_blob.w + 7) / 8);
-
-            permute_3d_chw_kernel<<<grid, block, 0, stream>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
-                input_blob.w,
-                input_blob.h,
-                input_blob.c,
-                input_blob.cstep,
-                output_blob.cstep);
-
-            return check_permute_launch();
-        }
-
-        switch (order_type)
-        {
-        case 2: return launch_permute_direct<3, 2>(input_blob, output_blob, stream);
-        case 3: return launch_permute_direct<3, 3>(input_blob, output_blob, stream);
-        case 5: return launch_permute_direct<3, 5>(input_blob, output_blob, stream);
-        default: return -1;
-        }
-    }
-
-    if (dims == 4)
-    {
-        if (order_type == 4)
-        {
-            const dim3 block(32, 8);
-            const dim3 grid((input_blob.h + block.x - 1) / block.x,
-                            (input_blob.d + block.y - 1) / block.y,
-                            input_blob.c * ((input_blob.w + 7) / 8));
-
-            permute_4d_hdwc_kernel<<<grid, block, 0, stream>>>(
-                static_cast<const float*>(input_blob.gpu_data),
-                static_cast<float*>(output_blob.gpu_data),
-                input_blob.w,
-                input_blob.h,
-                input_blob.d,
-                input_blob.c,
-                input_blob.cstep,
-                output_blob.cstep);
-
-            return check_permute_launch();
-        }
-
-        switch (order_type)
-        {
-        case 1: return launch_permute_direct<4, 1>(input_blob, output_blob, stream);
-        case 2: return launch_permute_direct<4, 2>(input_blob, output_blob, stream);
-        case 3: return launch_permute_direct<4, 3>(input_blob, output_blob, stream);
-        case 5: return launch_permute_direct<4, 5>(input_blob, output_blob, stream);
-        case 6: return launch_permute_direct<4, 6>(input_blob, output_blob, stream);
-        case 7: return launch_permute_direct<4, 7>(input_blob, output_blob, stream);
-        case 8: return launch_permute_direct<4, 8>(input_blob, output_blob, stream);
-        case 9: return launch_permute_direct<4, 9>(input_blob, output_blob, stream);
-        case 10: return launch_permute_direct<4, 10>(input_blob, output_blob, stream);
-        case 11: return launch_permute_direct<4, 11>(input_blob, output_blob, stream);
-        case 12: return launch_permute_direct<4, 12>(input_blob, output_blob, stream);
-        case 13: return launch_permute_direct<4, 13>(input_blob, output_blob, stream);
-        case 14: return launch_permute_direct<4, 14>(input_blob, output_blob, stream);
-        case 15: return launch_permute_direct<4, 15>(input_blob, output_blob, stream);
-        case 16: return launch_permute_direct<4, 16>(input_blob, output_blob, stream);
-        case 17: return launch_permute_direct<4, 17>(input_blob, output_blob, stream);
-        case 18: return launch_permute_direct<4, 18>(input_blob, output_blob, stream);
-        case 19: return launch_permute_direct<4, 19>(input_blob, output_blob, stream);
-        case 20: return launch_permute_direct<4, 20>(input_blob, output_blob, stream);
-        case 21: return launch_permute_direct<4, 21>(input_blob, output_blob, stream);
-        case 22: return launch_permute_direct<4, 22>(input_blob, output_blob, stream);
-        case 23: return launch_permute_direct<4, 23>(input_blob, output_blob, stream);
-        default: return -1;
-        }
-    }
-
-    return -1;
+    return launch_permute<unsigned>(input_blob, output_blob, axes, stream);
 }
 
 } // namespace ncnn
