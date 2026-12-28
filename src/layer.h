@@ -207,7 +207,7 @@ struct overwrite_builtin_layer_registry_entry
     NCNN_EXPORT Layer* create_layer_naive(const char* type);
     NCNN_EXPORT Layer* create_layer_cpu(const char* type);
     #if NCNN_CUDA
-        Layer* create_layer_cuda(const char* type);
+        NCNN_EXPORT Layer* create_layer_cuda(const char* type);
     #endif
     #if NCNN_VULKAN
         NCNN_EXPORT Layer* create_layer_vulkan(const char* type);
@@ -220,7 +220,7 @@ NCNN_EXPORT Layer* create_layer_naive(int index);
 NCNN_EXPORT Layer* create_layer_cpu(int index);
 
 #if NCNN_CUDA
-    Layer* create_layer_cuda(int index);
+    NCNN_EXPORT Layer* create_layer_cuda(int index);
 #endif
 #if NCNN_VULKAN
     NCNN_EXPORT Layer* create_layer_vulkan(int index);

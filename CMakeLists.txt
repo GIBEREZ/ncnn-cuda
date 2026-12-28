@@ -908,42 +908,74 @@ if(ANDROID AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
 endif()
 
 if(NCNN_CUDA)
+    if(CMAKE_VERSION VERSION_LESS 3.18)
+        message(FATAL_ERROR "The CUDA backend requires CMake 3.18 or newer")
+    endif()
+    if(NOT NCNN_STRING)
+        message(FATAL_ERROR "NCNN_CUDA requires NCNN_STRING=ON for the name-based CUDA Extractor interfaces in net.cpp")
+    endif()
+
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-    # ===== 自动查找 CUDA/cuDNN 库（无需硬编码绝对路径）===== #
-    find_library(CUDNN_LIBRARY cudnn
-        HINTS $ENV{CUDA_PATH}/lib/x64
-              $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib/x64)
-    find_library(CUDART_LIBRARY cudart
-        HINTS $ENV{CUDA_PATH}/lib/x64
-              $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib/x64)
-    find_library(CUBLAS_LIBRARY cublas
-        HINTS $ENV{CUDA_PATH}/lib/x64
-              $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib/x64)
-    find_library(CUBLASLT_LIBRARY cublasLt
-        HINTS $ENV{CUDA_PATH}/lib/x64
-              $ENV{CUDA_TOOLKIT_ROOT_DIR}/lib/x64)
+    # Remember an explicit compiler target before enabling CUDA selects a default.
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(_ncnn_archs "${CMAKE_CUDA_ARCHITECTURES}")
+    elseif(DEFINED ENV{CUDAARCHS})
+        set(_ncnn_archs "$ENV{CUDAARCHS}")
+    endif()
+    cmake_policy(SET CMP0104 NEW)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    foreach(_target CUDA::cudart CUDA::cublas CUDA::cublasLt)
+        if(NOT TARGET ${_target})
+            message(FATAL_ERROR "The CUDA backend requires ${_target} from CUDAToolkit")
+        endif()
+    endforeach()
 
-    # ===== 添加你的 main.cpp 可执行文件 =====
-    add_executable(ncnn_cuda main.cpp)
-    # 链接 ncnn 库（CUDA 支持版本）
-    # ncnn_cuda_lib 已包含所有 CUDA kernel 编译产物，直接引用即可
-    target_link_libraries(ncnn_cuda PRIVATE
-            ncnn
-            ncnn_cuda_lib
-            ${CUDNN_LIBRARY}
-            ${CUDART_LIBRARY}
-            ${CUBLAS_LIBRARY}
-            ${CUBLASLT_LIBRARY}
-    )
-    # 包含头文件目录（ncnn 的头文件路径）
-    target_include_directories(ncnn_cuda PRIVATE
-            ${CMAKE_SOURCE_DIR}/src
-    )
+    if(NOT DEFINED _ncnn_archs)
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
+            set(_ncnn_archs "75;80;86;89;90")
+        elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12)
+            set(_ncnn_archs "75;80;86;89")
+        elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.1)
+            set(_ncnn_archs "70;75;80;86")
+        else()
+            set(_ncnn_archs "70;75;80")
+        endif()
+    endif()
+    set(NCNN_CUDA_ARCHITECTURES "${_ncnn_archs}" CACHE STRING "CUDA SM architectures for compilation and device linking")
+    if(CMAKE_VERSION VERSION_LESS 3.24 AND "native" IN_LIST NCNN_CUDA_ARCHITECTURES)
+        message(FATAL_ERROR "CUDA architecture native requires CMake 3.24 or newer. Set NCNN_CUDA_ARCHITECTURES to SM numbers.")
+    endif()
+    # Also propagate the selection to examples and tests that link CUDA objects.
+    set(CMAKE_CUDA_ARCHITECTURES "${NCNN_CUDA_ARCHITECTURES}")
+    message(STATUS "CUDA ${CUDAToolkit_VERSION} architectures: ${NCNN_CUDA_ARCHITECTURES}")
+
+    option(NCNN_CUDNN "Enable cuDNN for the CUDA backend" OFF)
+    if(NCNN_CUDNN AND NOT TARGET CUDNN::cudnn)
+        find_path(CUDNN_INCLUDE_DIR cudnn.h
+            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
+            PATH_SUFFIXES include
+            PATHS ${CUDAToolkit_INCLUDE_DIRS} REQUIRED)
+        find_library(CUDNN_LIBRARY NAMES cudnn
+            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
+            PATH_SUFFIXES lib/x64 lib64 lib
+            PATHS "${CUDAToolkit_LIBRARY_DIR}" REQUIRED)
+        add_library(CUDNN::cudnn UNKNOWN IMPORTED)
+        set_target_properties(CUDNN::cudnn PROPERTIES
+            IMPORTED_LOCATION "${CUDNN_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}")
+        mark_as_advanced(CUDNN_INCLUDE_DIR CUDNN_LIBRARY)
+    endif()
+
+    if(NCNN_BUILD_EXAMPLES)
+        add_executable(ncnn_cuda main.cpp)
+        target_link_libraries(ncnn_cuda PRIVATE ncnn)
+    endif()
 endif()
 
 if(NCNN_VULKAN)

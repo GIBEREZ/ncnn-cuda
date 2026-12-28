@@ -90,8 +90,23 @@ namespace ncnn {
         if (output_blob.empty() || !output_blob.gpu_data)
             return scatteradd_error("output allocation failed", -100);
 
+        // A block can own one whole scatter axis for each of its columns.
+        // Reserve global FP32 storage only when the updates cannot be tiled.
+        const int plane = data.w * data.h * data.d;
+        const int strides[] = {1, data.w, data.w * data.h, plane};
+        int tile_width = 0;
+        if (indices.w == data.w && indices.h == data.h && indices.d == data.d && indices.c == data.c
+            && src.w == data.w && src.h == data.h && src.d == data.d
+            && (data.c == 1 || (data.cstep == plane && output_blob.cstep == plane && indices.cstep == plane && src.cstep == plane)))
+        {
+            if (strides[slot] == 1 && sizes[slot] <= 4096)
+                tile_width = 1;
+            else if (strides[slot] >= 16 && sizes[slot] <= 128)
+                tile_width = 32;
+        }
+
         CudaMat workspace;
-        if (narrow)
+        if (narrow && !tile_width)
         {
             // Release the accumulator after conversion on the command's stream.
             CudaAllocator* pool = opt.workspace_cudaallocator ? opt.workspace_cudaallocator : cmd.blob_allocator();
@@ -102,7 +117,7 @@ namespace ncnn {
                 return scatteradd_error("FP32 workspace allocation failed", -100);
         }
 
-        const int ret = scatteradd_cuda(input_blobs, output_blob, slot, workspace, cmd, opt);
+        const int ret = scatteradd_cuda(input_blobs, output_blob, slot, tile_width, workspace, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA ScatterAdd forward failed  scatteradd_cuda returned %d", ret);

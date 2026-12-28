@@ -176,6 +176,61 @@ ncnn_add_layer(SDPA)
 ncnn_add_layer(RotaryEmbed)
 ncnn_add_layer(SwiGLU)
 
+if(NCNN_CUDA)
+    # Reconfigure on additions and removals in both CUDA source directories.
+    set(_cuda_dir "${CMAKE_CURRENT_SOURCE_DIR}/layer/cuda")
+    file(GLOB _cuda_names LIST_DIRECTORIES FALSE RELATIVE "${_cuda_dir}" CONFIGURE_DEPENDS
+        "${_cuda_dir}/*_cuda.h" "${_cuda_dir}/*_cuda.cpp" "${_cuda_dir}/*_cuda.cu"
+        "${_cuda_dir}/non_standard/*_cuda.h" "${_cuda_dir}/non_standard/*_cuda.cpp" "${_cuda_dir}/non_standard/*_cuda.cu")
+    list(TRANSFORM _cuda_names REPLACE "_cuda\\.(h|cpp|cu)$" "")
+    list(REMOVE_DUPLICATES _cuda_names)
+    list(SORT _cuda_names)
+    set(_non_standard_cuda_layers "")
+    foreach(_cuda_name IN LISTS _cuda_names)
+        if(_cuda_name MATCHES "^non_standard/(.+)$")
+            list(APPEND _non_standard_cuda_layers "${CMAKE_MATCH_1}")
+        elseif(NOT _cuda_name IN_LIST _standard_layer_names)
+            message(WARNING "Unregistered CUDA layer '${_cuda_name}' in layer/cuda. Put non-standard layers in layer/cuda/non_standard.")
+        endif()
+    endforeach()
+
+    # Append CUDA-only layers after all standard IDs, before generating the registries.
+    foreach(_non_standard_cuda_name IN LISTS _non_standard_cuda_layers)
+        set(_base "${_cuda_dir}/non_standard/${_non_standard_cuda_name}_cuda")
+        if(NOT EXISTS "${_base}.h" OR NOT EXISTS "${_base}.cpp")
+            message(FATAL_ERROR "Non-standard CUDA layer '${_non_standard_cuda_name}' requires both ${_base}.h and ${_base}.cpp")
+        endif()
+
+        # The model type preserves the C++ class spelling, e.g. MyOp_cuda -> MyOp.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_base}.h")
+        file(READ "${_base}.h" _header)
+        if(NOT _header MATCHES "(^|[\r\n])[ \t]*class[ \t]+(NCNN_EXPORT[ \t]+)?([A-Za-z][A-Za-z0-9_]*)_cuda[ \t\r\n]*(final[ \t\r\n]*)?:")
+            message(FATAL_ERROR "Expected a class such as MyOp_cuda : public Layer in ${_base}.h")
+        endif()
+        set(_class "${CMAKE_MATCH_3}")
+        string(TOLOWER "${_class}" _stem)
+        if(NOT _stem STREQUAL _non_standard_cuda_name)
+            message(FATAL_ERROR "Class ${_class}_cuda in ${_base}.h requires the filename ${_stem}_cuda.h")
+        endif()
+        if(_stem IN_LIST _standard_layer_names OR _stem STREQUAL "custombit" OR _stem STREQUAL "layertype")
+            message(FATAL_ERROR "Conflicting non-standard CUDA layer name '${_class}'")
+        endif()
+        if(__LAYER_TYPE_ENUM_INDEX GREATER_EQUAL 256)
+            message(FATAL_ERROR "No layer ID available below LayerType::CustomBit for '${_class}'")
+        endif()
+
+        # Shadow any cached CPU switch while the shared macro emits the empty CPU and Vulkan slots.
+        set(WITH_LAYER_${_stem} OFF)
+        ncnn_add_layer(${_class} OFF)
+        unset(WITH_LAYER_${_stem})
+    endforeach()
+
+    # Rebuild the factory even when the last non-standard layer is removed.
+    set_property(SOURCE layer.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_BINARY_DIR}/layer_declaration.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/layer_registry.h")
+endif()
+
 if(NCNN_VULKAN)
     ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/convert_ycbcr.comp)
     ncnn_add_shader(${CMAKE_CURRENT_SOURCE_DIR}/layer/vulkan/shader/vulkan_activation.comp)
@@ -288,179 +343,43 @@ if(NCNN_THREADS)
 endif()
 
 if(NCNN_CUDA)
-    message(STATUS "=== Enabling CUDA support ===")
-
-    if (${CMAKE_VERSION} VERSION_LESS "3.18")
-
-        message(WARNING "Using old FindCUDA mode (CMake < 3.18). Consider upgrading for CUDAToolkit targets.")
-        find_package(CUDA REQUIRED)
-
-        if(NOT CUDA_FOUND)
-            message(FATAL_ERROR "CUDA not found. Please install CUDA and set CUDA_PATH environment variable.")
-            target_compile_definitions(ncnn PUBLIC NCNN_CUDA=0)
-        else ()
-            message(STATUS "Found CUDA ${CUDA_VERSION}")
-            include_directories(${CUDA_INCLUDE_DIRS})
-            target_link_libraries(ncnn PUBLIC ${CUDA_LIBRARIES})
-            target_compile_definitions(ncnn PUBLIC NCNN_CUDA=1)
-
-            if (NCNN_CUDNN)
-                set(CUDNN_HEADER_FOUND FALSE)
-                foreach(dir ${CUDA_INCLUDE_DIRS})
-                    if(EXISTS "${dir}/cudnn.h")
-                        set(CUDNN_HEADER_FOUND TRUE)
-                        break()
-                    endif()
-                endforeach()
-
-                set(CUDNN_LIB_FOUND FALSE)
-                foreach(dir ${CUDA_LIBRARY_DIRS})
-                    if(EXISTS "${dir}/cudnn.lib" OR EXISTS "${dir}/libcudnn.so" OR EXISTS "${dir}/libcudnn.dylib")
-                        set(CUDNN_LIB_FOUND TRUE)
-                        break()
-                    endif()
-                endforeach()
-
-                message(STATUS "CUDNN_HEADER: ${CUDNN_HEADER_FOUND}")
-                message(STATUS "CUDNN_LIB_FOUND: ${CUDNN_LIB_FOUND}")
-
-                if(NOT CUDNN_HEADER_FOUND OR NOT CUDNN_LIB_FOUND)
-                    message(FATAL_ERROR "cuDNN not found in CUDA include/lib directories. Please install cuDNN or set NCNN_CUDNN_PATH.")
-                    target_compile_definitions(ncnn PUBLIC NCNN_NCNN_CUDNN=0)
-                else()
-                    message(STATUS "cuDNN acceleration library retrieved.")
-                    target_link_libraries(ncnn PUBLIC cudnn)
-                    target_compile_definitions(ncnn PUBLIC NCNN_NCNN_CUDNN=1)
-                endif()
-            endif()
-        endif()
-    else()
-        enable_language(CUDA)
-        find_package(CUDAToolkit REQUIRED)
-
-        if(NOT CUDAToolkit_FOUND)
-            message(FATAL_ERROR "CUDAToolkit not found. Please install CUDA and set CUDA_PATH environment variable.")
-            target_compile_definitions(ncnn PUBLIC NCNN_CUDA=0)
-        else ()
-            message(STATUS "Found CUDA ${CUDAToolkit_VERSION}")
-            message(STATUS "CUDAToolkit_INCLUDE_DIRS: ${CUDAToolkit_INCLUDE_DIRS}")
-
-            message(STATUS "CMAKE_CUDA_COMPILER: ${CMAKE_CUDA_COMPILER}")
-            message(STATUS "CMAKE_CUDA_HOST_COMPILER: ${CMAKE_CUDA_HOST_COMPILER}")
-
-            target_link_libraries(ncnn PUBLIC CUDA::cudart CUDA::cublas)
-            target_compile_definitions(ncnn PUBLIC NCNN_CUDA=1)
-
-            set_property(TARGET ncnn PROPERTY CUDA_ARCHITECTURES native)
-            set_target_properties(ncnn PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-
-            if (NCNN_CUDNN)
-                set(CUDNN_HEADER_FOUND FALSE)
-                set(CUDNN_LIB_FOUND FALSE)
-                foreach(dir ${CUDAToolkit_INCLUDE_DIRS})
-                    if(EXISTS "${dir}/cudnn.h")
-                        set(CUDNN_HEADER_FOUND TRUE)
-                        break()
-                    endif()
-                endforeach()
-
-                find_library(CUDNN_LIBRARY cudnn
-                        PATHS ${CUDAToolkit_LIBRARY_DIR}
-                        DOC "cuDNN library"
-                )
-
-                if(CUDNN_LIBRARY)
-                    set(CUDNN_LIB_FOUND TRUE)
-                endif()
-
-                if(NOT CUDNN_HEADER_FOUND OR NOT CUDNN_LIB_FOUND)
-                    message(WARNING "cuDNN not found. Disabling cuDNN support.")
-                    target_compile_definitions(ncnn PUBLIC NCNN_NCNN_CUDNN=0)
-                else()
-                    message(STATUS "Found cuDNN: ${CUDNN_LIBRARY}")
-                    target_link_libraries(ncnn PUBLIC ${CUDNN_LIBRARY})
-                    target_compile_definitions(ncnn PUBLIC NCNN_NCNN_CUDNN=1)
-                endif()
-            endif()
-
-            include(CheckLanguage)
-            check_language(CUDA)
-            if(CMAKE_CUDA_COMPILER)
-                include(CheckCXXSourceCompiles)
-                set(CMAKE_REQUIRED_FLAGS ${CMAKE_CUDA_FLAGS})
-                set(CMAKE_REQUIRED_LIBRARIES CUDA::cudart)
-
-                check_cxx_source_compiles("
-                    #include <cuda_runtime.h>
-                    int main() {
-                        int deviceCount = 0;
-                        return cudaGetDeviceCount(&deviceCount);
-                    }" CUDA_COMPILES)
-
-                if(CUDA_COMPILES)
-                    message(STATUS "CUDA runtime successfully compiled and linked.")
-                else()
-                    message(FATAL_ERROR "CUDA headers found, but failed to compile/link test program.")
-                endif()
-            else()
-                message(FATAL_ERROR "No CUDA compiler detected (nvcc not found).")
-            endif()
-        endif()
+    list(APPEND ncnn_SRCS_CUDA command.cu layer/cuda/system.cu)
+    add_library(ncnn_cuda_lib STATIC ${ncnn_SRCS_CUDA})
+    target_compile_definitions(ncnn_cuda_lib PRIVATE NCNN_CUDA=1)
+    target_include_directories(ncnn_cuda_lib PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/layer"
+        ${CUDAToolkit_INCLUDE_DIRS})
+    if(MSVC)
+        target_compile_options(ncnn_cuda_lib PRIVATE -Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor)
+    endif()
+    if(NCNN_SHARED_LIB)
+        target_compile_definitions(ncnn_cuda_lib PRIVATE ncnn_EXPORTS)
+    endif()
+    if(NCNN_SHARED_LIB OR NOT NCNN_DISABLE_PIC)
+        set_target_properties(ncnn_cuda_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
     endif()
 
-    if(CUDA_FOUND OR CUDAToolkit_FOUND)
-        add_compile_definitions(NCNN_CUDA=1)
-        list(APPEND ncnn_SRCS_CUDA "command.cu")
-        list(APPEND ncnn_SRCS_CUDA "layer/cuda/system.cu")
-        add_library(ncnn_cuda_lib STATIC ${ncnn_SRCS_CUDA})
-        target_compile_options(ncnn_cuda_lib PRIVATE
-            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor>
-            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8 /Zc:preprocessor>
-        )
+    # Device code is linked into ncnn. Both steps must target the same SMs.
+    set_target_properties(ncnn ncnn_cuda_lib PROPERTIES
+        CUDA_ARCHITECTURES "${NCNN_CUDA_ARCHITECTURES}"
+        CUDA_SEPARABLE_COMPILATION ON
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON)
+    set_target_properties(ncnn_cuda_lib PROPERTIES LINKER_LANGUAGE CXX)
+    # The bundled glslang sets CMAKE_CXX_STANDARD to 11 before entering src.
+    set_target_properties(ncnn PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    target_compile_definitions(ncnn PUBLIC NCNN_CUDA=1)
 
-        # Set default SM architectures based on CUDA major version
-        # CUDA 11.x supports up to SM 86
-        # CUDA 12.x supports SM 89 (Ada), 90 (Hopper)
-        # CUDA 13.x supports SM 100 (Blackwell)
-        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
-            # CUDA 13.x (Ada + Hopper + Lovelace + Ampere)
-            set(NCNN_CUDA_ARCH_DEFAULT "75;80;86;89;90")
-        elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.0)
-            # CUDA 12.x
-            set(NCNN_CUDA_ARCH_DEFAULT "75;80;86;89")
-        elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.0)
-            # CUDA 11.x
-            set(NCNN_CUDA_ARCH_DEFAULT "70;75;80;86")
-        else()
-            # Fallback for unknown/older CUDA: use native (compile for build machine's GPU)
-            set(NCNN_CUDA_ARCH_DEFAULT "native")
-            message(WARNING "Unknown CUDA version ${NCNN_CUDA_VERSION}, using CUDA_ARCHITECTURES=native")
-        endif()
-
-        set(NCNN_CUDA_ARCHITECTURES "${NCNN_CUDA_ARCH_DEFAULT}" CACHE STRING "CUDA SM architectures" FORCE)
-
-        set_target_properties(ncnn_cuda_lib PROPERTIES
-            CUDA_SEPARABLE_COMPILATION ON
-            LINKER_LANGUAGE CXX
-            CUDA_ARCHITECTURES "${NCNN_CUDA_ARCHITECTURES}"
-        )
-        target_include_directories(ncnn_cuda_lib
-                PUBLIC
-                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-                $<INSTALL_INTERFACE:include/ncnn>
-                $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
-                PRIVATE
-                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/layer>
-        )
-        set_target_properties(${PROJECT_NAME} PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-        if (DEFINED CUDAToolkit_INCLUDE_DIRS)
-            target_include_directories(ncnn PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
-        elseif (DEFINED CUDA_INCLUDE_DIRS)
-            target_include_directories(ncnn PUBLIC ${CUDA_INCLUDE_DIRS})
-        endif()
-
-        target_link_libraries(ncnn PUBLIC "ncnn_cuda_lib")
-    endif ()
+    target_link_libraries(ncnn PUBLIC ncnn_cuda_lib CUDA::cudart CUDA::cublas CUDA::cublasLt)
+    if(NCNN_CUDNN)
+        target_link_libraries(ncnn PUBLIC CUDNN::cudnn)
+        target_link_libraries(ncnn_cuda_lib PRIVATE CUDNN::cudnn)
+    endif()
 endif()
 
 
@@ -976,11 +895,18 @@ endif()
 add_dependencies(ncnn ncnn-generate-spirv)
 
 if(NCNN_INSTALL_SDK)
-    if (NCNN_CUDA)
-        install(TARGETS ncnn_cuda_lib EXPORT ncnn_cuda_lib_targets ARCHIVE DESTINATION lib)
-    endif()
-
     include(GNUInstallDirs)
+
+    if(NCNN_CUDA)
+        # Keep both libraries in the same export so ncnn's link interface resolves.
+        install(TARGETS ncnn_cuda_lib EXPORT ncnn ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+        if(NOT CMAKE_INSTALL_INCLUDEDIR STREQUAL "include")
+            get_target_property(_ncnn_includes ncnn INTERFACE_INCLUDE_DIRECTORIES)
+            string(REPLACE "$<INSTALL_INTERFACE:include/ncnn>" "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ncnn>"
+                _ncnn_includes "${_ncnn_includes}")
+            set_property(TARGET ncnn PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${_ncnn_includes}")
+        endif()
+    endif()
 
     include(CMakePackageConfigHelpers)
     write_basic_package_version_file(
@@ -1037,13 +963,15 @@ if(NCNN_INSTALL_SDK)
     configure_file(ncnn.pc.in ${CMAKE_CURRENT_BINARY_DIR}/ncnn.pc @ONLY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/ncnn.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
 
-    if (NCNN_CUDA)
-        install(FILES
-                DESTINATION include/ncnn
-        )
-        install(EXPORT ncnn_cuda_lib_targets
-                DESTINATION lib/cmake/ncnn)
-    endif ()
+    if(NCNN_CUDA)
+        if(NOT NCNN_SHARED_LIB)
+            set(_ncnn_cuda_libs "-lncnn_cuda_lib -lcublas -lcublasLt -lcudart")
+            if(NCNN_CUDNN)
+                string(APPEND _ncnn_cuda_libs " -lcudnn")
+            endif()
+            file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/ncnn.pc" "Libs.private: ${_ncnn_cuda_libs}\n")
+        endif()
+    endif()
 endif()
 
 # add ncnn and generate-spirv to a virtual project group

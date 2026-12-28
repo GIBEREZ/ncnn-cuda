@@ -10,7 +10,7 @@
 
 namespace ncnn {
 
-    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, CudaMat& workspace, CudaCompute& cmd, const Option& opt);
+    int scatteradd_cuda(const std::vector<CudaMat>& input_blobs, CudaMat& output_blob, int slot, int tile_width, CudaMat& workspace, CudaCompute& cmd, const Option& opt);
 
     // [data, int32 indices, src] -> data with src added at indices along axis.
     // ParamDict 0 counts axes from the outside, with -1 denoting width.

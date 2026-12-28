@@ -82,6 +82,14 @@ endmacro()
 macro(ncnn_add_layer class)
     string(TOLOWER ${class} name)
 
+    if(NCNN_CUDA)
+        if(name STREQUAL _non_standard_cuda_name)
+            # Honor the local OFF override without creating or changing a CPU layer option.
+            cmake_policy(PUSH)
+            cmake_policy(SET CMP0077 NEW)
+        endif()
+    endif()
+
     # WITH_LAYER_xxx option
     if(${ARGC} EQUAL 2)
         option(WITH_LAYER_${name} "build with layer ${name}" ${ARGV1})
@@ -127,37 +135,44 @@ macro(ncnn_add_layer class)
     endif()
 
     if(NCNN_CUDA)
-        enable_language(CUDA)
-        # 拼出文件路径
-        set(cuda_header "${CMAKE_CURRENT_SOURCE_DIR}/layer/cuda/${name}_cuda.h")
-        set(cuda_source "${CMAKE_CURRENT_SOURCE_DIR}/layer/cuda/${name}_cuda.cpp")
-        set(cuda_cu     "${CMAKE_CURRENT_SOURCE_DIR}/layer/cuda/${name}_cuda.cu")
-
-        # 检查头文件和cu文件是否存在
-        if(EXISTS "${cuda_header}" AND EXISTS "${cuda_cu}")
-            # 添加声明
-            string(APPEND layer_declaration "#include \"layer/cuda/${name}_cuda.h\"\n")
-            string(APPEND layer_declaration "namespace ncnn { DEFINE_LAYER_CREATOR(${class}_cuda) }\n")
-
-            # 分组显示在IDE
-            source_group("sources\\layers\\cuda" FILES "${cuda_cu}")
-
-            # 添加 cpp 文件
-            list(APPEND ncnn_SRCS "${cuda_source}")
-            set(WITH_LAYER_${name}_cuda 1)
-
-            # 添加cu文件并设置为CUDA语言
-            message(STATUS "Detected CUDA layer for '${name}', registering ${name}_cuda.cu/.h")
-            list(APPEND ncnn_SRCS_CUDA "${cuda_cu}")
-            set(WITH_LAYER_${name}_cuda 1)
-
-            # 设置CUDA语言属性
-            set_source_files_properties("${cuda_cu}" PROPERTIES LANGUAGE CUDA)
+        if(name STREQUAL _non_standard_cuda_name)
+            cmake_policy(POP)
+            set(cuda_dir "layer/cuda/non_standard")
+            set(cuda_group "sources\\layers\\cuda\\non_standard")
+            set(_cuda_enabled ON)
+            set(_cuda_prefix "Non strandard ")
         else()
-            # 如果只有头文件和.cpp文件，但没有.cu文件，给出警告
-            if(EXISTS "${cuda_header}" AND NOT EXISTS "${cuda_cu}")
-                message(WARNING "Found ${name}_cuda.h but no ${name}_cuda.cu - CUDA layer may not work properly")
+            list(APPEND _standard_layer_names "${name}")
+            set(cuda_dir "layer/cuda")
+            set(cuda_group "sources\\layers\\cuda")
+            set(_cuda_enabled "${WITH_LAYER_${name}}")
+            set(_cuda_prefix "")
+        endif()
+        set(cuda_header "${CMAKE_CURRENT_SOURCE_DIR}/${cuda_dir}/${name}_cuda.h")
+        set(cuda_source "${CMAKE_CURRENT_SOURCE_DIR}/${cuda_dir}/${name}_cuda.cpp")
+        set(cuda_cu     "${CMAKE_CURRENT_SOURCE_DIR}/${cuda_dir}/${name}_cuda.cu")
+
+        set(WITH_LAYER_${name}_cuda 0)
+        if(_cuda_enabled AND (EXISTS "${cuda_header}" OR EXISTS "${cuda_source}" OR EXISTS "${cuda_cu}"))
+            if(NOT EXISTS "${cuda_header}" OR NOT EXISTS "${cuda_source}")
+                message(FATAL_ERROR "CUDA layer '${name}' requires both ${cuda_header} and ${cuda_source}")
             endif()
+            string(APPEND layer_declaration "#include \"${cuda_dir}/${name}_cuda.h\"\n")
+            string(APPEND layer_declaration "namespace ncnn { DEFINE_LAYER_CREATOR(${class}_cuda) }\n")
+            list(APPEND ncnn_SRCS "${cuda_source}" "${cuda_header}")
+            source_group("${cuda_group}" FILES "${cuda_source}" "${cuda_header}")
+            set(WITH_LAYER_${name}_cuda 1)
+
+            if(EXISTS "${cuda_cu}")
+                source_group("${cuda_group}" FILES "${cuda_cu}")
+                list(APPEND ncnn_SRCS_CUDA "${cuda_cu}")
+                set_source_files_properties("${cuda_cu}" PROPERTIES LANGUAGE CUDA)
+                set(_ext cu)
+            else()
+                set(_ext cpp)
+            endif()
+
+            message(STATUS "${_cuda_prefix}Detected CUDA layer for '${name}', registering ${name}_cuda.${_ext}/.h")
         endif()
         if(WITH_LAYER_${name}_cuda)
             set(layer_registry_cuda "${layer_registry_cuda}#if NCNN_STRING\n{\"${class}\", ${class}_cuda_layer_creator},\n#else\n{${class}_cuda_layer_creator},\n#endif\n")
