@@ -80,17 +80,17 @@ The table shows mean inference latency for the five YOLO26 object detectors at 6
 
 | Model | CPU (ms) | Vulkan (ms) | CUDA (ms) |
 | --- | ---: | ---: | ---: |
-| YOLO26n | 30.676 | 5.410 | 2.369 |
-| YOLO26s | 74.870 | 6.307 | 3.556 |
-| YOLO26m | 185.473 | 18.048 | 6.225 |
-| YOLO26l | 231.924 | 21.334 | 8.010 |
-| YOLO26x | 449.011 | 30.242 | 13.698 |
+| YOLO26n | 30.305 | 5.007 | 2.366 |
+| YOLO26s | 84.995 | 6.310 | 5.251 |
+| YOLO26m | 213.376 | 17.642 | 6.033 |
+| YOLO26l | 272.516 | 27.855 | 7.812 |
+| YOLO26x | 450.575 | 38.191 | 12.721 |
 
-We tested a Windows x64 Release build based on [`1b495c8b`](https://github.com/GIBEREZ/ncnn-cuda/commit/1b495c8b088a85cdc972345ba1acdcac559a8005) with local changes to reuse CUDA pinned host memory and read results directly into the output `Mat`. The CPU used six threads on an AMD Ryzen 5 7500F. Both GPU backends ran on the same NVIDIA GeForce RTX 4080 SUPER.
+We tested a Windows x64 Release build with the pinned host memory changes in [`a6781e75`](https://github.com/GIBEREZ/ncnn-cuda/commit/a6781e75e4b5a0af0f7c8a0a70c4460748659ce5). The CPU used six threads on an AMD Ryzen 5 7500F. Both GPU backends ran on the same NVIDIA GeForce RTX 4080 SUPER.
 
 Each backend ran one warm-up followed by 20 timed runs per model. GPU timings include input upload and output readback. All timings exclude preprocessing and postprocessing.
 
-Vulkan latency varied across runs for YOLO26m, YOLO26l and YOLO26x. Their median latencies were 20.869, 13.876 and 21.613 ms, respectively. The means above include all 20 samples.
+The means include all 20 samples. Latency spikes affected several results. Median Vulkan latency was 10.428 ms for YOLO26m, 14.491 ms for YOLO26l and 21.670 ms for YOLO26x. Median CUDA latency for YOLO26s was 3.991 ms.
 
 The earlier [35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md) covers all seven tasks and used [`ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04).
 
