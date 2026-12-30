@@ -2359,13 +2359,6 @@ int Convolution_cuda::convolution_cuda(
     const bool use_im2col3x3 = is_3x3 && stride_w == stride_h && (stride_w == 1 || stride_w == 2) && inch <= 65535;
     const float param0 = activation_params.w > 0 ? activation_params[0] : 0.f;
     const float param1 = activation_params.w > 1 ? activation_params[1] : 0.f;
-    if (use_stride2(input_blob, output_blob, kernel_w, kernel_h, stride_w, stride_h, dilation_w, dilation_h))
-    {
-        if (kernel_w == 7)
-            return convolution_stride2<7, float>(stream, input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
-        return convolution_stride2<3, float>(stream, input_blob, weight_blob, bias_blob, output_blob, effective_pad_left, effective_pad_top, pad_value, activation_type, param0, param1, false);
-    }
-
     if (input_blob.dims == 3 && use_im2col3x3 && stride_w == 2 && inch == 3 && M % 4 == 0 && M <= 32)
     {
         convolution_rgb3x3s2_kernel<<<dim3((outw + 31) / 32, (outh + 3) / 4, M / 4), dim3(32, 4), 0, stream>>>(
@@ -2381,22 +2374,6 @@ int Convolution_cuda::convolution_cuda(
     }
 
     const bool im2col_bias = use_im2col3x3 && bias_term && activation_type == 0 && batch == 1;
-
-    // Fuse the epilogue on short, dense projections. Whole K tiles align
-    // every filter row for float4 loads. Keep the small and strided paths below.
-    if (input_blob.dims == 3 && input_blob.refcount && is_1x1s1d1 && no_padding && K % 16 == 0 && K <= 128 &&
-        M >= 32 && M <= 512 && (int64_t)M * N >= 64 * 1024 &&
-        (in_cstep | out_cstep) % 4 == 0 &&
-        (reinterpret_cast<size_t>(input_blob.gpu_data) | reinterpret_cast<size_t>(output_blob.gpu_data)) % alignof(float4) == 0)
-    {
-        const dim3 threads_per_block(16, 8);
-        const dim3 blocks_per_grid((N - 1) / 64 + 1, (M - 1) / 32 + 1);
-        convolution_pointwise_tiled_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
-            static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
-            bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
-            N, inch, M, in_cstep, out_cstep, activation_type, param0, param1);
-        return convolution_check_launch();
-    }
 
     // Small pointwise convolutions can finish the projection and activation in one launch.
     if (input_blob.dims == 3 && kernel_w == 1 && kernel_h == 1 && no_padding && M <= 512 && K <= 512 && (int64_t)M * N * K <= 32 * 1024 * 1024)
