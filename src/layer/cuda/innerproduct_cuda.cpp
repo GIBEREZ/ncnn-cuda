@@ -33,8 +33,6 @@ namespace ncnn {
 #if NCNN_INT8
         int8_scale_term = params.int8_scale_term;
         support_int8_storage = params.support_int8_storage;
-        support_fp16_storage = !int8_scale_term;
-        support_bf16_storage = !int8_scale_term;
 #endif
         activation_type = params.activation_type;
         activation_params = params.activation_params;
@@ -223,7 +221,7 @@ namespace ncnn {
         bool valid_type = weight_blob.elemsize == weight_size && (input_blob.elemsize == 4u || narrow);
 #if NCNN_INT8
         const bool int8 = opt.use_int8_inference && weight_blob.elemsize == 1u && !descale_blob.empty();
-        valid_type = valid_type || (int8 && (input_blob.elemsize == 4u || input_blob.elemsize == 1u));
+        valid_type = valid_type || (int8 && (input_blob.elemsize == 4u || input_blob.elemsize == 1u || narrow));
 #endif
         if (!valid_type || (bias_term && bias_blob.elemsize != 4u))
         {
@@ -244,7 +242,8 @@ namespace ncnn {
             return -1;
         }
         const int rows = matrix ? input_blob.h : 1;
-        const size_t output_elemsize = narrow ? 2u : 4u;
+        // Quantized projections dequantize into FP32 for every activation storage type.
+        const size_t output_elemsize = weight_blob.elemsize == 1u ? 4u : input_blob.elemsize;
         if (output_blob.empty() || output_blob.dims != (matrix ? 2 : 1) || output_blob.w != num_output
             || output_blob.h != rows || output_blob.elemsize != output_elemsize || output_blob.allocator != opt.blob_cudaallocator)
         {

@@ -955,7 +955,7 @@ if(NCNN_CUDA)
     set(CMAKE_CUDA_ARCHITECTURES "${NCNN_CUDA_ARCHITECTURES}")
     message(STATUS "CUDA ${CUDAToolkit_VERSION} architectures: ${NCNN_CUDA_ARCHITECTURES}")
 
-    option(NCNN_CUDNN "Enable cuDNN for the CUDA backend" OFF)
+    option(NCNN_CUDNN "Enable cuDNN for the CUDA backend" ON)
     if(NCNN_CUDNN AND NOT TARGET CUDNN::cudnn)
         find_path(CUDNN_INCLUDE_DIR cudnn.h
             HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH

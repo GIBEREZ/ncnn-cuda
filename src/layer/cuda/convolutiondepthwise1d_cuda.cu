@@ -181,6 +181,45 @@ static __global__ void convolutiondepthwise1d_columns_kernel(
     reinterpret_cast<ConvolutionDepthWise1DVector<T, count>*>(output)[offset / 4] = result;
 }
 
+// Short grouped filters expose too few independent output warps when the
+// channel reduction is long. Four groups of eight lanes share each window.
+template<int K, typename T, typename W>
+static __global__ void convolutiondepthwise1d_split_kernel(
+    const T* input, T* output, const W* weight, const W* bias, size_t weight_channel_stride,
+    int inw, int outw, int inch_g, int outch_g, int pad_left, float pad_value,
+    int activation_type, float act_param0, float act_param1)
+{
+    const int x = blockIdx.x * 32 + (threadIdx.x / 32) * 8 + threadIdx.x % 8;
+    const int split = threadIdx.x / 8 % 4;
+    const int oc = blockIdx.y;
+    const T* src = input + (size_t)(oc / outch_g) * inch_g * inw;
+    const W* filter = weight + (size_t)oc * weight_channel_stride;
+    float sum = 0.f;
+    if (x < outw)
+    {
+#pragma unroll 2
+        for (int q = split; q < inch_g; q += 4)
+        {
+#pragma unroll
+            for (int k = 0; k < K; k++)
+            {
+                const float v = convolutiondepthwise1d_load_guarded(src + (size_t)q * inw, x - pad_left + k, inw, pad_value);
+                sum += v * filter[(size_t)q * K + k];
+            }
+        }
+    }
+
+    // All lanes participate, including those beyond the last partial row.
+    sum += __shfl_down_sync(0xffffffffu, sum, 16);
+    sum += __shfl_down_sync(0xffffffffu, sum, 8);
+    if (split == 0 && x < outw)
+    {
+        if (bias)
+            sum += bias[oc];
+        output[(size_t)oc * outw + x] = convolutiondepthwise1d_activation(sum, activation_type, act_param0, act_param1);
+    }
+}
+
 // Sharing each sampled value across a pair of output channels cuts input
 // traffic for large groups. Short rows keep one channel per block for occupancy.
 template<int Kernel, int Channels, typename T, typename W>
@@ -420,6 +459,16 @@ static int launch_convolutiondepthwise1d(
         kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
                                                        inw, outw, kernel_w, stride_w, dilation_w, effective_pad_left,
                                                        pad_value, bias_term, activation_type, act_param0, act_param1);
+    }
+    else if (stride_w == 1 && dilation_w == 1 && (kernel_w == 3 || kernel_w == 5)
+             && inch_g >= 16 && outw >= 8 && (size_t)outw * num_output < 16384)
+    {
+        const dim3 blocks_per_grid((outw - 1) / 32 + 1, num_output);
+        auto kernel = kernel_w == 3 ? convolutiondepthwise1d_split_kernel<3, T, W>
+                                    : convolutiondepthwise1d_split_kernel<5, T, W>;
+        kernel<<<blocks_per_grid, 128, 0, stream>>>(input_ptr, output_ptr, weight_ptr, bias_ptr, weight_channel_stride,
+                                                    inw, outw, inch_g, num_output / group, effective_pad_left, pad_value,
+                                                    activation_type, act_param0, act_param1);
     }
     else if (stride_w == 1 && dilation_w == 1 && (kernel_w == 1 || kernel_w == 3 || kernel_w == 5))
     {

@@ -5,8 +5,6 @@
 
 #if NCNN_CUDA
 
-#include "layer_type.h"
-
 #include <limits.h>
 
 namespace ncnn {
@@ -20,74 +18,164 @@ namespace ncnn {
 
     int MultiHeadAttention_cuda::load_param(const ParamDict& pd)
     {
-        const int ret = MultiHeadAttention::load_param(pd);
         support_cuda = false;
         support_fp16_storage = false;
         support_bf16_storage = false;
-        if (ret || quantize_term)
-            return ret;
-        if (num_heads <= 0 || embed_dim <= 0 || embed_dim % num_heads || weight_data_size <= 0
-            || weight_data_size % embed_dim || kdim <= 0 || vdim <= 0 || kdim > INT_MAX / embed_dim || vdim > INT_MAX / embed_dim)
+        support_int8_storage = false;
+        model = MultiHeadAttentionCudaWeights();
+        const int heads = pd.get(1, 1);
+        const int embed = pd.get(0, 0);
+        if (heads <= 0 || embed <= 0 || embed % heads)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid head count or embedding dimension");
             return -1;
+        }
 
-        // The query projection already applies the model's scale. Pass complete
-        // K/V tensors so cross-attention can reuse the cache without appending.
-        attention.reset(create_layer_cuda(LayerType::SDPA));
-        ParamDict params;
-        params.set(5, attn_mask);
-        params.set(6, 1.f);
-        if (!attention)
+        const int ret = MultiHeadAttention::load_param(pd);
+        if (ret)
+            return ret;
+        if (weight_data_size <= 0 || weight_data_size % embed_dim || kdim <= 0 || vdim <= 0
+            || kdim > INT_MAX / embed_dim || vdim > INT_MAX / embed_dim)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid projection dimensions");
             return -1;
-        attention->cudadev = cudadev;
-        if (attention->load_param(params) || !attention->support_cuda)
-            return -1;
+        }
+        if (weight_block_quantize)
+        {
+            if (get_weight_block_quantize_params(model.bits, model.block_size, model.has_input_scales) != 0)
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid block format %d", quantize_term);
+                return -1;
+            }
+        }
+        else if (quantize_term)
+            model.bits = 8;
 
         support_cuda = true;
-        support_fp16_storage = true;
-        support_bf16_storage = true;
+        support_fp16_storage = !quantize_term;
+        support_bf16_storage = !quantize_term;
+        // The packed 4/6-bit formats also store their weight rows in byte buffers.
+        support_int8_storage = quantize_term != 0;
         return 0;
+    }
+
+    static bool valid_tensor(const Mat& m, int count, size_t bytes)
+    {
+        return !m.empty() && m.elempack == 1 && m.elemsize == bytes && m.c == 1 && m.d == 1
+               && (size_t)m.w * m.h == (size_t)count;
     }
 
     int MultiHeadAttention_cuda::load_model(const ModelBin& mb)
     {
         if (!support_cuda)
             return -1;
-        const int ret = MultiHeadAttention::load_model(mb);
-        if (ret)
-            return ret;
         for (int i = 0; i < 4; i++)
         {
-            weights[i].release();
-            biases[i].release();
+            model.weights[i].release();
+            model.biases[i].release();
+            model.scales[i].release();
+            model.input_scales[i].release();
         }
-        return 0;
+
+#if NCNN_INT8
+        // Read the scalar separately so a truncated model cannot be indexed.
+        if (quantize_term && !weight_block_quantize)
+        {
+            const int qdim = weight_data_size / embed_dim;
+            Mat* weights[] = {&q_weight_data, &k_weight_data, &v_weight_data, &out_weight_data};
+            Mat* biases[] = {&q_bias_data, &k_bias_data, &v_bias_data, &out_bias_data};
+            const int widths[] = {qdim, kdim, vdim, embed_dim};
+            for (int i = 0; i < 4; i++)
+            {
+                const int rows = i == 3 ? qdim : embed_dim;
+                *weights[i] = mb.load(rows * widths[i], 0);
+                *biases[i] = mb.load(rows, 1);
+                if (weights[i]->empty() || biases[i]->empty())
+                {
+                    NCNN_LOGE("  *  CUDA MultiHeadAttention load_model failed  missing projection %d weights or bias", i);
+                    return -100;
+                }
+            }
+            q_weight_data_int8_scales = mb.load(embed_dim, 1);
+            k_weight_data_int8_scales = mb.load(embed_dim, 1);
+            v_weight_data_int8_scales = mb.load(embed_dim, 1);
+            const Mat out_scale = mb.load(1, 1);
+            if (!valid_tensor(out_scale, 1, 4u))
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention load_model failed  invalid output weight scale");
+                return -100;
+            }
+            out_weight_data_int8_scale = out_scale[0];
+            return 0;
+        }
+#endif
+        return MultiHeadAttention::load_model(mb);
     }
 
     int MultiHeadAttention_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
-        // Projection kernels use float weights and biases for all activation formats.
         Option upload_opt = opt;
         upload_opt.use_fp16_storage = false;
         upload_opt.use_bf16_storage = false;
-        const Mat* w[] = {&q_weight_data, &k_weight_data, &v_weight_data, &out_weight_data};
-        const Mat* b[] = {&q_bias_data, &k_bias_data, &v_bias_data, &out_bias_data};
-        for (int i = 0; i < 4; i++)
+        const Mat* weights[] = {&q_weight_data, &k_weight_data, &v_weight_data, &out_weight_data};
+        const Mat* biases[] = {&q_bias_data, &k_bias_data, &v_bias_data, &out_bias_data};
+        const int qdim = weight_data_size / embed_dim;
+        const int widths[] = {qdim, kdim, vdim, embed_dim};
+        const Mat* scales[4] = {};
+        const Mat* input_scales[4] = {};
+#if NCNN_INT8
+        Mat out_scale;
+        if (quantize_term && !weight_block_quantize)
         {
-            if (w[i]->elemsize != 4u || b[i]->elemsize != 4u)
+            out_scale.create(1);
+            if (out_scale.empty())
             {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  projection %d requires FP32 weights and bias", i);
-                return -1;
-            }
-            cmd.record_upload(*w[i], weights[i], upload_opt);
-            if (weights[i].empty())
-            {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  projection %d weights upload failed", i);
+                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  scale allocation failed");
                 return -100;
             }
-            cmd.record_upload(*b[i], biases[i], upload_opt);
-            if (biases[i].empty())
+            out_scale[0] = out_weight_data_int8_scale;
+            scales[0] = &q_weight_data_int8_scales;
+            scales[1] = &k_weight_data_int8_scales;
+            scales[2] = &v_weight_data_int8_scales;
+            scales[3] = &out_scale;
+        }
+#endif
+#if NCNN_WEIGHT_QUANT
+        if (weight_block_quantize)
+        {
+            scales[0] = &q_weight_data_quantize_scales;
+            scales[1] = &k_weight_data_quantize_scales;
+            scales[2] = &v_weight_data_quantize_scales;
+            scales[3] = &out_weight_data_quantize_scales;
+            input_scales[0] = &q_weight_data_input_scales;
+            input_scales[1] = &k_weight_data_input_scales;
+            input_scales[2] = &v_weight_data_input_scales;
+            input_scales[3] = &out_weight_data_input_scales;
+        }
+#endif
+        for (int i = 0; i < 4; i++)
+        {
+            const int rows = i == 3 ? qdim : embed_dim;
+            const int width = widths[i];
+            const int stride = model.bits ? (int)(((size_t)width * model.bits + 7) / 8) : width;
+            const int scale_count = model.block_size ? (1 + (width - 1) / model.block_size) * rows : i == 3 ? 1 : rows;
+            if (!valid_tensor(*weights[i], stride * rows, model.bits ? 1u : 4u) || !valid_tensor(*biases[i], rows, 4u)
+                || (model.bits && (!scales[i] || !valid_tensor(*scales[i], scale_count, 4u)))
+                || (model.has_input_scales && (!input_scales[i] || !valid_tensor(*input_scales[i], width, 4u))))
             {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  projection %d bias upload failed", i);
+                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  invalid projection %d weights, bias or scales", i);
+                return -1;
+            }
+            cmd.record_upload(*weights[i], model.weights[i], upload_opt);
+            cmd.record_upload(*biases[i], model.biases[i], upload_opt);
+            if (model.bits)
+                cmd.record_upload(*scales[i], model.scales[i], upload_opt);
+            if (model.has_input_scales)
+                cmd.record_upload(*input_scales[i], model.input_scales[i], upload_opt);
+            if (model.weights[i].empty() || model.biases[i].empty() || (model.bits && model.scales[i].empty())
+                || (model.has_input_scales && model.input_scales[i].empty()))
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention upload_model failed  projection %d upload failed", i);
                 return -100;
             }
         }
@@ -96,11 +184,11 @@ namespace ncnn {
 
     int MultiHeadAttention_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
-        NCNN_LOGE("  *  Running CUDA MultiHeadAttention forward  embed_dim=%d num_heads=%d scale=%g attn_mask=%d kv_cache=%d",
-                  embed_dim, num_heads, scale, attn_mask, kv_cache);
+        NCNN_LOGE("  *  Running CUDA MultiHeadAttention forward  embed_dim=%d num_heads=%d scale=%g attn_mask=%d kv_cache=%d quantize_term=%d",
+                  embed_dim, num_heads, scale, attn_mask, kv_cache, quantize_term);
         const int sources = (int)input_blobs.size() - (attn_mask ? 1 : 0) - (kv_cache ? 2 : 0);
         const int outputs = kv_cache ? 3 : 1;
-        if (!support_cuda || !attention || sources < 1 || sources > 3 || (int)output_blobs.size() < outputs)
+        if (!support_cuda || sources < 1 || sources > 3 || (int)output_blobs.size() < outputs)
         {
             NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  unsupported model or invalid input/output count");
             return -1;
@@ -111,7 +199,12 @@ namespace ncnn {
         const size_t bytes = input_blobs[q].elemsize;
         const int width = embed_dim / num_heads;
         const int qdim = weight_data_size / embed_dim;
-        const bool narrow = bytes == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        const bool narrow = !quantize_term && bytes == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        if (quantize_term && !weight_block_quantize && !opt.use_int8_inference)
+        {
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  INT8 model requires INT8 inference");
+            return -1;
+        }
         if ((bytes != 4u && !narrow) || (kv_cache && input_blobs[pk].empty() != input_blobs[pv].empty()))
         {
             NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  invalid storage or unpaired KV cache");
@@ -123,6 +216,16 @@ namespace ncnn {
         {
             NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  command workspace allocator unavailable");
             return -100;
+        }
+
+        for (int i = 0; i < 4; i++)
+        {
+            if (model.weights[i].empty() || model.biases[i].empty() || (model.bits && model.scales[i].empty())
+                || (model.has_input_scales && model.input_scales[i].empty()))
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  missing projection %d weights, bias or scales", i);
+                return -100;
+            }
         }
 
         const int past_len = kv_cache && !input_blobs[pk].empty() ? input_blobs[pk].h : 0;
@@ -156,69 +259,44 @@ namespace ncnn {
             CudaAllocator* allocator = workspace;
             if (kv_cache && i)
                 allocator = opt.kvcache_cudaallocator ? opt.kvcache_cudaallocator : opt.blob_cudaallocator;
-            // SDPA requires the three projections to match the cache storage.
+            // Cache rows retain the activation type. Uncached projections stay in FP32.
             projected[i].create(width, src.h + (past ? past_len : 0), num_heads, kv_cache ? bytes : 4u, allocator);
             if (projected[i].empty() || !projected[i].gpu_data)
             {
                 NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  projection %d allocation failed", i);
                 return -100;
             }
-            if (kv_cache)
-            {
-                const int ret = multiheadattention_cuda(src, projected[i], weights[i], biases[i], i ? 1.f : scale, past, cmd, opt);
-                if (ret != 0)
-                {
-                    NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  multiheadattention_cuda returned %d", ret);
-                    return ret;
-                }
-            }
-        }
-        if (!kv_cache)
-        {
-            const CudaMat* inputs[] = {&input_blobs[q], &input_blobs[k], &input_blobs[v]};
-            const int ret = multiheadattention_cuda_qkv(inputs, projected.data(), weights, biases, scale, cmd, opt);
-            if (ret != 0)
-            {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  multiheadattention_cuda_qkv returned %d", ret);
-                return ret;
-            }
         }
         if (attn_mask)
-            projected[3] = input_blobs[mask];
+        {
+            const CudaMat& m = input_blobs[mask];
+            if (m.empty() || m.dims < 2 || m.dims > 3 || m.w < projected[1].h || m.h < projected[0].h
+                || (m.c != 1 && m.c != num_heads)
+                || (m.elemsize != 4u && !(m.elemsize == 2u && !quantize_term && (opt.use_bf16_storage || opt.use_fp16_storage))))
+            {
+                NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  invalid attention mask shape or storage");
+                return -1;
+            }
+            projected[3] = m;
+        }
 
-        std::vector<CudaMat> context(1);
-        context[0].create(width, projected[0].h, num_heads, projected[0].elemsize, workspace);
-        if (context[0].empty() || !context[0].gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  context allocation failed");
-            return -100;
-        }
-        // Uncached projections are FP32 and Q already includes the model scale.
-        // Fresh 32-float rows and head strides preserve the K/V base alignment.
-        const bool compact = !kv_cache && width == 32 && num_heads <= 65535 && projected[0].h >= 8
-                             && projected[1].h > 64 && projected[1].h <= 128
-                             && (workspace->type != CudaAllocator::Custom
-                                 || (reinterpret_cast<size_t>(projected[1].gpu_data) | reinterpret_cast<size_t>(projected[2].gpu_data)) % 16 == 0);
-        const int ret = compact ? multiheadattention_cuda_context(projected, context[0], cmd, opt)
-                                : attention->forward(projected, context, cmd, opt);
-        if (ret || context[0].empty() || !context[0].gpu_data)
-        {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  %s returned %d or produced empty output",
-                      compact ? "multiheadattention_cuda_context" : "SDPA", ret);
-            return ret ? ret : -100;
-        }
+        CudaMat context;
+        context.create(width, projected[0].h, num_heads, projected[0].elemsize, workspace);
         CudaMat& output = output_blobs[0];
         output.create(qdim, input_blobs[q].h, bytes, opt.blob_cudaallocator);
-        if (output.empty() || !output.gpu_data)
+        if (context.empty() || output.empty())
         {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  output allocation failed");
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  context or output allocation failed");
             return -100;
         }
-        const int status = multiheadattention_cuda(context[0], output, weights[3], biases[3], 1.f, nullptr, cmd, opt);
-        if (status != 0)
+
+        const CudaMat* inputs[] = {&input_blobs[q], &input_blobs[k], &input_blobs[v]};
+        const CudaMat* past = past_len ? &input_blobs[pk] : nullptr;
+        const int ret = multiheadattention_cuda(inputs, past, reuse, projected, context, output, model, scale, cmd, opt);
+        if (ret != 0)
         {
-            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  multiheadattention_cuda returned %d", status);
-            return status;
+            NCNN_LOGE("  *  CUDA MultiHeadAttention forward failed  multiheadattention_cuda returned %d", ret);
+            return ret;
         }
         if (kv_cache)
         {

@@ -8,15 +8,22 @@
 
 #if NCNN_CUDA
 
-#include <memory>
-
 namespace ncnn {
 
-    int multiheadattention_cuda_context(const std::vector<CudaMat>& projected, CudaMat& output_blob, CudaCompute& cmd, const Option& opt);
-    int multiheadattention_cuda_qkv(const CudaMat* const inputs[3], CudaMat* projected, const CudaMat* weights,
-                                    const CudaMat* biases, float scale, CudaCompute& cmd, const Option& opt);
-    int multiheadattention_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weight,
-                                const CudaMat& bias, float scale, const CudaMat* past, CudaCompute& cmd, const Option& opt);
+    struct MultiHeadAttentionCudaWeights
+    {
+        CudaMat weights[4];
+        CudaMat biases[4];
+        CudaMat scales[4];
+        CudaMat input_scales[4];
+        int bits = 0;
+        int block_size = 0;
+        bool has_input_scales = false;
+    };
+
+    int multiheadattention_cuda(const CudaMat* const inputs[3], const CudaMat* past, bool reuse,
+                                std::vector<CudaMat>& projected, CudaMat& context, CudaMat& output_blob,
+                                const MultiHeadAttentionCudaWeights& model, float scale, CudaCompute& cmd, const Option& opt);
 
     class MultiHeadAttention_cuda : public MultiHeadAttention
     {
@@ -32,9 +39,7 @@ namespace ncnn {
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
 
     private:
-        std::unique_ptr<Layer> attention;
-        CudaMat weights[4];
-        CudaMat biases[4];
+        MultiHeadAttentionCudaWeights model;
     };
 
 } // namespace ncnn

@@ -311,6 +311,55 @@ static __device__ __forceinline__ int depthwise_int8_input(const void* input, si
     return ((const signed char*)input)[i];
 }
 
+// Widen each sample once for two adjacent output rows. Preserve the CPU
+// path's integer padding, INT32 accumulation and separate dequantization.
+template<int K>
+static __global__ void convolutiondepthwise_rows_int8_kernel(const float* input, void* output, const signed char* weights,
+                                                            const float* bias, const float* descales, DepthwiseInt8Params p)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = (blockIdx.y * blockDim.y + threadIdx.y) * 2;
+    if (x >= p.outw || y >= p.outh)
+        return;
+
+    const int q = blockIdx.z;
+    const float* plane = input + q * p.in_cstep;
+    const signed char* filter = weights + q * K * K;
+    int sums[2] = {};
+#pragma unroll
+    for (int r = 0; r < K + 1; r++)
+    {
+        const int iy = y - p.top + r;
+#pragma unroll
+        for (int k = 0; k < K; k++)
+        {
+            const int ix = x - p.left + k;
+            const int value = (unsigned)iy < (unsigned)p.inh && (unsigned)ix < (unsigned)p.inw
+                                  ? depthwise_quantize(plane[(size_t)iy * p.inw + ix] * p.input_scale) : p.pad;
+            if (r < K)
+                sums[0] += value * (int)filter[r * K + k];
+            if (r > 0)
+                sums[1] += value * (int)filter[(r - 1) * K + k];
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+    {
+        if (y + i >= p.outh)
+            continue;
+        float value = __fmul_rn((float)sums[i], descales[q]);
+        if (bias)
+            value += bias[q];
+        value = convolutiondepthwise_activation(value, p.activation, p.param0, p.param1);
+        const size_t dst = q * p.out_cstep + (size_t)(y + i) * p.outw + x;
+        if (p.requantize)
+            ((signed char*)output)[dst] = depthwise_quantize(value * p.output_scale);
+        else
+            ((float*)output)[dst] = value;
+    }
+}
+
 template<bool Depthwise3x3>
 static __global__ void convolutiondepthwise_int8_kernel(const void* input, void* output, const signed char* weights,
                                                         const float* bias, const float* descales, DepthwiseInt8Params p)
@@ -1010,7 +1059,20 @@ int convolutiondepthwise_cuda(const ConvolutionDepthWise& layer, const CudaMat& 
         const dim3 grid((unsigned int)((spatial + block - 1) / block), output_channels < 65535 ? output_channels : 65535);
         const signed char* weights = static_cast<const signed char*>(weight_blob.gpu_data);
         const float* descales = static_cast<const float*>(descale_blob.gpu_data);
-        if (opt.use_int8_storage && opt.use_int8_arithmetic && depthwise && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1)
+        // Row reuse pays off on unit-stride maps with at least a full 8x8
+        // tile. Keep small planes and strided windows on the linear kernel.
+        if (depthwise && p.input_float && !opt.use_int8_arithmetic && kernel_w == kernel_h
+            && (kernel_w == 3 || kernel_w == 5) && dilation_w == 1 && dilation_h == 1
+            && stride_w == 1 && stride_h == 1 && outw >= 8 && outh >= 8
+            && output_channels <= 65535 && outh <= 8 * 65535)
+        {
+            const unsigned int columns = outw <= 8 ? 8 : outw <= 16 ? 16 : 32;
+            const dim3 threads_per_block(columns, 4);
+            const dim3 blocks_per_grid((outw - 1) / columns + 1, (outh - 1) / 8 + 1, output_channels);
+            auto kernel = kernel_w == 5 ? convolutiondepthwise_rows_int8_kernel<5> : convolutiondepthwise_rows_int8_kernel<3>;
+            kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input_ptr, output_blob.gpu_data, weights, bias_ptr, descales, p);
+        }
+        else if (opt.use_int8_storage && opt.use_int8_arithmetic && depthwise && kernel_w == 3 && kernel_h == 3 && dilation_w == 1 && dilation_h == 1)
             convolutiondepthwise_int8_kernel<true><<<grid, block, 0, stream>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);
         else
             convolutiondepthwise_int8_kernel<false><<<grid, block, 0, stream>>>(input_blob.gpu_data, output_blob.gpu_data, weights, bias_ptr, descales, p);

@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace ncnn {
 
@@ -286,6 +287,75 @@ namespace ncnn {
         return innerproduct_check_launch();
     }
 
+    template<typename T, typename Acc>
+    static __device__ __forceinline__ void innerproduct_stage4(const T* src, Acc* dst)
+    {
+        const auto v = *reinterpret_cast<const InnerProductInput4<T>*>(src);
+        dst[0] = v.x;
+        dst[1] = v.y;
+        dst[2] = v.z;
+        dst[3] = v.w;
+    }
+
+    // A 16x16 output tile reuses 32 input columns per barrier pair.
+    // Each thread accumulates two rows by two columns in registers.
+    // The odd shared stride keeps the 16 filter reads in distinct banks.
+    template<typename T, typename W, typename Out>
+    static __global__ void innerproduct_tiled_kernel(const T* input, const W* weights, Out* output, int n, int k,
+                                                    InnerProductEpilogue epilogue, const float* descales)
+    {
+        using Acc = typename std::conditional<sizeof(T) == 1, int, float>::type;
+        __shared__ Acc a[16][33];
+        __shared__ Acc b[16][33];
+        const int row = blockIdx.y * 16;
+        const int col = blockIdx.x * 16;
+        const int y = threadIdx.x / 8;
+        const int x = threadIdx.x % 8;
+        const int offset = x * 4;
+        input += (size_t)(row + y) * k + offset;
+        weights += (size_t)(col + y) * k + offset;
+        Acc sums[2][2] = {};
+        for (int start = 0; start < k; start += 32)
+        {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+            {
+                const size_t pos = (size_t)i * 8 * k + start;
+                innerproduct_stage4(input + pos, &a[y + i * 8][offset]);
+                innerproduct_stage4(weights + pos, &b[y + i * 8][offset]);
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int j = 0; j < 32; ++j)
+            {
+                sums[0][0] += a[y][j] * b[x][j];
+                sums[0][1] += a[y][j] * b[x + 8][j];
+                sums[1][0] += a[y + 8][j] * b[x][j];
+                sums[1][1] += a[y + 8][j] * b[x + 8][j];
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+        {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+            {
+                const int p = col + x + 8 * j;
+                float value = (float)sums[i][j];
+                if constexpr (sizeof(T) == 1)
+                    value = __fmul_rn(value, descales[p]);
+                output[(size_t)(row + y + 8 * i) * n + p] = epilogue.apply(value, p);
+            }
+        }
+    }
+
+    static bool innerproduct_full_tiles(const CudaMat& input, const CudaMat& output, int k)
+    {
+        return output.h % 16 == 0 && output.h / 16 <= 65535 && output.w % 16 == 0 && k % 32 == 0
+               && (input.refcount || (uintptr_t)input.gpu_data % (4 * input.elemsize) == 0);
+    }
+
     // Matrix inputs reuse each tile of weights across 16 input rows.
     template<typename T, typename W>
     static __global__ void innerproduct_matrix_kernel(const T* input, const W* weights, T* output,
@@ -330,16 +400,21 @@ namespace ncnn {
             packed[i] = (signed char)roundf(fminf(127.f, fmaxf(-127.f, input[pos] * scale)));
     }
 
-    static int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale, cudaStream_t stream)
+    static int innerproduct_cuda_pack_input(const CudaMat& input, CudaMat& packed, float scale, const Option& opt, cudaStream_t stream)
     {
         const int spatial = input.w * input.h * input.d;
         const int cstep = input.c == 1 ? spatial : (int)input.cstep;
-        const int blocks = (packed.w - 1) / 256 + 1;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = (packed.w - 1) / threads_per_block + 1;
         signed char* dst = static_cast<signed char*>(packed.gpu_data);
         if (input.elemsize == 1u)
-            innerproduct_pack_input_kernel<<<blocks, 256, 0, stream>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+            innerproduct_pack_input_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const signed char*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+        else if (input.elemsize == 2u && opt.use_bf16_storage)
+            innerproduct_pack_input_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const InnerProductStorage16<true>*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+        else if (input.elemsize == 2u && opt.use_fp16_storage)
+            innerproduct_pack_input_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const InnerProductStorage16<false>*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
         else
-            innerproduct_pack_input_kernel<<<blocks, 256, 0, stream>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
+            innerproduct_pack_input_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<const float*>(input.gpu_data), dst, packed.w, spatial, cstep, scale);
         return innerproduct_check_launch();
     }
 
@@ -483,10 +558,17 @@ namespace ncnn {
                 NCNN_LOGE("  *  CUDA InnerProduct forward failed  quantized input allocation failed");
                 return -100;
             }
-            const int ret = innerproduct_cuda_pack_input(input, packed, input_scale, stream);
+            const int ret = innerproduct_cuda_pack_input(input, packed, input_scale, opt, stream);
             if (ret != 0)
                 return ret;
             x = static_cast<const signed char*>(packed.gpu_data);
+        }
+        if (!packed_dot && innerproduct_full_tiles(packed.empty() ? input : packed, output, num_input))
+        {
+            const dim3 blocks_per_grid(output.w / 16, output.h / 16);
+            const int threads_per_block = 64;
+            innerproduct_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(x, w, y, output.w, num_input, epilogue, scales);
+            return innerproduct_check_launch();
         }
         const int blocks = output.w * output.h;
         if (packed_dot && num_input % 16 == 0)
@@ -579,6 +661,12 @@ namespace ncnn {
             if (output.h == 7)
                 return launch_innerproduct_small_matrix<7>(x, w, y, output.w, num_input, epilogue, stream);
             return launch_innerproduct_small_matrix<8>(x, w, y, output.w, num_input, epilogue, stream);
+        }
+        else if (innerproduct_full_tiles(input, output, num_input))
+        {
+            const dim3 blocks_per_grid(output.w / 16, output.h / 16);
+            const int threads_per_block = 64;
+            innerproduct_tiled_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(x, w, y, output.w, num_input, epilogue, nullptr);
         }
         else
         {

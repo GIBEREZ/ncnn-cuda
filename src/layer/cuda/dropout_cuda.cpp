@@ -26,11 +26,13 @@ namespace ncnn {
         support_bf16_storage = true;
 
         scale = 1.f;
+        support_int8_storage = true;
     }
 
     int Dropout_cuda::load_param(const ParamDict& pd)
     {
         scale = pd.get(0, 1.f);
+        support_int8_storage = scale == 1.f;
         return 0;
     }
 
@@ -43,9 +45,11 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Dropout forward failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
+            && !(input_blob.elemsize == 1u && scale == 1.f && opt.use_int8_storage))
         {
-            NCNN_LOGE("  *  CUDA Dropout forward failed  expected FP32, FP16 or BF16 input with matching storage options");
+            NCNN_LOGE("  *  CUDA Dropout forward failed  expected matching floating storage or unit-scale INT8");
             return -100;
         }
 
@@ -85,9 +89,11 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Dropout inplace failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != sizeof(float) && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+        if (input_blob.elemsize != sizeof(float)
+            && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
+            && !(input_blob.elemsize == 1u && scale == 1.f && opt.use_int8_storage))
         {
-            NCNN_LOGE("  *  CUDA Dropout inplace failed  expected FP32, FP16 or BF16 input with matching storage options");
+            NCNN_LOGE("  *  CUDA Dropout inplace failed  expected matching floating storage or unit-scale INT8");
             return -100;
         }
 
