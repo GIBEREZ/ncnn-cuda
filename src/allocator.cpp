@@ -8,8 +8,14 @@
 
 #if NCNN_CUDA
 #include "mat.h"
+#include <algorithm>
+#include <chrono>
 #include <cublas_v2.h>
 #include <memory>
+#include <mutex>
+#if __linux__
+#include <stdio.h>
+#endif
 #include <thread>
 #endif // NCNN_CUDA
 
@@ -995,32 +1001,90 @@ void CudaWeightAllocator::fastFree(void*)
 {
 }
 
+static const size_t cuda_staging_fallback = 64u * 1024 * 1024;
+static const size_t cuda_staging_max = 512u * 1024 * 1024;
+
+static size_t cuda_staging_limit(const CudaDevice* cudadev)
+{
+    const size_t total = cudadev && cudadev->is_valid() ? cudadev->info.hw_total_global_memory() : 0;
+    if (!total)
+        return cuda_staging_fallback;
+
+    // 集成 GPU 与主机共享物理内存，预留更多空间给计算。
+    return std::min(total / (cudadev->info.type() == 1 ? 64 : 32), cuda_staging_max);
+}
+
+static size_t cuda_staging_budget(size_t limit)
+{
+    // 最多使用当前可用物理内存的 1/32。查询失败时采用保守预算。
+    uint64_t bytes = cuda_staging_fallback;
+#if _WIN32
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status))
+        bytes = status.ullAvailPhys / 32;
+#elif __linux__
+    FILE* fp = fopen("/proc/meminfo", "r");
+    if (fp)
+    {
+        char line[256];
+        unsigned long long kb;
+        while (fgets(line, sizeof(line), fp))
+        {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+            {
+                bytes = kb * 1024 / 32;
+                break;
+            }
+        }
+        fclose(fp);
+    }
+#endif
+    return (size_t)std::min<uint64_t>(limit, bytes);
+}
+
 class CudaPinnedPool
 {
+    struct Block
+    {
+        void* data;
+        size_t capacity;
+    };
+
+    static void release(void* ptr)
+    {
+        const cudaError_t ret = cudaFreeHost(ptr);
+        if (ret != cudaSuccess)
+            NCNN_LOGE("cudaFreeHost failed: %s", cudaGetErrorString(ret));
+    }
+
+    using Allocation = std::unique_ptr<void, decltype(&release)>;
+    using Clock = std::chrono::steady_clock;
+
 public:
     CudaPinnedPool(const CudaDevice* cudadev, unsigned int _flags, size_t _max_blocks, size_t _max_bytes)
-        : device_index(allocator_device_index(cudadev)), flags(_flags), max_blocks(_max_blocks), max_bytes(_max_bytes)
+        : device_index(allocator_device_index(cudadev)), flags(_flags), max_blocks(_max_blocks), byte_limit(_max_bytes),
+          budget(flags == cudaHostAllocDefault ? cuda_staging_budget(byte_limit) : byte_limit)
     {
     }
 
     ~CudaPinnedPool()
     {
         clear();
-        for (size_t i = 0; i < payouts.size(); i++)
-            release(payouts[i].data);
+        for (const Block& block : active)
+            release(block.data);
     }
 
     void clear()
     {
-        std::vector<Block> idle;
+        std::vector<Block> discarded;
         {
             MutexLockGuard guard(lock);
-            budgets.swap(idle);
-            cached_bytes = 0;
+            idle.swap(discarded);
+            idle_bytes = 0;
         }
-
-        for (size_t i = 0; i < idle.size(); i++)
-            release(idle[i].data);
+        for (const Block& block : discarded)
+            release(block.data);
     }
 
     void set_size_compare_ratio(float scr)
@@ -1041,59 +1105,53 @@ public:
             return 0;
 
         {
-            MutexLockGuard guard(lock);
-            size_t best = budgets.size();
-            for (size_t i = 0; i < budgets.size(); i++)
+            std::vector<Allocation> evicted;
+            auto guard = lock_pool(evicted);
+            // 输出占满预算后仍允许临时传输。
+            if (output && (size > available() || active.size() + pending >= max_blocks))
+                return 0;
+
+            auto best = idle.end();
+            for (auto it = idle.begin(); it != idle.end(); ++it)
             {
-                const size_t capacity = budgets[i].capacity;
-                if (capacity < size || (best != budgets.size() && capacity >= budgets[best].capacity))
+                if (it->capacity < size || (best != idle.end() && it->capacity >= best->capacity))
+                    continue;
+                if (((uint64_t)it->capacity * size_compare_ratio >> 8) > size)
                     continue;
 
-                if (((uint64_t)capacity * size_compare_ratio >> 8) > size)
-                    continue;
-
-                best = i;
-                if (capacity == size)
+                best = it;
+                if (it->capacity == size)
                     break;
             }
 
-            if (output && !can_retain(best == budgets.size() ? size : budgets[best].capacity))
-                return 0;
-
-            if (best != budgets.size())
+            if (best != idle.end())
             {
-                const Block block = budgets[best];
-                payouts.push_back(block);
-                cached_bytes -= block.capacity;
-                budgets.erase(budgets.begin() + best);
-                return block.data;
+                active.push_back(*best);
+                active_bytes += best->capacity;
+                idle_bytes -= best->capacity;
+                idle.erase(best);
+                return active.back().data;
             }
+
+            // 解锁前预留容量和块数，避免并发分配重复使用同一份预算。
+            if (size > (size_t)-1 - active_bytes)
+                return 0;
+            if (flags == cudaHostAllocDefault && idle_bytes)
+                trim(available(size), max_blocks, evicted);
+            active_bytes += size;
+            pending++;
         }
 
-        ScopedCudaDevice scope;
-        if (scope.select(device_index) != 0)
-            return 0;
-
-        Block block = {0, size};
-        cudaError_t ret = cudaHostAlloc(&block.data, size, flags);
-        if (ret == cudaErrorMemoryAllocation)
-        {
-            clear_cuda_allocator_fallback_error(ret);
-            clear();
-            ret = cudaHostAlloc(&block.data, size, flags);
-        }
-        if (ret != cudaSuccess)
-        {
-            NCNN_LOGE("cudaHostAlloc failed on device %d: %s", device_index, cudaGetErrorString(ret));
-            return 0;
-        }
-
-        std::unique_ptr<void, decltype(&release)> pending(block.data, release);
+        Allocation block(allocate(size), release);
         MutexLockGuard guard(lock);
-        if (output && !can_retain(size))
+        pending--;
+        active_bytes -= size;
+        if (!block || (output && size > available()))
             return 0;
-        payouts.push_back(block);
-        return pending.release();
+
+        active.push_back({block.get(), size});
+        active_bytes += size;
+        return block.release();
     }
 
     void fastFree(void* ptr)
@@ -1101,95 +1159,122 @@ public:
         if (!ptr)
             return;
 
-        std::vector<void*> evicted;
+        std::vector<Allocation> evicted;
+        Allocation discarded(nullptr, release);
+        auto guard = lock_pool(evicted);
+        auto it = std::find_if(active.rbegin(), active.rend(), [ptr](const Block& block) { return block.data == ptr; });
+        if (it == active.rend())
         {
-            MutexLockGuard guard(lock);
-            size_t index = payouts.size();
-            while (index && payouts[index - 1].data != ptr)
-                index--;
-            if (!index)
-            {
-                NCNN_LOGE("CUDA staging allocator received unknown pointer %p", ptr);
-                return;
-            }
-
-            const Block& block = payouts[index - 1];
-            // 按归还顺序淘汰空闲块，避免切换分辨率后旧尺寸一直占满缓存。
-            if (flags == cudaHostAllocDefault && block.capacity <= max_bytes)
-            {
-                while (!budgets.empty() && (budgets.size() >= max_blocks || block.capacity > max_bytes - cached_bytes))
-                {
-                    evicted.push_back(budgets.front().data);
-                    cached_bytes -= budgets.front().capacity;
-                    budgets.erase(budgets.begin());
-                }
-            }
-            const bool cache = budgets.size() < max_blocks && block.capacity <= max_bytes - cached_bytes;
-            if (cache)
-            {
-                budgets.push_back(block);
-                cached_bytes += block.capacity;
-                ptr = 0;
-            }
-
-            payouts[index - 1] = payouts.back();
-            payouts.pop_back();
+            NCNN_LOGE("CUDA staging allocator received unknown pointer %p", ptr);
+            return;
         }
 
-        for (void* data : evicted)
-            release(data);
-        if (ptr)
-            release(ptr);
+        // 暂存池的在用块已计入预算，权重上传池只限制空闲缓存。
+        const size_t size = it->capacity;
+        const bool cache = flags == cudaHostAllocDefault ? active_bytes <= budget
+                                                        : idle.size() < max_blocks && size <= budget - idle_bytes;
+        if (cache)
+        {
+            if (idle.size() == max_blocks)
+                trim(budget, max_blocks - 1, evicted);
+            idle.push_back(*it);
+            idle_bytes += size;
+        }
+        else
+            discarded.reset(ptr);
+
+        *it = active.back();
+        active.pop_back();
+        active_bytes -= size;
     }
 
 private:
-    // 调用方可能长期持有输出。超过预算时改用普通 Mat，不限制临时传输。
-    bool can_retain(size_t size) const
+    size_t available(size_t extra = 0) const
     {
-        if (size > max_bytes || payouts.size() >= max_blocks)
-            return false;
-        size_t remaining = max_bytes - size;
-        for (const Block& block : payouts)
+        const size_t used = active_bytes + extra;
+        return used < budget ? budget - used : 0;
+    }
+
+    // 按归还顺序淘汰空闲块，解锁后再释放页锁定内存。
+    void trim(size_t bytes, size_t blocks, std::vector<Allocation>& evicted)
+    {
+        size_t count = 0;
+        size_t kept = idle_bytes;
+        while (kept > bytes || idle.size() - count > blocks)
+            kept -= idle[count++].capacity;
+        if (!count)
+            return;
+
+        evicted.reserve(evicted.size() + count);
+        for (size_t i = 0; i < count; i++)
+            evicted.emplace_back(idle[i].data, release);
+        idle.erase(idle.begin(), idle.begin() + count);
+        idle_bytes = kept;
+    }
+
+    std::unique_lock<Mutex> lock_pool(std::vector<Allocation>& evicted)
+    {
+        std::unique_lock<Mutex> guard(lock);
+        if (flags == cudaHostAllocDefault && Clock::now() >= next_check)
         {
-            if (block.capacity > remaining)
-                return false;
-            remaining -= block.capacity;
+            // 查询期间其他流沿用上一次的预算。
+            next_check = Clock::time_point::max();
+            guard.unlock();
+            const size_t updated = cuda_staging_budget(byte_limit);
+            guard.lock();
+            next_check = Clock::now() + std::chrono::seconds(1);
+            budget = updated;
+            trim(available(), max_blocks, evicted);
         }
-        return true;
+        return guard;
     }
 
-    static void release(void* ptr)
+    void* allocate(size_t size)
     {
-        const cudaError_t ret = cudaFreeHost(ptr);
+        ScopedCudaDevice scope;
+        if (scope.select(device_index) != 0)
+            return 0;
+
+        void* ptr = 0;
+        cudaError_t ret = cudaHostAlloc(&ptr, size, flags);
+        if (ret == cudaErrorMemoryAllocation)
+        {
+            clear_cuda_allocator_fallback_error(ret);
+            clear();
+            ret = cudaHostAlloc(&ptr, size, flags);
+        }
         if (ret != cudaSuccess)
-            NCNN_LOGE("cudaFreeHost failed: %s", cudaGetErrorString(ret));
+        {
+            NCNN_LOGE("cudaHostAlloc failed on device %d: %s", device_index, cudaGetErrorString(ret));
+            return 0;
+        }
+        return ptr;
     }
-
-    struct Block
-    {
-        void* data;
-        size_t capacity;
-    };
 
     const int device_index;
     const unsigned int flags;
     const size_t max_blocks;
-    const size_t max_bytes;
+    const size_t byte_limit;
+    size_t budget;
+    Clock::time_point next_check = Clock::now() + std::chrono::seconds(1);
     Mutex lock;
     unsigned int size_compare_ratio = 192;
-    size_t cached_bytes = 0;
-    std::vector<Block> budgets;
-    std::vector<Block> payouts;
+    size_t idle_bytes = 0;
+    size_t active_bytes = 0;
+    size_t pending = 0;
+    std::vector<Block> idle;
+    std::vector<Block> active;
 };
 
-class CudaDownloadAllocator : public Allocator
+class CudaStagingAllocatorPrivate : public Allocator
 {
 public:
-    explicit CudaDownloadAllocator(CudaPinnedPool& _pool)
-        : pool(_pool)
+    explicit CudaStagingAllocatorPrivate(const CudaDevice* cudadev)
+        : pool(cudadev, cudaHostAllocDefault, 64, cuda_staging_limit(cudadev))
     {
     }
 
+    // 直接回读的 Mat 需要预留尾部空间，并在最后一个引用释放时归还。
     void* fastMalloc(size_t size) override
     {
         if (size > (size_t)-1 - NCNN_MALLOC_OVERREAD)
@@ -1202,19 +1287,7 @@ public:
         pool.fastFree(ptr);
     }
 
-private:
-    CudaPinnedPool& pool;
-};
-
-class CudaStagingAllocatorPrivate : public CudaPinnedPool
-{
-public:
-    explicit CudaStagingAllocatorPrivate(const CudaDevice* cudadev)
-        : CudaPinnedPool(cudadev, cudaHostAllocDefault, 64, 256u * 1024 * 1024), host(*this)
-    {
-    }
-
-    CudaDownloadAllocator host;
+    CudaPinnedPool pool;
 };
 
 CudaStagingAllocator::CudaStagingAllocator(const CudaDevice* _cudadev)
@@ -1229,27 +1302,27 @@ CudaStagingAllocator::~CudaStagingAllocator()
 
 Allocator* CudaStagingAllocator::host_allocator() const
 {
-    return &d->host;
+    return d;
 }
 
 void CudaStagingAllocator::set_size_compare_ratio(float scr)
 {
-    d->set_size_compare_ratio(scr);
+    d->pool.set_size_compare_ratio(scr);
 }
 
 void CudaStagingAllocator::clear()
 {
-    d->clear();
+    d->pool.clear();
 }
 
 void* CudaStagingAllocator::fastMalloc(size_t size)
 {
-    return d->fastMalloc(size);
+    return d->pool.fastMalloc(size);
 }
 
 void CudaStagingAllocator::fastFree(void* ptr)
 {
-    d->fastFree(ptr);
+    d->pool.fastFree(ptr);
 }
 
 class CudaWeightStagingAllocatorPrivate : public CudaPinnedPool
