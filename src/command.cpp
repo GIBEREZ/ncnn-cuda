@@ -387,7 +387,7 @@ namespace ncnn {
         // 等待计算和传输完成，回写下载结果并释放临时引用
         int wait(bool* complete = nullptr);
 
-        // 下载完成后将页锁定缓冲区的数据回写到目标 Mat
+        // 直接下载时只保留目标 Mat，转换精度或指定分配器时额外持有暂存区
         struct Download
         {
             CudaMat source;
@@ -861,9 +861,13 @@ namespace ncnn {
             cudadev->retain_failed_buffer(staging);
         for (const CudaMat& staging : sealed_uploads)
             cudadev->retain_failed_buffer(staging);
-        for (const Download& download : downloads)
+        for (Download& download : downloads)
         {
-            cudadev->retain_failed_buffer(download.staging);
+            if (!download.staging.empty())
+                cudadev->retain_failed_buffer(download.staging);
+            else if (!download.destination.empty())
+                // 流状态未知，保持该块在设备池的已借出列表中，随设备销毁。
+                download.destination.addref();
             if (download.source.allocator != blob_allocator)
                 cudadev->retain_failed_buffer(download.source);
         }
@@ -1223,6 +1227,7 @@ namespace ncnn {
         const size_t channel_size = (size_t)src.w * src.h * src.d;
         const size_t width = channel_size * src.elemsize;
 
+        bool direct = false;
         // 按设备存储精度传输，等待完成后再写入预分配的 FP32 输出
         if (src.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage))
         {
@@ -1237,7 +1242,14 @@ namespace ncnn {
         }
         else
         {
-            dst.create_like(src, opt.blob_allocator);
+            // 默认输出由设备共享池持有，最后一个 Mat 引用释放后才可复用。
+            if (!opt.blob_allocator)
+            {
+                dst.create_like(src, static_cast<CudaStagingAllocator*>(staging_allocator)->host_allocator());
+                direct = !dst.empty();
+            }
+            if (!direct)
+                dst.create_like(src, opt.blob_allocator);
         }
 
         if (dst.empty())
@@ -1255,26 +1267,32 @@ namespace ncnn {
         downloads.push_back({local_view || tracks_events(src) ? CudaMat() : src, CudaMat(), dst, opt});
         Download& download = downloads.back();
 
-        // 原样拷贝使用紧凑缓冲区，精度转换时保持 Mat 的通道对齐
-        if (dst.elemsize == src.elemsize)
-            download.staging.create((int)(channel_size * src.c), src.elemsize, staging_allocator);
-        else
-            download.staging.create_like(src, staging_allocator);
-
-        if (download.staging.empty())
+        void* target = dst.data;
+        size_t pitch = dst.cstep * dst.elemsize;
+        if (!direct)
         {
-            downloads.pop_back();
-            NCNN_LOGE("CUDA download staging allocation failed");
-            return -100;
+            // 原样拷贝使用紧凑缓冲区，精度转换时保持 Mat 的通道对齐
+            if (dst.elemsize == src.elemsize)
+                download.staging.create((int)(channel_size * src.c), src.elemsize, staging_allocator);
+            else
+                download.staging.create_like(src, staging_allocator);
+
+            if (download.staging.empty())
+            {
+                downloads.pop_back();
+                NCNN_LOGE("CUDA download staging allocation failed");
+                return -100;
+            }
+            target = download.staging.gpu_data;
+            pitch = dst.elemsize == src.elemsize ? width : download.staging.cstep * src.elemsize;
         }
 
-        const size_t pitch = dst.elemsize == src.elemsize ? width : download.staging.cstep * src.elemsize;
         pending = true;
         const int ret = copy(src, nullptr, [&](cudaStream_t s) {
-            return copy_cuda_channels_async(download.staging.gpu_data, pitch, src.gpu_data, src.cstep * src.elemsize,
+            return copy_cuda_channels_async(target, pitch, src.gpu_data, src.cstep * src.elemsize,
                                             width, src.c, cudaMemcpyDeviceToHost, s);
         });
-        if (ret != 0)
+        if (ret != 0 && !direct)
             download.destination.release();
         if (producer && finish_source(producer, src.allocator->cudadev) != 0 && ret == 0)
             return -1;
@@ -1408,7 +1426,7 @@ namespace ncnn {
         for (Download& download : downloads)
         {
             Mat& dst = download.destination;
-            if (dst.empty())
+            if (dst.empty() || download.staging.empty())
                 continue;
             const CudaMat& staging = download.staging;
             if (staging.elemsize == dst.elemsize)

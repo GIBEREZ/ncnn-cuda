@@ -4596,11 +4596,15 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
             {
                 // 普通下载按 Option 转换，type=1 和 KV 缓存保留原始存储
                 const CudaMat& feat_cuda = d->blob_mats_cuda[blob_index];
+                // 输出独立于 Net 的局部池，避免返回前再复制整张 Mat。
+                Option download_opt = d->opt;
+                if (download_opt.blob_allocator == d->net->d->local_blob_allocator)
+                    download_opt.blob_allocator = 0;
                 Mat downloaded;
                 if (type == 0)
-                    cmd.record_download(feat_cuda, downloaded, d->opt);
+                    cmd.record_download(feat_cuda, downloaded, download_opt);
                 else
-                    cmd.record_clone(feat_cuda, downloaded, d->opt);
+                    cmd.record_clone(feat_cuda, downloaded, download_opt);
 
                 ret = cmd.submit_and_wait();
                 if (ret == 0)

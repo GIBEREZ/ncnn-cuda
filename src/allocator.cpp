@@ -1035,7 +1035,7 @@ public:
         size_compare_ratio = (unsigned int)(scr * 256);
     }
 
-    void* fastMalloc(size_t size)
+    void* fastMalloc(size_t size, bool output = false)
     {
         if (!size || device_index < 0)
             return 0;
@@ -1057,13 +1057,15 @@ public:
                     break;
             }
 
+            if (output && !can_retain(best == budgets.size() ? size : budgets[best].capacity))
+                return 0;
+
             if (best != budgets.size())
             {
                 const Block block = budgets[best];
                 payouts.push_back(block);
                 cached_bytes -= block.capacity;
-                budgets[best] = budgets.back();
-                budgets.pop_back();
+                budgets.erase(budgets.begin() + best);
                 return block.data;
             }
         }
@@ -1088,6 +1090,8 @@ public:
 
         std::unique_ptr<void, decltype(&release)> pending(block.data, release);
         MutexLockGuard guard(lock);
+        if (output && !can_retain(size))
+            return 0;
         payouts.push_back(block);
         return pending.release();
     }
@@ -1097,6 +1101,7 @@ public:
         if (!ptr)
             return;
 
+        std::vector<void*> evicted;
         {
             MutexLockGuard guard(lock);
             size_t index = payouts.size();
@@ -1109,23 +1114,50 @@ public:
             }
 
             const Block& block = payouts[index - 1];
+            // 按归还顺序淘汰空闲块，避免切换分辨率后旧尺寸一直占满缓存。
+            if (flags == cudaHostAllocDefault && block.capacity <= max_bytes)
+            {
+                while (!budgets.empty() && (budgets.size() >= max_blocks || block.capacity > max_bytes - cached_bytes))
+                {
+                    evicted.push_back(budgets.front().data);
+                    cached_bytes -= budgets.front().capacity;
+                    budgets.erase(budgets.begin());
+                }
+            }
             const bool cache = budgets.size() < max_blocks && block.capacity <= max_bytes - cached_bytes;
             if (cache)
             {
                 budgets.push_back(block);
                 cached_bytes += block.capacity;
+                ptr = 0;
             }
 
             payouts[index - 1] = payouts.back();
             payouts.pop_back();
-            if (cache)
-                return;
         }
 
-        release(ptr);
+        for (void* data : evicted)
+            release(data);
+        if (ptr)
+            release(ptr);
     }
 
 private:
+    // 调用方可能长期持有输出。超过预算时改用普通 Mat，不限制临时传输。
+    bool can_retain(size_t size) const
+    {
+        if (size > max_bytes || payouts.size() >= max_blocks)
+            return false;
+        size_t remaining = max_bytes - size;
+        for (const Block& block : payouts)
+        {
+            if (block.capacity > remaining)
+                return false;
+            remaining -= block.capacity;
+        }
+        return true;
+    }
+
     static void release(void* ptr)
     {
         const cudaError_t ret = cudaFreeHost(ptr);
@@ -1150,13 +1182,39 @@ private:
     std::vector<Block> payouts;
 };
 
+class CudaDownloadAllocator : public Allocator
+{
+public:
+    explicit CudaDownloadAllocator(CudaPinnedPool& _pool)
+        : pool(_pool)
+    {
+    }
+
+    void* fastMalloc(size_t size) override
+    {
+        if (size > (size_t)-1 - NCNN_MALLOC_OVERREAD)
+            return 0;
+        return pool.fastMalloc(size + NCNN_MALLOC_OVERREAD, true);
+    }
+
+    void fastFree(void* ptr) override
+    {
+        pool.fastFree(ptr);
+    }
+
+private:
+    CudaPinnedPool& pool;
+};
+
 class CudaStagingAllocatorPrivate : public CudaPinnedPool
 {
 public:
     explicit CudaStagingAllocatorPrivate(const CudaDevice* cudadev)
-        : CudaPinnedPool(cudadev, cudaHostAllocDefault, 64, 64u * 1024 * 1024)
+        : CudaPinnedPool(cudadev, cudaHostAllocDefault, 64, 256u * 1024 * 1024), host(*this)
     {
     }
+
+    CudaDownloadAllocator host;
 };
 
 CudaStagingAllocator::CudaStagingAllocator(const CudaDevice* _cudadev)
@@ -1167,6 +1225,11 @@ CudaStagingAllocator::CudaStagingAllocator(const CudaDevice* _cudadev)
 CudaStagingAllocator::~CudaStagingAllocator()
 {
     delete d;
+}
+
+Allocator* CudaStagingAllocator::host_allocator() const
+{
+    return &d->host;
 }
 
 void CudaStagingAllocator::set_size_compare_ratio(float scr)

@@ -76,18 +76,23 @@ CUDA and Vulkan can be built together. Select one GPU backend per network.
 
 ### YOLO26 benchmark
 
-In the [35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md), CUDA had lower mean latency than Vulkan on 33 models. The table shows the five object detectors at 640 × 640.
+The table shows mean inference latency for the five YOLO26 object detectors at 640 × 640. All three backends used FP32 with a batch size of 1.
 
 | Model | CPU (ms) | Vulkan (ms) | CUDA (ms) |
 | --- | ---: | ---: | ---: |
-| YOLO26n | 31.132 | 5.268 | 5.002 |
-| YOLO26s | 82.253 | 6.649 | 5.004 |
-| YOLO26m | 194.601 | 9.710 | 6.980 |
-| YOLO26l | 234.418 | 11.912 | 8.983 |
-| YOLO26x | 406.532 | 32.273 | 12.568 |
+| YOLO26n | 30.676 | 5.410 | 2.369 |
+| YOLO26s | 74.870 | 6.307 | 3.556 |
+| YOLO26m | 185.473 | 18.048 | 6.225 |
+| YOLO26l | 231.924 | 21.334 | 8.010 |
+| YOLO26x | 449.011 | 30.242 | 13.698 |
 
-The benchmark used [ncnn-cuda `ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04) on Windows x64 with an AMD Ryzen 5 7500F (6 threads) and an NVIDIA GeForce RTX 4080 SUPER. All backends used FP32 and a batch size of 1.
-Each result is the mean of 20 runs after one warm-up. GPU timings include input upload and output readback. All timings exclude preprocessing and postprocessing.
+We tested a Windows x64 Release build based on [`1b495c8b`](https://github.com/GIBEREZ/ncnn-cuda/commit/1b495c8b088a85cdc972345ba1acdcac559a8005) with local changes to reuse CUDA pinned host memory and read results directly into the output `Mat`. The CPU used six threads on an AMD Ryzen 5 7500F. Both GPU backends ran on the same NVIDIA GeForce RTX 4080 SUPER.
+
+Each backend ran one warm-up followed by 20 timed runs per model. GPU timings include input upload and output readback. All timings exclude preprocessing and postprocessing.
+
+Vulkan latency varied across runs for YOLO26m, YOLO26l and YOLO26x. Their median latencies were 20.869, 13.876 and 21.613 ms, respectively. The means above include all 20 samples.
+
+The earlier [35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md) covers all seven tasks and used [`ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04).
 
 ---
 

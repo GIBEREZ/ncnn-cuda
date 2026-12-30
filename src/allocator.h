@@ -324,6 +324,9 @@ public:
     void fastFree(void* ptr) override;
 
 private:
+    friend class CudaComputePrivate;
+    Allocator* host_allocator() const;
+
     CudaStagingAllocatorPrivate* const d;
 };
 
