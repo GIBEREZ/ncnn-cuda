@@ -101,6 +101,37 @@ static bool capture_copy(CopyRun& run)
     return ok;
 }
 
+// The model owns the source. Only the fixed output belongs to the recorded graph.
+static int check_graph_replay(CopyRun (&runs)[2], Precision precision)
+{
+    for (CopyRun& run : runs)
+    {
+        ncnn::CudaMat& output = run.outputs[0];
+        const void* address = output.gpu_data;
+        const ncnn::CudaMat* bindings[] = {&output};
+        const int ret = run.cmd.record_graph(bindings, 1, [&](cudaStream_t stream) {
+            if (stream != run.stream) return -1;
+            return run.gpu.op->forward({}, run.outputs, run.cmd, run.gpu.opt);
+        });
+        if (ret || output.gpu_data != address || run.cmd.replay_graph()) return 1;
+        run.cmd.record_clone(output, run.first, run.gpu.opt);
+    }
+    for (CopyRun& run : runs)
+    {
+        ncnn::CudaMat& output = run.outputs[0];
+        if (cudaMemsetAsync(output.gpu_data, 0, output.alloc_bytes, run.stream) != cudaSuccess || run.cmd.replay_graph())
+            return 1;
+        run.cmd.record_clone(output, run.fresh, run.gpu.opt);
+    }
+    for (CopyRun& run : runs)
+    {
+        const LayerCase comparison{layer, precision, {}, {}, {}, {run.expected}, {precision}};
+        if (run.cmd.reset() || !matches(run.first, run.expected, comparison) || !matches(run.fresh, run.expected, comparison))
+            return 1;
+    }
+    return 0;
+}
+
 static int check_copy_boundary(Precision precision, int boundary)
 {
     int index;
@@ -155,6 +186,8 @@ static int check_copy_boundary(Precision precision, int boundary)
     }
     if (runs[0].stream == runs[1].stream || runs[0].outputs[0].gpu_data == runs[1].outputs[0].gpu_data)
         return 1;
+    if (check_graph_replay(runs, precision))
+        return 1;
 
     // Interleave the two commands. Hold and mutate the first output of each
     // while asking the same layer for another independent model copy.
@@ -185,7 +218,8 @@ static int check_copy_boundary(Precision precision, int boundary)
 
 static int check_memorydata_copies(Precision precision)
 {
-    return check_copy_boundary(precision, 64 * 1024) || check_copy_boundary(precision, 1024 * 1024);
+    return check_copy_boundary(precision, 64 * 1024) || check_copy_boundary(precision, 67200)
+           || check_copy_boundary(precision, 1024 * 1024);
 }
 
 static int check_int8_storage(Precision)

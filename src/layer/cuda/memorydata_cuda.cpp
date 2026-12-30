@@ -75,8 +75,11 @@ namespace ncnn {
         }
 
         CudaMat& output_blob = output_blobs[0];
+        // Recording pins a fixed output once. Any additional owner still needs an independent copy.
+        const int refs = output_blob.refcount ? NCNN_XADD(output_blob.refcount, 0) : 0;
+        const bool reusable = refs == 1 || (refs == 2 && cmd.is_graph_binding(output_blob));
         if (output_blob.empty() || output_blob.gpu_data == data_gpu.gpu_data
-            || !output_blob.refcount || NCNN_XADD(output_blob.refcount, 0) != 1
+            || !reusable
             || output_blob.allocator != opt.blob_cudaallocator || output_blob.dims != data_gpu.dims
             || output_blob.w != data_gpu.w || output_blob.h != data_gpu.h || output_blob.d != data_gpu.d
             || output_blob.c != data_gpu.c || output_blob.elemsize != data_gpu.elemsize || output_blob.cstep != data_gpu.cstep)
