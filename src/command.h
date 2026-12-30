@@ -72,6 +72,8 @@ namespace ncnn {
         // 为固定形状的网络预留一块显存。本流中间张量在最后一个引用释放后可复用其区域。
         // workspace_bytes 限制峰值用量，输出可在重放后正常跨流读取。模型和外部权重须保持有效。
         int record_graph(const CudaMat* const* bindings, size_t count, size_t workspace_bytes, const std::function<int(cudaStream_t)>& record);
+        // True only while this command is recording a graph that retains this buffer.
+        bool is_graph_binding(const CudaMat& blob) const;
         // 最近一次成功录制的工作区峰值字节数，包含对齐间隔和 cuBLAS 工作区。
         size_t graph_workspace_used() const;
         int replay_graph();

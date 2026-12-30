@@ -1959,6 +1959,12 @@ namespace ncnn {
         return 0;
     }
 
+    bool CudaCompute::is_graph_binding(const CudaMat& blob) const
+    {
+        const CudaCaptureScope* capture = CudaCaptureScope::current;
+        return capture && capture->cmd == d && capture->recording.contains(blob);
+    }
+
     size_t CudaCompute::graph_workspace_used() const
     {
         return d->graph ? d->graph->workspace_used : 0;

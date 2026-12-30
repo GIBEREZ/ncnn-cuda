@@ -63,8 +63,11 @@ namespace ncnn {
             return -1;
         }
 
+        // A graph binding pins the output once. Any other alias needs its own copy.
+        const int refs = output_blob.refcount ? NCNN_XADD(output_blob.refcount, 0) : 0;
+        const bool shared = refs > 1 && !(refs == 2 && cmd.is_graph_binding(output_blob));
         if (!deepcopy_output_matches(input_blob, output_blob) || output_blob.gpu_data == input_blob.gpu_data
-            || (output_blob.refcount && output_blob.allocator != opt.blob_cudaallocator))
+            || (output_blob.refcount && (output_blob.allocator != opt.blob_cudaallocator || shared)))
         {
             output_blob.create_like(input_blob, opt.blob_cudaallocator);
             if (output_blob.empty() || !output_blob.gpu_data)
