@@ -115,3 +115,8 @@ if(MSVC)
         target_compile_options(${target} PRIVATE /utf-8 "$<$<CONFIG:Debug>:/Z7>" "$<$<CONFIG:RelWithDebInfo>:/Z7>")
     endforeach()
 endif()
+
+option(NCNN_CUDA_STREAM_TESTS "Build the local CUDA stream and graph regression tests" OFF)
+if(NCNN_CUDA_STREAM_TESTS)
+    add_subdirectory(stream)
+endif()

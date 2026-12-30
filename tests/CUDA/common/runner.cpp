@@ -234,7 +234,7 @@ bool execute(const char* executable, Mode mode, const RunOptions& opt, const std
     }
     if (ok) fs::remove(dir, error);
     if (mode == Mode::perf)
-        std::puts("Times in ms. Speedup = VULKAN AVG / CUDA FINAL. CUDA FIRST and FINAL repeat the same implementation.");
+        std::puts("Times in us. Speedup = VULKAN AVG / CUDA FINAL. CUDA FIRST and FINAL repeat the same implementation.");
     return ok;
 }
 

@@ -1,6 +1,5 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
-// Exp CUDA layer implementation
 
 #include "exp_cuda.h"
 
@@ -13,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Exp_cuda::load_param(const ParamDict& pd)

@@ -27,7 +27,9 @@ static int test_cuda_absval_shapes()
 
 int run()
 {
-    return test_cuda_absval_shapes();
+    return test_cuda_absval_shapes()
+           || test_cuda_absval(make_input(ncnn::Mat(1025), 4.f))
+           || test_cuda_absval(make_input(ncnn::Mat(17, 3, 5), 0.f));
 }
 
 } // namespace test_cuda_absval

@@ -144,6 +144,27 @@ namespace ncnn {
             }
         }
 
+        // Fix a source channel and a vertical phase per grid row. A lane
+        // reads one adjacent triple and writes three coalesced output runs.
+        template<typename T>
+        __global__ void reorg_stride3_kernel(const T* __restrict__ bottom,
+                                             T* __restrict__ top,
+                                             int in_w, int outw, int spatial,
+                                             size_t in_cstep, size_t channel_step, size_t phase_step)
+        {
+            const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= (unsigned)spatial)
+                return;
+
+            const unsigned y = i / outw;
+            const unsigned x = i - y * outw;
+            const T* src = bottom + blockIdx.y * in_cstep + (y * 3 + blockIdx.z) * in_w + x * 3;
+            T* dst = top + blockIdx.y * channel_step + blockIdx.z * 3 * phase_step + i;
+            dst[0] = src[0];
+            dst[phase_step] = src[1];
+            dst[2 * phase_step] = src[2];
+        }
+
         template<typename T>
         __global__ void reorg_generic_kernel(const T* __restrict__ bottom,
                                              T* __restrict__ top,
@@ -250,6 +271,16 @@ namespace ncnn {
             }
             ret = reorg_check_launch();
         }
+        else if (stride == 3 && input_blob.c <= 65535)
+        {
+            const int spatial = output_blob.w * output_blob.h;
+            const size_t channel_step = mode == 0 ? output_blob.cstep * 9 : output_blob.cstep;
+            const size_t phase_step = mode == 0 ? output_blob.cstep : output_blob.cstep * input_blob.c;
+            const dim3 blocks_per_grid((spatial - 1) / threads_per_block + 1, input_blob.c, 3);
+            reorg_stride3_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                bottom, top, input_blob.w, output_blob.w, spatial, input_blob.cstep, channel_step, phase_step);
+            ret = reorg_check_launch();
+        }
         else if (stride == 4)
         {
             const size_t total = (size_t)input_blob.c * output_blob.h * output_blob.w;
@@ -286,6 +317,8 @@ namespace ncnn {
             return ret;
         }
 
+        if (input_blob.elemsize == 1u)
+            return launch_reorg<unsigned char, uchar2, uchar4>(input_blob, output_blob, stride, mode, stream);
         if (input_blob.elemsize == 2u)
             return launch_reorg<unsigned short, ushort2, ushort4>(input_blob, output_blob, stride, mode, stream);
 

@@ -125,7 +125,7 @@ namespace ncnn {
         if (i >= p.spatial)
             return;
 
-        const float3 uv = p.grid_fp32 ? read_grid<Axes>((const float*)grid, i, p) : read_grid<Axes>((const T*)grid, i, p);
+        const float3 uv = (sizeof(T) == 1 || p.grid_fp32) ? read_grid<Axes>((const float*)grid, i, p) : read_grid<Axes>((const T*)grid, i, p);
         const float sx = pixel_coord(uv.x, p.w, p.align_corner);
         const float sy = pixel_coord(uv.y, p.h, p.align_corner);
 
@@ -163,21 +163,23 @@ namespace ncnn {
             for (unsigned q = blockIdx.y; q < p.channels; q += gridDim.y)
             {
                 const T* image = input + q * p.input_cstep;
-                float v;
                 if constexpr (Mode == GridSample::Interpolation_NEAREST)
                 {
-                    v = read_pixel(image, x, y, z, p);
+                    T value{};
+                    if ((unsigned)x < (unsigned)p.w && (unsigned)y < (unsigned)p.h && (unsigned)z < (unsigned)p.d)
+                        value = image[(z * p.h + y) * p.w + x];
+                    output[q * p.output_cstep + i] = value;
                 }
                 else
                 {
-                    v = bilinear(image, x, y, z, ux - x, uy - y, p);
+                    float v = bilinear(image, x, y, z, ux - x, uy - y, p);
                     if constexpr (Axes == 3)
                     {
                         const float back = bilinear(image, x, y, z + 1, ux - x, uy - y, p);
                         v = blend(v, back, uz - z);
                     }
+                    output[q * p.output_cstep + i] = v;
                 }
-                output[q * p.output_cstep + i] = v;
             }
         }
     }
@@ -189,19 +191,22 @@ namespace ncnn {
         T* output = static_cast<T*>(output_blob.gpu_data);
         const dim3 threads_per_block(128);
         const dim3 blocks_per_grid((p.spatial + threads_per_block.x - 1) / threads_per_block.x, p.channels < 65535 ? p.channels : 65535);
-        if (sample_type == GridSample::Interpolation_BICUBIC)
-            gridsample_kernel<T, 2, GridSample::Interpolation_BICUBIC><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
-        else if (sample_type == GridSample::Interpolation_NEAREST)
+        if (sample_type == GridSample::Interpolation_NEAREST)
         {
             if (input_blob.dims == 3)
                 gridsample_kernel<T, 2, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
             else
                 gridsample_kernel<T, 3, GridSample::Interpolation_NEAREST><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
         }
-        else if (input_blob.dims == 3)
-            gridsample_kernel<T, 2, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
-        else
-            gridsample_kernel<T, 3, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
+        else if constexpr (sizeof(T) != 1)
+        {
+            if (sample_type == GridSample::Interpolation_BICUBIC)
+                gridsample_kernel<T, 2, GridSample::Interpolation_BICUBIC><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
+            else if (input_blob.dims == 3)
+                gridsample_kernel<T, 2, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
+            else
+                gridsample_kernel<T, 3, GridSample::Interpolation_BILINEAR><<<blocks_per_grid, threads_per_block, 0, stream>>>(input, grid.gpu_data, output, p);
+        }
     }
 
     int gridsample_cuda(const CudaMat& input_blob, const CudaMat& grid, CudaMat& output_blob,
@@ -223,7 +228,16 @@ namespace ncnn {
             padding_mode, align_corner, grid.elemsize == 4u, grid.refcount != 0
         };
 
-        if (input_blob.elemsize == 4u)
+        if (input_blob.elemsize == 1u)
+        {
+            if (!opt.use_int8_storage || sample_type != GridSample::Interpolation_NEAREST || !p.grid_fp32)
+            {
+                NCNN_LOGE("  *  CUDA GridSample forward failed  INT8 requires nearest sampling and an FP32 grid");
+                return -1;
+            }
+            launch_gridsample<signed char>(input_blob, grid, output_blob, sample_type, p, stream);
+        }
+        else if (input_blob.elemsize == 4u)
             launch_gridsample<float>(input_blob, grid, output_blob, sample_type, p, stream);
         else if (opt.use_bf16_storage)
             launch_gridsample<GridSampleBFloat>(input_blob, grid, output_blob, sample_type, p, stream);

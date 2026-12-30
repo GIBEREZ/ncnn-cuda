@@ -47,7 +47,16 @@ int run()
 {
     return 0
            || test_cuda_roialign_adaptive()
-           || test_cuda_roialign_fixed();
+           || test_cuda_roialign_fixed()
+           || test_cuda_roialign(RandomMat(56, 56, 9), 7, 2, 1, 1)
+           || test_cuda_roialign(RandomMat(112, 112, 5), 14, 0, 0, 0)
+           || test_cuda_roialign(RandomMat(33, 29, 3), 5, 1, 0, 1)
+           || test_cuda_roialign(RandomMat(33, 29, 5), 5, 3, 1, 0)
+           || test_cuda_roialign(RandomMat(33, 29, 5), 5, 0, 1, 1)
+           || test_cuda_roialign(RandomMat(7, 7, 1), 1, 2, 0, 0)
+           || test_cuda_roialign(RandomMat(19, 11, 3), 5, 0, 0, 0)
+           || test_cuda_roialign(RandomMat(20, 10, 3), 5, 0, 0, 0)
+           || test_cuda_roialign(RandomMat(20, 9, 3), 5, 0, 0, 1);
 }
 
 } // namespace test_cuda_roialign

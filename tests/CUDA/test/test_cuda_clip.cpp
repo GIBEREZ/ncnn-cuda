@@ -32,7 +32,11 @@ static int test_cuda_clip_lower_upper()
 
 int run()
 {
-    return test_cuda_clip_lower_upper();
+    return test_cuda_clip_lower_upper()
+           || test_layer(layer, {}, {}, make_input(ncnn::Mat(1), 0.f))
+           || test_cuda_clip(make_input(ncnn::Mat(33, 3), 4.f), -0.1234f, 0.5432f)
+           || test_cuda_clip(make_input(ncnn::Mat(9, 3, 5, 3), 4.f), 0.25f, 0.25f)
+           || test_cuda_clip(make_input(ncnn::Mat(1025), 4.f), -2.f, 1.5f);
 }
 
 } // namespace test_cuda_clip

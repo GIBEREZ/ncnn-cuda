@@ -23,6 +23,11 @@ namespace ncnn {
     int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                        int M, int N, int K, bool transA, bool transB, bool trans_output,
                        int broadcast_type_C, float alpha, float beta, float B_scale, CudaCompute& cmd, const Option& opt);
+
+    // Constant A supplies one FP32 quantization scale per logical row.
+    int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, const CudaMat& A_scales, CudaMat& output,
+                       int M, int N, int K, bool transA, bool transB, bool trans_output,
+                       int broadcast_type_C, float alpha, float beta, float B_scale, CudaCompute& cmd, const Option& opt);
 #endif // NCNN_INT8
 
 #if NCNN_WEIGHT_QUANT
@@ -75,9 +80,11 @@ namespace ncnn {
         GemmWeightQuantization quant;
         Mat host_scales;
         Mat host_input_scales;
-        CudaMat model_scales;
         CudaMat model_input_scales;
 #endif // NCNN_WEIGHT_QUANT
+#if NCNN_INT8 || NCNN_WEIGHT_QUANT
+        CudaMat model_scales;
+#endif
         static Storage pipeline_storage(const Option& opt);
         int multiply(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
                      int M, int N, int K, int broadcast, CudaCompute& cmd, const Option& opt) const;

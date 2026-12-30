@@ -13,6 +13,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int MemoryData_cuda::load_param(const ParamDict& pd)

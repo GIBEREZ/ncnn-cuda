@@ -34,7 +34,15 @@ static int test_cuda_convolutiondepthwise1d_groups()
     return 0
            || test_cuda_convolutiondepthwise1d(RandomMat(13, 4), 4, 3, 1, 4)
            || test_cuda_convolutiondepthwise1d(RandomMat(13, 4), 4, 3, 2, 2)
-           || test_cuda_convolutiondepthwise1d(RandomMat(13, 4), 8, 1, 1, 2);
+           || test_cuda_convolutiondepthwise1d(RandomMat(13, 4), 8, 1, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(7, 32), 8, 5, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(8, 32), 8, 5, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(31, 30), 10, 3, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(32, 32), 10, 3, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(33, 34), 10, 3, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(112, 64), 64, 5, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(255, 64), 64, 5, 1, 2)
+           || test_cuda_convolutiondepthwise1d(RandomMat(256, 64), 64, 5, 1, 2);
 }
 
 int run()

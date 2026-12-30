@@ -34,6 +34,19 @@ int run()
     perf_convolution(RandomMat(55, 57, 32), 32, 3, 1);
     perf_convolution(RandomMat(28, 28, 64), 64, 3, 2);
 
+    // The original adapter supplies floating weights only. Run the same
+    // geometries with signed kernels and a scale per output channel.
+    if (current_precision() == Precision::int8)
+    {
+        perf_convolution(RandomMat(224, 224, 3), 64, 7, 2);
+        perf_convolution(RandomMat(56, 56, 64), 64, 3, 1);
+        perf_convolution(RandomMat(28, 28, 128), 128, 3, 1);
+        perf_convolution(RandomMat(14, 14, 256), 256, 3, 1);
+        perf_convolution(RandomMat(7, 7, 512), 512, 3, 1);
+        perf_convolution(RandomMat(56, 56, 64), 128, 3, 2);
+        perf_convolution(RandomMat(56, 56, 64), 256, 1, 1);
+    }
+
     return 0;
 }
 

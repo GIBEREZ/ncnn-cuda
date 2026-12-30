@@ -79,10 +79,19 @@ Timing measure_vk(const LayerCase& c, const char* cuda_uuid, bool& same_device)
         p.opt.use_cooperative_matrix = device->info.support_cooperative_matrix();
     }
     const bool w8a8 = gemm_w8a8(c.layer, pd);
-    p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer) || w8a8;
-    if (w8a8)
+    // Gemm dynamically quantizes floating activations. Only raw byte inputs
+    // need the layer's explicit INT8 input-storage flag.
+    const bool quantized_gemm = std::string_view(c.layer) == "Gemm" && quantized_model(c.layer, pd);
+    bool floating_gemm = quantized_gemm;
+    if (quantized_gemm)
     {
+        for (const Mat& input : c.inputs)
+            if (input.elembits() == 8) floating_gemm = false;
         p.opt.use_int8_inference = true;
+    }
+    p.opt.use_int8_storage = c.precision == Precision::int8 || native_quantization(c.layer) || quantized_gemm;
+    if (quantized_gemm && pd.get(18, 0) != 901)
+    {
         p.opt.use_int8_arithmetic = device->info.support_int8_arithmetic();
         p.opt.use_cooperative_matrix = device->info.support_int8_cooperative_matrix();
     }
@@ -92,7 +101,7 @@ Timing measure_vk(const LayerCase& c, const char* cuda_uuid, bool& same_device)
     if (p.op->load_param(pd) != 0) return fail("Vulkan load_param");
     if (!p.op->support_vulkan) return skip("unsupported Vulkan parameters");
     // DeepCopy's Vulkan shader copies sfp values and requires explicit INT8 support for byte inputs.
-    if (c.precision == Precision::int8 && !native_quantization(c.layer) && !p.op->support_int8_storage &&
+    if (c.precision == Precision::int8 && !native_quantization(c.layer) && !floating_gemm && !p.op->support_int8_storage &&
         !named(c.layer, {"Flatten", "Padding", "MemoryData", "Noop", "Split"})) return skip("no Vulkan INT8 shader for these parameters");
     for (const Mat& weight : c.weights)
         if (weight.empty()) return fail("Vulkan host weights");

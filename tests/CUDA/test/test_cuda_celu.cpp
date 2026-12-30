@@ -31,7 +31,11 @@ static int test_cuda_celu_alpha()
 
 int run()
 {
-    return test_cuda_celu_alpha();
+    return test_cuda_celu_alpha()
+           || test_layer(layer, {}, {}, make_input(ncnn::Mat(1), 0.f))
+           || test_cuda_celu(make_input(ncnn::Mat(33, 3), 4.f), 0.1f)
+           || test_cuda_celu(make_input(ncnn::Mat(9, 3, 5, 3), 0.5f), -1.f)
+           || test_cuda_celu(make_input(ncnn::Mat(1025), 0.25f), 4.f);
 }
 
 } // namespace test_cuda_celu

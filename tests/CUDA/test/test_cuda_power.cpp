@@ -33,7 +33,16 @@ static int test_cuda_power_power_scale_shift()
 
 int run()
 {
-    return test_cuda_power_power_scale_shift();
+    int ret = test_cuda_power_power_scale_shift();
+    for (float exponent : {0.f, 1.f, 2.f, 3.f, -1.f, 0.5f, 1.25f})
+    {
+        ret |= test_cuda_power(make_input(ncnn::Mat(7, 3, 5)), exponent, 0.5f, 1.f);
+        ret |= test_cuda_power(make_input(ncnn::Mat(64, 32, 3, 7)), exponent, 0.5f, 1.f);
+    }
+    ret |= test_cuda_power(RandomMat(1), 0.f, 0.f, 0.f);
+    ret |= test_cuda_power(RandomMat(17, 11), 3.f, -0.5f, 0.f);
+    ret |= test_cuda_power(RandomMat(257, 13, 7), 2.f, -0.75f, 0.25f);
+    return ret;
 }
 
 } // namespace test_cuda_power

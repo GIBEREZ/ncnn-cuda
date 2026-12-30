@@ -21,6 +21,8 @@ int run()
 {
     perf_concat(RandomMat(57, 55, 32), RandomMat(57, 55, 64), 0);
     perf_concat(RandomMat(128, 1024), RandomMat(64, 1024), 1);
+    perf_concat(RandomMat(28, 56, 64), RandomMat(20, 56, 64), -1);
+    perf_concat(RandomMat(31, 55, 64), RandomMat(21, 55, 64), -1);
 
     return 0;
 }

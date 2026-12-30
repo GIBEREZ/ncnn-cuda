@@ -527,6 +527,76 @@ static int pooling_typed(const Pooling& layer, const CudaMat& input_blob, CudaMa
                                        outw, outh, border_w, border_h, padding.wtail, padding.htail, stream);
 }
 
+// Max pooling selects an existing signed code. Padding is the lowest code,
+// including a window wholly outside the image. Channel padding is never read.
+static __global__ void pooling_global_int8_kernel(const signed char* input, signed char* output,
+                                                   int size, size_t cstep, int channels)
+{
+    const int q = blockIdx.x * blockDim.y + threadIdx.y;
+    if (q >= channels)
+        return;
+
+    const signed char* plane = input + q * cstep;
+    int value = -128;
+    for (int i = threadIdx.x; i < size; i += 32)
+        value = max(value, (int)plane[i]);
+    for (int offset = 16; offset; offset >>= 1)
+        value = max(value, __shfl_down_sync(0xffffffff, value, offset));
+    if (threadIdx.x == 0)
+        output[q] = (signed char)value;
+}
+
+template<bool Adaptive>
+static __global__ void pooling_int8_kernel(const signed char* input, signed char* output,
+                                           int w, int h, size_t cstep, int outw, int outh, size_t out_cstep,
+                                           int kw, int kh, int sw, int sh, int left, int top)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= outw || y >= outh)
+        return;
+
+    const int sx = Adaptive ? w * x / outw : x * sw - left;
+    const int sy = Adaptive ? h * y / outh : y * sh - top;
+    const int ex = Adaptive ? (w * (x + 1) + outw - 1) / outw : min(w, sx + kw);
+    const int ey = Adaptive ? (h * (y + 1) + outh - 1) / outh : min(h, sy + kh);
+    const signed char* plane = input + blockIdx.z * cstep;
+    int value = -128;
+    for (int iy = max(0, sy); iy < ey; iy++)
+        for (int ix = max(0, sx); ix < ex; ix++)
+            value = max(value, (int)plane[iy * w + ix]);
+    output[blockIdx.z * out_cstep + y * outw + x] = (signed char)value;
+}
+
+static int pooling_int8(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const PoolingCudaPadding& padding, cudaStream_t stream)
+{
+    const signed char* input = static_cast<const signed char*>(input_blob.gpu_data);
+    signed char* output = static_cast<signed char*>(output_blob.gpu_data);
+    const int w = input_blob.w;
+    const int h = input_blob.h;
+    const int outw = output_blob.w;
+    const int outh = output_blob.h;
+    if (layer.global_pooling)
+    {
+        const dim3 threads_per_block(32, 4);
+        const int blocks_per_grid = (input_blob.c + 3) / 4;
+        pooling_global_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(input, output, w * h, input_blob.cstep, input_blob.c);
+    }
+    else
+    {
+        const dim3 threads_per_block(16, 8);
+        const dim3 blocks_per_grid((outw + 15) / 16, (outh + 7) / 8, input_blob.c);
+        if (layer.adaptive_pooling)
+            pooling_int8_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep, 0, 0, 0, 0, 0, 0);
+        else
+            pooling_int8_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                input, output, w, h, input_blob.cstep, outw, outh, output_blob.cstep,
+                layer.kernel_w, layer.kernel_h, layer.stride_w, layer.stride_h, padding.left, padding.top);
+    }
+    return pooling_check_launch();
+}
+
 int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& output_blob, const PoolingCudaPadding& padding, CudaCompute& cmd, const Option& opt)
 {
     cudaStream_t stream = nullptr;
@@ -537,6 +607,8 @@ int pooling_cuda(const Pooling& layer, const CudaMat& input_blob, CudaMat& outpu
         return ret;
     }
 
+    if (input_blob.elemsize == 1u && opt.use_int8_storage && layer.pooling_type == Pooling::PoolMethod_MAX)
+        return pooling_int8(layer, input_blob, output_blob, padding, stream);
     if (input_blob.elemsize == 4u)
         return pooling_typed<float>(layer, input_blob, output_blob, padding, stream);
     if (input_blob.elemsize == 2u && opt.use_bf16_storage)

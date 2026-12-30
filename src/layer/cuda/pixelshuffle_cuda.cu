@@ -194,6 +194,8 @@ int pixelshuffle_cuda(const CudaMat& input_blob, CudaMat& output_blob, int upsca
         return ret;
     }
 
+    if (input_blob.elemsize == 1u)
+        return launch_pixelshuffle<unsigned char, uchar2, uchar4>(input_blob, output_blob, upscale_factor, mode, stream);
     if (input_blob.elemsize == 2u)
         return launch_pixelshuffle<unsigned short, ushort2, ushort4>(input_blob, output_blob, upscale_factor, mode, stream);
 

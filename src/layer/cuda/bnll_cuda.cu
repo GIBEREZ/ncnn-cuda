@@ -5,68 +5,87 @@
 
 #if NCNN_CUDA
 
+#include <cuda_fp16.h>
+#include <type_traits>
+
 namespace ncnn {
 
-    __device__ __forceinline__ float bnll_activation(float x)
+    template<typename T>
+    static __device__ __forceinline__ T bnll_value(T value)
     {
-        if (x > 0.0f)
-        {
-            if (x > 20.0f)
-                return x;
-            return x + log1pf(expf(-x));
-        }
-        if (x < -20.0f)
-            return 0.0f;
-        return log1pf(expf(x));
+        constexpr bool bf16 = std::is_same<T, unsigned short>::value;
+        float x;
+        if constexpr (bf16)
+            x = __uint_as_float((unsigned int)value << 16);
+        else
+            x = (float)value;
+
+        // Keep the exponential argument nonpositive for both signs.
+        const float y = fmaxf(x, 0.f) + __logf(1.f + __expf(-fabsf(x)));
+        if constexpr (bf16)
+            return (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16);
+        else
+            return (T)y;
     }
 
-    __device__ __forceinline__ float bnll_activation_fast(float x)
+    template<typename T>
+    struct alignas(16) BNLLVector
     {
-        const float threshold = 20.0f;
-        if (x > threshold)
-            return x;
-        if (x < -threshold)
-            return 0.0f;
+        static constexpr int lanes = 16 / sizeof(T);
+        T v[lanes];
+    };
 
-        return x > 0.0f ? x + log1pf(__expf(-x)) : log1pf(__expf(x));
-    }
-
-    __global__ void bnll_inplace_kernel(float* input, const int Number)
+    template<typename T>
+    static __global__ void bnll_inplace_kernel(BNLLVector<T>* output, int count)
     {
-        unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        unsigned int idxElement = idx * 4;
-        if (idxElement >= Number)
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
             return;
 
-        if (idxElement + 3 < Number)
+        BNLLVector<T> values = output[i];
+        #pragma unroll
+        for (int j = 0; j < BNLLVector<T>::lanes; j++)
+            values.v[j] = bnll_value(values.v[j]);
+        output[i] = values;
+    }
+
+    template<typename T>
+    static __global__ void bnll_view_kernel(T* output, int count, int plane, size_t output_step)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / plane;
+        const int j = i - q * plane;
+        T& value = output[q * output_step + j];
+        value = bnll_value(value);
+    }
+
+    template<typename T>
+    static void bnll_launch(CudaMat& input_blob, cudaStream_t stream)
+    {
+        const int threads_per_block = 128;
+        if (input_blob.refcount)
         {
-            const float4 vec_in = *reinterpret_cast<const float4*>(input + idxElement);
-
-            float4 vec_out;
-            vec_out.x = bnll_activation(vec_in.x);
-            vec_out.y = bnll_activation(vec_in.y);
-            vec_out.z = bnll_activation(vec_in.z);
-            vec_out.w = bnll_activation(vec_in.w);
-
-            *reinterpret_cast<float4*>(input + idxElement) = vec_out;
+            using Vector = BNLLVector<T>;
+            const int count = input_blob.total() / Vector::lanes;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            bnll_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<Vector*>(input_blob.gpu_data), count);
         }
         else
         {
-#pragma unroll
-            for (int i = 0; i < 4; i++)
-            {
-                int pos = idxElement + i;
-                if (pos < Number)
-                {
-                    input[pos] = bnll_activation(input[pos]);
-                }
-            }
+            const int plane = input_blob.w * input_blob.h * input_blob.d;
+            const int count = plane * input_blob.c;
+            const int blocks_per_grid = (count - 1) / threads_per_block + 1;
+            bnll_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<T*>(input_blob.gpu_data), count, plane, input_blob.cstep);
         }
     }
 
     int bnll_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
     {
-        (void)opt;
         cudaStream_t stream = nullptr;
         const int ret = cmd.get_stream(stream);
         if (ret != 0)
@@ -75,14 +94,18 @@ namespace ncnn {
             return ret;
         }
 
-        int size = input_blob.total();
+        if (input_blob.elemsize == sizeof(float))
+            bnll_launch<float>(input_blob, stream);
+        else if (input_blob.elemsize == 2u && opt.use_bf16_storage)
+            bnll_launch<unsigned short>(input_blob, stream);
+        else if (input_blob.elemsize == 2u && opt.use_fp16_storage)
+            bnll_launch<__half>(input_blob, stream);
+        else
+        {
+            NCNN_LOGE("  *  CUDA BNLL inplace failed  expected FP32, FP16 or BF16 with matching storage options");
+            return -1;
+        }
 
-        int threads_per_block = 256;
-        int vec_size = 16 / input_blob.elemsize;
-        int total_threads_needed = (size + vec_size - 1) / vec_size;
-        int blocks_per_grid = (total_threads_needed + threads_per_block - 1) / threads_per_block;
-
-        bnll_inplace_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(static_cast<float*>(input_blob.gpu_data), size);
         const cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess)
         {

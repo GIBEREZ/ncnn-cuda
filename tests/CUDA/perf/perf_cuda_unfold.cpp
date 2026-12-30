@@ -25,6 +25,9 @@ int run()
 {
     perf_unfold(RandomMat(55, 57, 32), 3, 1, 1, 1);
     perf_unfold(RandomMat(112, 112, 16), 3, 1, 2, -233);
+    perf_unfold(RandomMat(56, 56, 64), 1, 1, 1, 0);
+    perf_unfold(RandomMat(55, 57, 64), 1, 1, 1, 0);
+    perf_unfold(RandomMat(55, 57, 32), 5, 1, 2, 2);
 
     return 0;
 }

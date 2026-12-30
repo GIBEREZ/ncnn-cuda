@@ -25,8 +25,29 @@ static void perf_interp(const ncnn::Mat& a, int resize_type, float height_scale,
                resize_type, height_scale, width_scale);
 }
 
+static ncnn::Mat signed_codes(ncnn::Mat a)
+{
+    const int size = a.w * a.h * a.d;
+    for (int q = 0; q < a.c; q++)
+    {
+        signed char* p = static_cast<signed char*>(a.data) + q * a.cstep;
+        for (int i = 0; i < size; i++)
+            p[i] = q == 0 && a.c > 1 ? -128 : (signed char)(((i * 37 + q * 53) & 255) - 128);
+        for (size_t i = size; i < a.cstep; i++)
+            p[i] = 127;
+    }
+    return a;
+}
+
 int run()
 {
+    if (current_precision() == Precision::int8)
+    {
+        perf_interp(signed_codes(ncnn::Mat(56, 56, 64, (size_t)1u)), 1, 2.f, 2.f);
+        perf_interp(signed_codes(ncnn::Mat(57, 55, 32, (size_t)1u)), 1, 1.5f, 1.75f);
+        return 0;
+    }
+
     perf_interp(make_input(ncnn::Mat(56, 56, 64)), 1, 2.f, 2.f);
     perf_interp(make_input(ncnn::Mat(28, 28, 128)), 2, 2.f, 2.f);
     perf_interp(make_input(ncnn::Mat(56, 56, 64)), 3, 0.5f, 0.5f);

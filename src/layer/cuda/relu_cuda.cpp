@@ -19,6 +19,7 @@ namespace ncnn {
     int ReLU_cuda::load_param(const ParamDict& pd)
     {
         slope = pd.get(0, 0.f);
+        support_int8_storage = slope == 0.f;
         return 0;
     }
 

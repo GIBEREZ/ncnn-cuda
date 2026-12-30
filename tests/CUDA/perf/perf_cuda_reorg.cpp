@@ -40,6 +40,9 @@ int run()
     perf_reorg(64, 64, 32, 2, 1);
     perf_reorg(45, 45, 64, 3, 0);
     perf_reorg(45, 45, 64, 3, 1);
+    perf_reorg(65, 63, 32, 2, 0);
+    perf_reorg(64, 64, 32, 4, 1);
+    perf_reorg(65, 65, 32, 5, 0);
     return 0;
 }
 

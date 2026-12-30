@@ -27,6 +27,11 @@ int run()
     perf_tile(make_input(ncnn::Mat(28, 28, 128)), 1, 2);
     perf_tile(make_input(ncnn::Mat(28, 28, 32)), 2, 4);
     perf_tile(make_input(ncnn::Mat(100000)), 0, 2);
+
+    ncnn::ParamDict pd;
+    pd.set(2, IntArray(1, 2, 3));
+    perf_layer(layer, pd, {}, make_input(ncnn::Mat(32, 35, 64), 127.f), "repeats=[1,2,3]");
+    perf_layer(layer, pd, {}, make_input(ncnn::Mat(31, 35, 64), 127.f), "repeats=[1,2,3]");
     return 0;
 }
 

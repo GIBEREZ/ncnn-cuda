@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int CumulativeSum_cuda::load_param(const ParamDict& pd)
@@ -30,9 +32,9 @@ namespace ncnn {
             return -100;
         }
 
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.dims != 1 && (axis < -input_blob.dims || axis >= input_blob.dims))
         {
-            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  expected FP32 input");
+            NCNN_LOGE("  *  CUDA CumulativeSum inplace failed  invalid axis=%d for dims=%d", axis, input_blob.dims);
             return -1;
         }
 

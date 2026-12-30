@@ -47,11 +47,11 @@ const char* status_name(Status status)
     }
 }
 
-std::string milliseconds(const Timing& t)
+std::string microseconds(const Timing& t)
 {
     if (t.status != Status::passed) return status_name(t.status);
     char text[64];
-    std::snprintf(text, sizeof(text), "%.6f", t.ms);
+    std::snprintf(text, sizeof(text), "%.2f", t.ms * 1000.0);
     return text;
 }
 
@@ -225,12 +225,12 @@ int record_case(Session& s, const std::string& parameters, int pack, const CaseO
         const std::string params = parameters + " pack=" + std::to_string(pack) + " " + r.info.model + reason;
         if (s.options.details)
             std::printf("%-36s %12s %12s %12s %12s %10s  %s %s storage=%s op=%s acc=%s\n", label.c_str(),
-                        milliseconds(r.cpu).c_str(), milliseconds(r.vulkan).c_str(), milliseconds(r.cuda).c_str(),
-                        milliseconds(r.cuda_repeat).c_str(), speedup, status, params.c_str(), r.info.storage.c_str(), op, acc);
+                        microseconds(r.cpu).c_str(), microseconds(r.vulkan).c_str(), microseconds(r.cuda).c_str(),
+                        microseconds(r.cuda_repeat).c_str(), speedup, status, params.c_str(), r.info.storage.c_str(), op, acc);
         else
             std::printf("%-30s %-6s %-15s %-12s %-13s %12s %12s %12s %10s  %s\n",
-                        label.c_str(), status, r.info.storage.c_str(), op, acc, milliseconds(r.cpu).c_str(),
-                        milliseconds(r.vulkan).c_str(), milliseconds(r.cuda_repeat).c_str(), speedup, params.c_str());
+                        label.c_str(), status, r.info.storage.c_str(), op, acc, microseconds(r.cpu).c_str(),
+                        microseconds(r.vulkan).c_str(), microseconds(r.cuda_repeat).c_str(), speedup, params.c_str());
     }
     else if (s.options.details || failure || skipped)
         std::printf("%s %s %s hint=%d %s CPU=%s CUDA=%s Vulkan=%s same_gpu=%d storage=%s op=%s acc=%s max_abs=%.9g%s\n",

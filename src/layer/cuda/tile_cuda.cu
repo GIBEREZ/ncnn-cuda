@@ -76,10 +76,10 @@ __global__ void tile_copy_kernel(const T* __restrict__ input_blob,
                                       int repeat_d)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    if (x >= out_w)
+    const unsigned row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= out_w || row >= (unsigned)(out_h * out_d))
         return;
 
-    const int row = blockIdx.y;
     const int q = blockIdx.z;
     const int oz = out_d == 1 ? 0 : row / out_h;
     const int oy = out_d == 1 ? row : row - oz * out_h;
@@ -152,17 +152,21 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     const size_t in_cstep = input_blob.cstep / vector_width;
     const size_t out_cstep = output_blob.cstep / vector_width;
 
-    const int threads_per_block = 256;
-    const int blocks_x = 1 + (out_w - 1) / threads_per_block;
+    // Assign a warp or less per short row and cover several rows in a block.
+    const unsigned width = out_w <= 8 ? 8 : out_w <= 16 ? 16 : out_w <= 32 ? 32 : out_w <= 64 ? 64 : 128;
+    const unsigned height = 128 / width;
+    const unsigned blocks_x = (out_w - 1) / width + 1;
     const int rows = output_blob.d * output_blob.h;
 
     const T* src = static_cast<const T*>(input_blob.gpu_data);
     T* dst = static_cast<T*>(output_blob.gpu_data);
 
     // clang-format off
-    if (rows <= 65535 && output_blob.c <= 65535)
+    const unsigned blocks_y = (rows - 1) / height + 1;
+    if (blocks_y <= 65535 && output_blob.c <= 65535)
     {
-        const dim3 blocks_per_grid(blocks_x, rows, output_blob.c);
+        const dim3 threads_per_block(width, height);
+        const dim3 blocks_per_grid(blocks_x, blocks_y, output_blob.c);
         tile_copy_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst,
                                                   in_w, input_blob.h, input_blob.d, input_blob.c, in_cstep,
                                                   out_w, output_blob.h, output_blob.d, out_cstep,
@@ -170,6 +174,7 @@ int tile_cuda_launch(const CudaMat& input_blob, CudaMat& output_blob, int repeat
     }
     else
     {
+        const int threads_per_block = 256;
         const unsigned total = (unsigned)out_w * rows * output_blob.c;
         const int blocks_per_grid = (int)((total + threads_per_block - 1) / threads_per_block);
         tile_copy_flat_kernel<T><<<blocks_per_grid, threads_per_block, 0, stream>>>(src, dst,
@@ -227,12 +232,20 @@ int tile_cuda(const CudaMat& input_blob, CudaMat& output_blob, int repeat_w, int
             return tile_repeat_contiguous<uint2>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
         if ((alignment & 3) == 0)
             return tile_repeat_contiguous<unsigned>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
-        return tile_repeat_contiguous<unsigned short>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
+        if ((alignment & 1) == 0)
+            return tile_repeat_contiguous<unsigned short>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
+        return tile_repeat_contiguous<unsigned char>(input_blob, output_blob, count_bytes, span_bytes, repeats, stream);
     }
 
     // Mixed axes and pitched channels gather each valid output directly.
     // No channel padding is read or written, including for offset views.
     const bool vectorized = tile_cuda_use_vector(input_blob, output_blob);
+    if (input_blob.elemsize == 1u)
+    {
+        if (vectorized)
+            return tile_cuda_launch<uchar4>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
+        return tile_cuda_launch<unsigned char>(input_blob, output_blob, repeat_w, repeat_h, repeat_d, stream);
+    }
     if (input_blob.elemsize == 2u)
     {
         if (vectorized)

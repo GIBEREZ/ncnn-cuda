@@ -67,6 +67,16 @@ namespace ncnn {
             model_input_scales.release();
         }
 #endif // NCNN_WEIGHT_QUANT
+#if NCNN_INT8
+        if (weight_storage == WeightINT8)
+        {
+            weight_storage = Unprepared;
+            model_A.release();
+            model_B.release();
+            model_C.release();
+            model_scales.release();
+        }
+#endif // NCNN_INT8
         one_blob_only = false;
         support_int8_storage = false;
         const int term = pd.get(18, 0);
@@ -91,10 +101,11 @@ namespace ncnn {
             return -1;
         }
 
-        if (quantize_term == 2 && (constantA || constantB != 1 || output_elempack > 1
-                                  || (transA != 0 && transA != 1) || (transB != 0 && transB != 1)))
+        if (quantize_term == 2 && (output_elempack > 1 || (constantA != 0 && constantA != 1)
+                                  || (constantB != 0 && constantB != 1) || (transA != 0 && transA != 1)
+                                  || (transB != 0 && transB != 1)))
         {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed  INT8 requires dynamic A, constant B and pack1 output");
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid INT8 matrix layout or output packing");
             return -1;
         }
 
@@ -473,36 +484,87 @@ namespace ncnn {
 #endif // NCNN_WEIGHT_QUANT
 
 #if NCNN_INT8
+    static int gemm_load_int8_matrix(const ModelBin& mb, Mat& matrix, int rows, int K, bool transpose, const char* operand)
+    {
+        const int width = transpose ? rows : K;
+        const int height = transpose ? K : rows;
+        const Mat data = mb.load(width, height, 0);
+        if (data.empty() || data.elemsize != 1u || data.elempack != 1 || data.dims != 2 || data.n != 1
+            || data.w != width || data.h != height)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  expected signed INT8 matrix %s", operand);
+            return -100;
+        }
+
+        // Store constant operands as contiguous K rows, irrespective of the
+        // serialized layout. Quantization scales always refer to logical rows.
+        if (!transpose)
+        {
+            matrix = data;
+            return gemm_cuda_keep_matrix(matrix, operand, false);
+        }
+        matrix.create(K, rows, (size_t)1u);
+        if (matrix.empty())
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  INT8 %s transpose allocation failed", operand);
+            return -100;
+        }
+        for (int i = 0; i < rows; i++)
+        {
+            signed char* dst = matrix.row<signed char>(i);
+            for (int k = 0; k < K; k++)
+                dst[k] = data.row<const signed char>(k)[i];
+        }
+        return 0;
+    }
+
+    static int gemm_load_int8_scales(const ModelBin& mb, Mat& scales, int count, const char* operand)
+    {
+        scales = mb.load(count, 1);
+        if (scales.empty() || scales.elemsize != 4u || scales.elempack != 1 || scales.dims != 1 || scales.w != count || scales.n != 1)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_model failed  expected %d INT8 scales for %s", count, operand);
+            return -100;
+        }
+        for (int i = 0; i < count; ++i)
+        {
+            if (!isfinite(scales[i]) || scales[i] <= 0.f)
+            {
+                NCNN_LOGE("  *  CUDA Gemm load_model failed  invalid INT8 scale for %s at %d", operand, i);
+                return -100;
+            }
+        }
+        return 0;
+    }
+
     int Gemm_cuda::load_model_int8(const ModelBin& mb)
     {
-        // The serialized order is B, optional C, then the FP32 scale.
-        // Validate the scale before indexing it, including truncated models.
-        const Mat B = transB ? mb.load(constantK, constantN, 0) : mb.load(constantN, constantK, 0);
-        if (B.empty() || B.elemsize != 1u || B.elempack != 1 || B.dims != 2 || B.n != 1
-            || B.w != (transB ? constantK : constantN) || B.h != (transB ? constantN : constantK))
+        // ModelBin serializes only the constant matrices, in A/B/C order,
+        // followed by the M scales of A and the single scale of B.
+        int ret = 0;
+        if (constantA)
+            ret = gemm_load_int8_matrix(mb, A_data, constantM, constantK, transA, "A");
+        if (!ret && constantB)
+            ret = gemm_load_int8_matrix(mb, B_data, constantN, constantK, !transB, "B");
+        if (!ret && constantC && constant_broadcast_type_C != -1)
         {
-            NCNN_LOGE("  *  CUDA Gemm load_model failed  expected signed INT8 matrix B");
-            return -100;
+            ret = gemm_cuda_load_bias(mb, C_data, constant_broadcast_type_C, constantM, constantN);
+            if (!ret)
+                ret = gemm_cuda_keep_matrix(C_data, "C", false);
         }
-
-        Mat bias;
-        if (constantC && gemm_cuda_load_bias(mb, bias, constant_broadcast_type_C, constantM, constantN))
-            return -100;
-
-        const Mat scale = mb.load(1, 1);
-        if (scale.empty() || scale.elemsize != 4u || scale.elempack != 1 || scale.dims != 1 || scale.w != 1 || scale.n != 1
-            || !isfinite(scale[0]) || scale[0] <= 0.f)
+        if (!ret && constantA)
         {
-            NCNN_LOGE("  *  CUDA Gemm load_model failed  expected one positive finite INT8 weight scale");
-            return -100;
+            ret = gemm_load_int8_scales(mb, A_data_int8_scales, constantM, "A");
+            if (!ret)
+                ret = gemm_cuda_keep_matrix(A_data_int8_scales, "A scales", false);
         }
-
-        B_data = B;
-        C_data = bias;
-        B_data_int8_scale = scale[0];
-        int ret = gemm_cuda_keep_matrix(B_data, "B", false);
-        if (ret == 0 && !C_data.empty())
-            ret = gemm_cuda_keep_matrix(C_data, "C", false);
+        if (!ret && constantB)
+        {
+            Mat scale;
+            ret = gemm_load_int8_scales(mb, scale, 1, "B");
+            if (!ret)
+                B_data_int8_scale = scale[0];
+        }
         return ret;
     }
 #endif // NCNN_INT8
@@ -516,10 +578,16 @@ namespace ncnn {
         A_data.release();
         B_data.release();
         C_data.release();
+#if NCNN_INT8 || NCNN_WEIGHT_QUANT
+        model_scales.release();
+#endif
+#if NCNN_INT8
+        A_data_int8_scales.release();
+        B_data_int8_scale = 1.f;
+#endif
 #if NCNN_WEIGHT_QUANT
         host_scales.release();
         host_input_scales.release();
-        model_scales.release();
         model_input_scales.release();
         if (quantize_term >= 400)
             return load_weight_model(mb);
@@ -574,7 +642,8 @@ namespace ncnn {
 #if NCNN_INT8
         if (quantize_term == 2)
         {
-            if (!opt.use_int8_inference || B_data.empty())
+            if (!opt.use_int8_inference || (constantA && (A_data.empty() || A_data_int8_scales.empty()))
+                || (constantB && B_data.empty()))
             {
                 NCNN_LOGE("  *  CUDA Gemm create_pipeline failed  INT8 inference disabled or weights missing");
                 return -1;
@@ -610,8 +679,11 @@ namespace ncnn {
         upload.use_bf16_storage = false;
         CudaMat uploaded_A, uploaded_B, uploaded_C;
         const Mat* weight_B = &B_data;
+#if NCNN_INT8 || NCNN_WEIGHT_QUANT
+        CudaMat uploaded_scales;
+#endif
 #if NCNN_WEIGHT_QUANT
-        CudaMat uploaded_scales, uploaded_input_scales;
+        CudaMat uploaded_input_scales;
         const bool compact_w6 = quantize_term == 600 && !transA && constantK % 32 == 0 && B_data.w == constantK / 2;
         Mat packed_B;
         if (compact_w6)
@@ -625,7 +697,11 @@ namespace ncnn {
 #endif // NCNN_WEIGHT_QUANT
         int ret = 0;
         if (constantA)
-            ret = gemm_cuda_upload(A_data, uploaded_A, "A", narrow, bf16, 4u, cmd, upload);
+            ret = gemm_cuda_upload(A_data, uploaded_A, "A", narrow, bf16, quantized ? 1u : 4u, cmd, upload);
+#if NCNN_INT8
+        if (ret == 0 && constantA && storage == WeightINT8)
+            ret = gemm_cuda_upload(A_data_int8_scales, uploaded_scales, "A scales", false, false, 4u, cmd, upload);
+#endif // NCNN_INT8
         if (ret == 0 && constantB)
             ret = gemm_cuda_upload(*weight_B, uploaded_B, "B", narrow, bf16, quantized ? 1u : 4u, cmd, upload);
         if (ret == 0 && constantC && constant_broadcast_type_C != -1)
@@ -651,8 +727,10 @@ namespace ncnn {
         model_A = uploaded_A;
         model_B = uploaded_B;
         model_C = uploaded_C;
-#if NCNN_WEIGHT_QUANT
+#if NCNN_INT8 || NCNN_WEIGHT_QUANT
         model_scales = uploaded_scales;
+#endif
+#if NCNN_WEIGHT_QUANT
         model_input_scales = uploaded_input_scales;
 #endif // NCNN_WEIGHT_QUANT
         weight_storage = storage;
@@ -661,6 +739,9 @@ namespace ncnn {
             A_data.release();
             B_data.release();
             C_data.release();
+#if NCNN_INT8
+            A_data_int8_scales.release();
+#endif
 #if NCNN_WEIGHT_QUANT
             host_scales.release();
             host_input_scales.release();
@@ -727,8 +808,8 @@ namespace ncnn {
 #if NCNN_INT8
         if (quantize_term == 2)
         {
-            const int ret = gemm_cuda_int8(A, B, C, output, M, N, K, transA, transB, output_transpose,
-                                            broadcast, alpha, beta, B_data_int8_scale, cmd, opt);
+            const int ret = gemm_cuda_int8(A, B, C, model_scales, output, M, N, K, !constantA && transA, constantB || transB,
+                                            output_transpose, broadcast, alpha, beta, constantB ? B_data_int8_scale : 1.f, cmd, opt);
             if (ret != 0)
             {
                 NCNN_LOGE("  *  CUDA Gemm forward failed  gemm_cuda_int8 returned %d", ret);
@@ -788,7 +869,7 @@ namespace ncnn {
         const bool bf16 = storage == WeightBF16;
         const bool narrow_weights = bf16 || storage == WeightFP16;
         const size_t weight_size = storage == WeightINT8 || storage == WeightQuantized ? 1u : narrow_weights ? 2u : 4u;
-        const size_t elemsize = has_dynamic ? input_size : weight_size;
+        const size_t elemsize = has_dynamic ? input_size : storage == WeightINT8 ? (pipeline_storage(opt) == WeightFP32 ? 4u : 2u) : weight_size;
         if ((narrow_weights && input_size == 2u && opt.use_bf16_storage != bf16)
             || !gemm_cuda_valid_matrix(A, constantA ? weight_size : elemsize)
             || !gemm_cuda_valid_matrix(B, constantB ? weight_size : elemsize))
@@ -799,10 +880,12 @@ namespace ncnn {
 
         const int a_rows = A.dims == 3 ? A.c : A.h;
         const int b_rows = B.dims == 3 ? B.c : B.h;
-        const int M = transA ? A.w : a_rows;
-        const int K = transA ? a_rows : A.w;
-        const int N = transB ? b_rows : B.w;
-        const int bK = storage == WeightQuantized ? constantK : (transB ? B.w : b_rows);
+        const bool transpose_a = transA && !(storage == WeightINT8 && constantA);
+        const bool transpose_b = transB || (storage == WeightINT8 && constantB);
+        const int M = transpose_a ? A.w : a_rows;
+        const int K = transpose_a ? a_rows : A.w;
+        const int N = transpose_b ? b_rows : B.w;
+        const int bK = storage == WeightQuantized ? constantK : (transpose_b ? B.w : b_rows);
 #if NCNN_WEIGHT_QUANT
         if (quantize_term >= 400 && (storage != WeightQuantized || input_count > (constantC ? 1u : 2u)
                                     || !gemm_cuda_valid_rows(A) || M > INT_MAX / N || M > INT_MAX / constantK))
@@ -814,12 +897,15 @@ namespace ncnn {
 #if NCNN_INT8
         if (quantize_term == 2)
         {
-            if (storage != WeightINT8 || !opt.use_int8_inference || input_count > (constantC ? 1u : 2u))
+            const bool needs_model = constantA || constantB || (constantC && constant_broadcast_type_C != -1);
+            if ((needs_model && storage != WeightINT8) || !opt.use_int8_inference || input_count > required_inputs + !constantC
+                || (constantA && (!gemm_cuda_valid_matrix(model_scales, 4u) || model_scales.w != M)))
             {
                 NCNN_LOGE("  *  CUDA Gemm forward failed  missing INT8 weights, disabled INT8 inference or invalid input count");
                 return -1;
             }
-            if (!gemm_cuda_valid_rows(A) || M > INT_MAX / N)
+            if (!gemm_cuda_valid_rows(A) || !gemm_cuda_valid_rows(B) || M > INT_MAX / N
+                || M > INT_MAX / K || N > INT_MAX / K)
             {
                 NCNN_LOGE("  *  CUDA Gemm forward failed  invalid INT8 activation shape or stride");
                 return -1;

@@ -4,7 +4,7 @@
 #ifndef NCNN_SDPA_CUDA_H
 #define NCNN_SDPA_CUDA_H
 
-#include "sdpa.h"
+#include "../sdpa.h"
 
 #if NCNN_CUDA
 

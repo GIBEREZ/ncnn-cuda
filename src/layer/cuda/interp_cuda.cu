@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <stdint.h>
 
 namespace ncnn {
 
@@ -381,7 +382,8 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
     }
     else if (resize_type == 1)
     {
-        if (dims == 3 && scale_x == 0.5f && scale_y == 0.5f && outw == 2LL * w && output_h == 2LL * h)
+        if (dims == 3 && scale_x == 0.5f && scale_y == 0.5f && outw == 2LL * w && output_h == 2LL * h
+            && (output_blob.refcount || ((uintptr_t)top % alignof(Vec2) == 0 && output_blob.cstep % 2 == 0)))
         {
             const dim3 threads_per_block(256);
             const dim3 blocks_per_grid((w * h + threads_per_block.x - 1) / threads_per_block.x, channels);
@@ -396,6 +398,11 @@ static int launch_interp(const CudaMat& input_blob, CudaMat& output_blob, int re
                 bottom, top, w, h, outw, output_h, input_blob.cstep, output_blob.cstep,
                 scale_x, scale_y, dims);
         }
+    }
+    else if constexpr (sizeof(Copy) == 1)
+    {
+        NCNN_LOGE("  *  CUDA Interp forward failed  INT8 requires nearest resize");
+        return -1;
     }
     else if (resize_type == 2 && (up2 || up4))
     {
@@ -466,6 +473,15 @@ int interp_cuda(const CudaMat& input_blob, CudaMat& output_blob, int resize_type
     }
 
     // Fill and nearest copy bits, while linear and cubic interpolate FP32 values.
+    if (input_blob.elemsize == 1u)
+    {
+        if (resize_type != 1 || !opt.use_int8_storage)
+        {
+            NCNN_LOGE("  *  CUDA Interp forward failed  INT8 requires nearest resize and byte storage");
+            return -1;
+        }
+        return launch_interp<signed char, signed char, char2>(input_blob, output_blob, resize_type, scale_x, scale_y, align_corner, stream);
+    }
     if (input_blob.elemsize == 2u)
     {
         if (opt.use_bf16_storage)

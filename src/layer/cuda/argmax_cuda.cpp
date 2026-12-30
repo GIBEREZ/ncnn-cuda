@@ -11,6 +11,11 @@ namespace ncnn {
     {
         one_blob_only = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
+#if NCNN_INT8
+        support_int8_storage = true;
+#endif
     }
 
     int ArgMax_cuda::load_param(const ParamDict& pd)
@@ -31,9 +36,9 @@ namespace ncnn {
         }
 
         const int count = input_blob.w * input_blob.h * input_blob.d * input_blob.c;
-        if (input_blob.elemsize != sizeof(float) || topk <= 0 || topk > count)
+        if (topk <= 0 || topk > count)
         {
-            NCNN_LOGE("  *  CUDA ArgMax forward failed  expected FP32 and 1 <= topk <= %d, got elemsize=%zu topk=%d", count, input_blob.elemsize, topk);
+            NCNN_LOGE("  *  CUDA ArgMax forward failed  expected 1 <= topk <= %d, got topk=%d", count, topk);
             return -1;
         }
 

@@ -22,7 +22,15 @@ static int test_cuda_pixelshuffle_mode()
 {
     return 0
            || test_cuda_pixelshuffle(RandomMat(7, 5, 12), 2, 0)
-           || test_cuda_pixelshuffle(RandomMat(7, 5, 12), 2, 1);
+           || test_cuda_pixelshuffle(RandomMat(7, 5, 12), 2, 1)
+           || test_cuda_pixelshuffle(RandomMat(1, 1, 1), 1, 0)
+           || test_cuda_pixelshuffle(RandomMat(8, 3, 12), 2, 1)
+           || test_cuda_pixelshuffle(RandomMat(5, 3, 13), 2, 0)
+           || test_cuda_pixelshuffle(RandomMat(5, 3, 13), 2, 1)
+           || test_cuda_pixelshuffle(RandomMat(5, 3, 18), 3, 0)
+           || test_cuda_pixelshuffle(make_input(ncnn::Mat(12, 5, 27), 127.f), 3, 1)
+           || test_cuda_pixelshuffle(RandomMat(3, 5, 32), 4, 0)
+           || test_cuda_pixelshuffle(RandomMat(3, 5, 50), 5, 1);
 }
 
 int run()

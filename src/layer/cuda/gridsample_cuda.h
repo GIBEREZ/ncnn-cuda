@@ -18,6 +18,8 @@ namespace ncnn {
     public:
         GridSample_cuda();
 
+        int load_param(const ParamDict& pd) override;
+
         using Layer::forward;
         int forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const override;
     };

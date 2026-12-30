@@ -52,6 +52,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int Permute_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
@@ -76,7 +77,7 @@ namespace ncnn {
                 NCNN_LOGE("  *  CUDA Permute forward failed  invalid dims=%d order_type=%d", dims, order_type);
                 return -1;
             }
-            if (input_blob.elemsize != sizeof(float)
+            if (input_blob.elemsize != sizeof(float) && input_blob.elemsize != 1u
                 && !(input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
             {
                 NCNN_LOGE("  *  CUDA Permute forward failed  unsupported input storage");

@@ -34,6 +34,7 @@ namespace ncnn {
             return ret;
 
         support_cuda = true;
+        support_int8_storage = resize_type == 1;
         return 0;
     }
 
@@ -134,7 +135,8 @@ namespace ncnn {
                   resize_type, width_scale, height_scale, outw, outh, align_corner);
         const int dims = bottom.dims;
         const bool use16 = bottom.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
-        if (bottom.empty() || !bottom.gpu_data || (bottom.elemsize != sizeof(float) && !use16)
+        const bool bytes = bottom.elemsize == 1u && opt.use_int8_storage && resize_type == 1;
+        if (bottom.empty() || !bottom.gpu_data || (bottom.elemsize != sizeof(float) && !use16 && !bytes)
             || dims < 1 || dims > 3 || (dims == 1 && bottom.c != 1) || outw <= 0 || outh <= 0)
         {
             NCNN_LOGE("  *  CUDA Interp forward failed  invalid input or output shape (dims=%d elemsize=%zu target=%dx%d)", dims, bottom.elemsize, outw, outh);

@@ -62,6 +62,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int Tile_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
@@ -71,10 +72,10 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Tile forward failed  input is empty");
             return -1;
         }
-        if (input_blob.elemsize != sizeof(float)
+        if (input_blob.elemsize != sizeof(float) && input_blob.elemsize != 1u
             && !(input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            NCNN_LOGE("  *  CUDA Tile forward failed  expected FP32 or enabled FP16/BF16 pack1 input");
+            NCNN_LOGE("  *  CUDA Tile forward failed  expected FP32, INT8 or enabled FP16/BF16 pack1 input");
             return -1;
         }
         if (input_blob.dims < 1 || input_blob.dims > 4)

@@ -64,12 +64,21 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
+    int Pooling_cuda::load_param(const ParamDict& pd)
+    {
+        const int ret = Pooling::load_param(pd);
+        support_int8_storage = ret == 0 && pooling_type == PoolMethod_MAX;
+        return ret;
+    }
+
     int Pooling_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Pooling forward  type=%d kernel=%dx%d stride=%dx%d pad=%d,%d,%d,%d mode=%d include_pad=%d global=%d adaptive=%d out=%dx%d",
                   pooling_type, kernel_w, kernel_h, stride_w, stride_h, pad_left, pad_right, pad_top, pad_bottom,
                   pad_mode, avgpool_count_include_pad, global_pooling, adaptive_pooling, out_w, out_h);
-        if (input_blob.empty() || !input_blob.gpu_data || (input_blob.elemsize != 4u && (input_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))))
+        const bool bytes = input_blob.elemsize == 1u && opt.use_int8_storage && pooling_type == PoolMethod_MAX;
+        const bool narrow = input_blob.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage);
+        if (input_blob.empty() || !input_blob.gpu_data || (!bytes && !narrow && input_blob.elemsize != 4u))
         {
             NCNN_LOGE("  *  CUDA Pooling forward failed  empty input or unsupported storage");
             return -1;

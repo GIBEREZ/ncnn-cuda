@@ -32,7 +32,11 @@ static int test_cuda_shrink_bias_threshold()
 
 int run()
 {
-    return test_cuda_shrink_bias_threshold();
+    return test_cuda_shrink_bias_threshold()
+           || test_layer(layer, {}, {}, make_input(ncnn::Mat(1), 0.f))
+           || test_cuda_shrink(make_input(ncnn::Mat(33, 3), 4.f), 0.5f, 0.5f)
+           || test_cuda_shrink(make_input(ncnn::Mat(9, 3, 5, 3), 4.f), -0.125f, 0.25f)
+           || test_cuda_shrink(make_input(ncnn::Mat(1025), 4.f), 0.125f, 0.f);
 }
 
 } // namespace test_cuda_shrink

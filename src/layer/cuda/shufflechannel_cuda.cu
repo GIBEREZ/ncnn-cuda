@@ -110,7 +110,9 @@ int shufflechannel_cuda(const CudaMat& input_blob, CudaMat& output_blob, int gro
         return ret;
     }
 
-    if (input_blob.elemsize == 2u)
+    if (input_blob.elemsize == 1u)
+        dispatch_shufflechannel<unsigned char>(input_blob, output_blob, group, reverse, stream);
+    else if (input_blob.elemsize == 2u)
         dispatch_shufflechannel<unsigned short>(input_blob, output_blob, group, reverse, stream);
     else
         dispatch_shufflechannel<unsigned int>(input_blob, output_blob, group, reverse, stream);

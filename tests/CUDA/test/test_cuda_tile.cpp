@@ -156,7 +156,13 @@ int run()
            || test_cuda_tile_1d()
            || test_cuda_tile_2d()
            || test_cuda_tile_3d()
-           || test_cuda_tile_4d();
+           || test_cuda_tile_4d()
+           || test_cuda_tile(RandomMat(1), 0, 3)
+           || test_cuda_tile(make_input(ncnn::Mat(17, 9, 5), 127.f), IntArray(2, 3, 2))
+           || test_cuda_tile(RandomMat(16, 9, 3), IntArray(1, 2, 3))
+           || test_cuda_tile(RandomMat(28, 4, 3), 2, 3)
+           || test_cuda_tile(RandomMat(34, 8, 3), 2, 2)
+           || test_cuda_tile(RandomMat(3, 1, 1), IntArray(65536, 2, 1));
 }
 
 } // namespace test_cuda_tile

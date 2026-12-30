@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int BNLL_cuda::forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const

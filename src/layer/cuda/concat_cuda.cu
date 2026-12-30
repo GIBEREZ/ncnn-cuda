@@ -56,6 +56,14 @@ __global__ void concat_regions_kernel(CopyRegions regions)
         return;
     }
 
+    // A gap-free batch of rows needs only the row index, even across channels.
+    if (r.plane == r.count)
+    {
+        const int row = i / (r.run / lanes);
+        dst[i + row * ((r.out_run - r.run) / lanes)] = src[i];
+        return;
+    }
+
     const int q = i / (r.plane / lanes);
     const int spatial = i - q * (r.plane / lanes);
     const int row = spatial / (r.run / lanes);
@@ -114,7 +122,7 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
         CopyRegions regions = {};
         int count = 0;
         int largest = 0;
-        bool vectorized = true;
+        uintptr_t alignment = 0;
         for (; count < max_regions && begin + count < inputs.size(); count++)
         {
             const CudaMat& in = inputs[begin + count];
@@ -128,17 +136,23 @@ static int concat_words(const std::vector<CudaMat>& inputs, CudaMat& out, int sl
             r.src_cstep = (int)in.cstep;
             r.dst_cstep = (int)out.cstep;
             r.contiguous = r.plane == r.run && (in.c == 1 || (r.src_cstep == r.plane && r.dst_cstep == r.plane));
-            vectorized = vectorized && (r.run % lanes == 0) && (out_run % lanes == 0)
-                         && (r.src_cstep % lanes == 0) && (r.dst_cstep % lanes == 0)
-                         && aligned4(r.src) && aligned4(r.dst);
+            if (r.src_cstep == r.plane && r.dst_cstep == plane)
+                r.plane = r.count;
+            alignment |= reinterpret_cast<uintptr_t>(r.src) | reinterpret_cast<uintptr_t>(r.dst)
+                         | (r.run | out_run | r.src_cstep | r.dst_cstep) * sizeof(Word);
             largest = std::max(largest, r.count);
             offset += slot == 3 ? in.c * r.dst_cstep : r.run;
         }
 
-        const int work = vectorized ? largest / lanes : largest;
-        const dim3 blocks_per_grid((work - 1) / threads_per_block + 1, count);
-        if (vectorized)
-            concat_regions_kernel<float4, lanes><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
+        const int width = (alignment & 15) == 0 ? lanes : (alignment & 7) == 0 ? 8 / sizeof(Word)
+                                                       : (alignment & 3) == 0 ? 4 / sizeof(Word) : 1;
+        const dim3 blocks_per_grid((largest / width - 1) / threads_per_block + 1, count);
+        if (width == lanes)
+            concat_regions_kernel<uint4, lanes><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
+        else if (width == 8 / sizeof(Word))
+            concat_regions_kernel<uint2, 8 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
+        else if (width == 4 / sizeof(Word))
+            concat_regions_kernel<unsigned, 4 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
         else
             concat_regions_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
         const int ret = check_concat_launch();
@@ -159,6 +173,8 @@ int concat_cuda(const std::vector<CudaMat>& inputs, CudaMat& out, int slot, Cuda
         return ret;
     }
 
+    if (out.elemsize == 1u)
+        return concat_words<unsigned char>(inputs, out, slot, stream);
     return out.elemsize == 2u ? concat_words<unsigned short>(inputs, out, slot, stream)
                               : concat_words<float>(inputs, out, slot, stream);
 }

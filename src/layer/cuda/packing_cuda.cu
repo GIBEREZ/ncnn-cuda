@@ -169,6 +169,42 @@ __global__ void packing_repack4_kernel(const Vec4* __restrict__ bottom, Vec4* __
         top[index4] = bottom[index8];
 }
 
+// One thread handles all eight lanes at one spatial position. Consecutive
+// threads access contiguous bytes on the scalar side and aligned 64-bit
+// words on the packed side. Padded groups stay on the general path.
+struct alignas(8) PackingBytes8
+{
+    unsigned char lane[8];
+};
+
+template<bool TO_PACK8>
+static __global__ void packing_int8_eight_kernel(const unsigned char* __restrict__ bottom,
+                                                unsigned char* __restrict__ top,
+                                                unsigned spatial, size_t stride1, size_t stride8)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= spatial)
+        return;
+
+    const size_t first = (size_t)blockIdx.y * 8 * stride1 + i;
+    const size_t packed = blockIdx.y * stride8 + i;
+    PackingBytes8 v;
+    if constexpr (TO_PACK8)
+    {
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            v.lane[k] = bottom[first + k * stride1];
+        reinterpret_cast<PackingBytes8*>(top)[packed] = v;
+    }
+    else
+    {
+        v = reinterpret_cast<const PackingBytes8*>(bottom)[packed];
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            top[first + k * stride1] = v.lane[k];
+    }
+}
+
 template<int DIMS, typename T>
 __global__ void packing_generic_kernel(const T* __restrict__ bottom,
                                        T* __restrict__ top,
@@ -292,6 +328,29 @@ static int launch_packing(const CudaMat& input_blob, CudaMat& output_blob, int i
     else
     {
         const int spatial_size = w * h * d;
+        if constexpr (sizeof(T) == 1)
+        {
+            if (dims >= 2 && ((in_elempack == 1 && out_elempack == 8) || (in_elempack == 8 && out_elempack == 1)))
+            {
+                const bool to_pack8 = out_elempack == 8;
+                const CudaMat& pack1 = to_pack8 ? input_blob : output_blob;
+                const CudaMat& pack8 = to_pack8 ? output_blob : input_blob;
+                const int extent = dims == 2 ? pack1.h : pack1.c;
+                const int spatial = dims == 2 ? w : spatial_size;
+                if (extent % 8 == 0 && extent / 8 <= 65535
+                    && (pack8.refcount || (uintptr_t)pack8.gpu_data % alignof(PackingBytes8) == 0))
+                {
+                    const size_t stride1 = dims == 2 ? spatial : pack1.cstep;
+                    const size_t stride8 = dims == 2 ? spatial : pack8.cstep;
+                    const dim3 blocks_per_grid((spatial - 1) / threads_per_block + 1, extent / 8);
+                    if (to_pack8)
+                        packing_int8_eight_kernel<true><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, spatial, stride1, stride8);
+                    else
+                        packing_int8_eight_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(bottom, top, spatial, stride1, stride8);
+                    return packing_check_launch();
+                }
+            }
+        }
         if (dims >= 2 && ((in_elempack == 4 && out_elempack == 8) || (in_elempack == 8 && out_elempack == 4)))
         {
             const bool to_pack8 = out_elempack == 8;
@@ -441,6 +500,8 @@ int packing_cuda(const CudaMat& input_blob, CudaMat& output_blob, int in_elempac
         return -1;
     }
 
+    if (input_blob.elemsize == (size_t)in_elempack)
+        return launch_packing<unsigned char, uchar4>(input_blob, output_blob, in_elempack, out_elempack, stream);
     if (input_blob.elemsize == (size_t)in_elempack * 2u)
         return launch_packing<unsigned short, ushort4>(input_blob, output_blob, in_elempack, out_elempack, stream);
 

@@ -19,6 +19,10 @@ namespace ncnn {
         {
             return x < 0.f ? (leaky ? x * slope : 0.f) : x;
         }
+        else if constexpr (std::is_same<T, signed char>::value)
+        {
+            return x < 0 ? 0 : x;
+        }
         else
         {
             if constexpr (!leaky)
@@ -56,6 +60,10 @@ namespace ncnn {
             output_blob[i] = make_float4(relu_value<leaky, bf16>(v.x, slope), relu_value<leaky, bf16>(v.y, slope),
                                          relu_value<leaky, bf16>(v.z, slope), relu_value<leaky, bf16>(v.w, slope));
         }
+        else if constexpr (std::is_same<V, int4>::value)
+        {
+            output_blob[i] = make_int4(__vmaxs4(v.x, 0), __vmaxs4(v.y, 0), __vmaxs4(v.z, 0), __vmaxs4(v.w, 0));
+        }
         else
         {
             output_blob[i] = make_uint4(relu_pair<leaky, bf16>(v.x, slope), relu_pair<leaky, bf16>(v.y, slope),
@@ -79,7 +87,8 @@ namespace ncnn {
     template<typename T, bool leaky, bool bf16 = false>
     static int relu_launch(const CudaMat& input_blob, CudaMat& output_blob, int number, float slope, cudaStream_t stream)
     {
-        using V = typename std::conditional<std::is_same<T, float>::value, float4, uint4>::type;
+        using V = std::conditional_t<std::is_same<T, float>::value, float4,
+                                     std::conditional_t<std::is_same<T, signed char>::value, int4, uint4>>;
         constexpr int lanes = sizeof(V) / sizeof(T);
         const int channel_size = input_blob.w * input_blob.h * input_blob.d;
 
@@ -129,6 +138,16 @@ namespace ncnn {
             if (slope == 0.f)
                 return relu_launch<float, false>(input_blob, output_blob, number, slope, stream);
             return relu_launch<float, true>(input_blob, output_blob, number, slope, stream);
+        }
+
+        if (input_blob.elemsize == 1u)
+        {
+            if (output_blob.elemsize != 1u || slope != 0.f || !opt.use_int8_storage)
+            {
+                NCNN_LOGE("  *  CUDA ReLU %s failed  INT8 requires matching byte storage and zero slope", input_blob.gpu_data == output_blob.gpu_data ? "inplace" : "forward");
+                return -1;
+            }
+            return relu_launch<signed char, false>(input_blob, output_blob, number, slope, stream);
         }
 
         if (input_blob.elemsize != 2u || output_blob.elemsize != 2u || (!opt.use_bf16_storage && !opt.use_fp16_storage))

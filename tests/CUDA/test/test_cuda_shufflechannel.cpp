@@ -22,7 +22,12 @@ static int test_cuda_shufflechannel_reverse()
 {
     return 0
            || test_cuda_shufflechannel(RandomMat(7, 5, 12), 2, 0)
-           || test_cuda_shufflechannel(RandomMat(7, 5, 12), 2, 1);
+           || test_cuda_shufflechannel(RandomMat(7, 5, 12), 2, 1)
+           || test_cuda_shufflechannel(RandomMat(1, 1, 6), 3, 0)
+           || test_cuda_shufflechannel(RandomMat(17, 1, 6), 1, 0)
+           || test_cuda_shufflechannel(RandomMat(5, 1, 6), 6, 1)
+           || test_cuda_shufflechannel(make_input(ncnn::Mat(7, 3, 3, 15), 127.f), 3, 1)
+           || test_cuda_shufflechannel(RandomMat(16, 5, 15), 3, 0);
 }
 
 int run()

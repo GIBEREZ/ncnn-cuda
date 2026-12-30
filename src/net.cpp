@@ -300,10 +300,11 @@ int NetPrivate::prepare_cuda_blob(const Mat& host, CudaMat& blob, CudaCompute& c
 
 static Option cuda_upload_option(const Option& opt, const Layer* layer)
 {
-    // 显式 Cast 自行转换输入，其他层只上传其支持的存储精度
+    // Explicit casts and INT32 indices/accumulators require an unmodified upload.
     Option opt_upload = layer->featmask ? get_masked_option(opt, layer) : opt;
-    opt_upload.use_bf16_storage = opt_upload.use_bf16_storage && layer->support_bf16_storage && layer->typeindex != LayerType::Cast;
-    opt_upload.use_fp16_storage = opt_upload.use_fp16_storage && !opt.use_bf16_storage && layer->support_fp16_storage && layer->typeindex != LayerType::Cast;
+    const bool convert = layer->typeindex != LayerType::Cast && layer->typeindex != LayerType::Embed && layer->typeindex != LayerType::Dequantize;
+    opt_upload.use_bf16_storage = convert && opt_upload.use_bf16_storage && layer->support_bf16_storage;
+    opt_upload.use_fp16_storage = convert && opt_upload.use_fp16_storage && !opt.use_bf16_storage && layer->support_fp16_storage;
     return opt_upload;
 }
 

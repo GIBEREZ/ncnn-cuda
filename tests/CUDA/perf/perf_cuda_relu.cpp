@@ -25,6 +25,9 @@ int run()
     perf_relu(ncnn::Mat(56, 56, 64), 0.f);
     perf_relu(ncnn::Mat(224, 224, 32), 0.f);
 
+    if (current_precision() == Precision::int8)
+        return 0;
+
     perf_relu(ncnn::Mat(127), 0.1f);
     perf_relu(ncnn::Mat(17, 19, 13), 0.1f);
     perf_relu(ncnn::Mat(56, 56, 64), 0.1f);

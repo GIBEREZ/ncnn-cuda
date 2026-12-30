@@ -11,7 +11,7 @@
 namespace ncnn {
 
     int embed_cuda(const CudaMat& input_blob, CudaMat& output_blob, const CudaMat& weights,
-                   const CudaMat& bias, int input_dim, float weight_scale, CudaCompute& cmd, const Option& opt);
+                   const CudaMat& bias, const CudaMat& descales, int input_dim, float weight_scale, CudaCompute& cmd, const Option& opt);
 
     class Embed_cuda : public Layer
     {
@@ -31,12 +31,15 @@ namespace ncnn {
         int input_dim;
         int bias_term;
         int weight_data_size;
-        int int8_scale_term;
+        int quantize_term;
         float weight_scale;
+        bool weights_bf16;
         Mat weight_data;
         Mat bias_data;
+        Mat descale_data;
         CudaMat weights;
         CudaMat bias;
+        CudaMat descales;
     };
 
 } // namespace ncnn

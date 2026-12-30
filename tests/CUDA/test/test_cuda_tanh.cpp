@@ -25,9 +25,36 @@ static int test_cuda_tanh_shapes()
            || test_cuda_tanh(RandomMat(3, 4, 5, 7));
 }
 
+static int test_cuda_tanh_parity()
+{
+    return 0
+           || test_cuda_tanh(RandomMat(124))
+           || test_cuda_tanh(RandomMat(127))
+           || test_cuda_tanh(RandomMat(128))
+           || test_cuda_tanh(RandomMat(17, 12))
+           || test_cuda_tanh(RandomMat(19, 15))
+           || test_cuda_tanh(RandomMat(3, 5, 13))
+           || test_cuda_tanh(RandomMat(5, 7, 24))
+           || test_cuda_tanh(RandomMat(7, 9, 12))
+           || test_cuda_tanh(RandomMat(3, 4, 5, 13))
+           || test_cuda_tanh(RandomMat(5, 6, 7, 24))
+           || test_cuda_tanh(RandomMat(7, 8, 9, 12))
+           || test_cuda_tanh(RandomMat(257))
+           || test_cuda_tanh(RandomMat(100000))
+           || test_cuda_tanh(RandomMat(56, 56, 64))
+           || test_cuda_tanh(RandomMat(28, 28, 128))
+           || test_cuda_tanh(make_input(ncnn::Mat(5, 6, 7, 24), 10.f))
+           || test_cuda_tanh(make_input(ncnn::Mat(5, 7, 24), 10.f))
+           || test_cuda_tanh(make_input(ncnn::Mat(15, 24), 10.f))
+           || test_cuda_tanh(make_input(ncnn::Mat(128), 10.f))
+           || test_cuda_tanh(make_input(ncnn::Mat(128), 1000.f))
+           || test_cuda_tanh(make_input(ncnn::Mat(56, 56, 64), 1.f, 2.f));
+}
+
 int run()
 {
-    return test_cuda_tanh_shapes();
+    return test_cuda_tanh_shapes()
+           || test_cuda_tanh_parity();
 }
 
 } // namespace test_cuda_tanh

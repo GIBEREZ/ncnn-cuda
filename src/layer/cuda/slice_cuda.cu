@@ -53,7 +53,7 @@ namespace ncnn {
                 src_index = q * (r.src_cstep / lanes) + spatial;
                 dst_index = q * (r.dst_cstep / lanes) + spatial;
             }
-            if (r.src_run != r.run)
+            if (r.src_run != r.run && r.run != r.plane)
             {
                 const unsigned row = spatial / (r.run / lanes);
                 src_index += row * ((r.src_run - r.run) / lanes);
@@ -101,12 +101,16 @@ namespace ncnn {
                 }
 
                 const unsigned threads_per_block = 128;
-                const unsigned lanes = (alignment & 15) == 0 ? 16 / sizeof(Word) : (alignment & 7) == 0 ? 8 / sizeof(Word) : 1;
+                const unsigned lanes = (alignment & 15) == 0 ? 16 / sizeof(Word)
+                                       : (alignment & 7) == 0 ? 8 / sizeof(Word)
+                                       : (alignment & 3) == 0 ? 4 / sizeof(Word) : 1;
                 const dim3 blocks_per_grid((largest / lanes - 1) / threads_per_block + 1, count);
                 if (lanes == 16 / sizeof(Word))
                     slice_kernel<uint4, 16 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
                 else if (lanes == 8 / sizeof(Word))
                     slice_kernel<uint2, 8 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
+                else if (lanes == 4 / sizeof(Word))
+                    slice_kernel<unsigned, 4 / sizeof(Word)><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
                 else
                     slice_kernel<Word, 1><<<blocks_per_grid, threads_per_block, 0, stream>>>(regions);
 
@@ -133,6 +137,8 @@ namespace ncnn {
             return ret;
         }
 
+        if (input_blob.elemsize == 1u)
+            return copy_slices<unsigned char>(input_blob, output_blobs, slot, stream);
         return input_blob.elemsize == 2u ? copy_slices<unsigned short>(input_blob, output_blobs, slot, stream)
                                         : copy_slices<unsigned>(input_blob, output_blobs, slot, stream);
     }

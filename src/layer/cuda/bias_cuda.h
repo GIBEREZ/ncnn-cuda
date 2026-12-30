@@ -10,6 +10,8 @@
 
 namespace ncnn {
 
+    int bias_cuda_inplace(CudaMat& input_blob, const CudaMat& bias_blob, CudaCompute& cmd, const Option& opt);
+
     class Bias_cuda : public Layer
     {
     public:
@@ -22,7 +24,6 @@ namespace ncnn {
 
         using Layer::forward_inplace;
         int forward_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const override;
-        int bias_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt) const;
 
     public:
         int bias_data_size;

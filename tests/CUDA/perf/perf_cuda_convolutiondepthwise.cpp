@@ -35,6 +35,17 @@ int run()
     perf_convolutiondepthwise(RandomMat(55, 57, 32), 32, 3, 1, 32);
     perf_convolutiondepthwise(RandomMat(28, 28, 64), 64, 3, 2, 64);
 
+    // Match the original floating geometries using one INT8 scale per group.
+    if (current_precision() == Precision::int8)
+    {
+        perf_convolutiondepthwise(RandomMat(112, 112, 32), 32, 3, 1, 32);
+        perf_convolutiondepthwise(RandomMat(56, 56, 64), 64, 3, 1, 64);
+        perf_convolutiondepthwise(RandomMat(28, 28, 128), 128, 3, 1, 128);
+        perf_convolutiondepthwise(RandomMat(14, 14, 256), 256, 3, 1, 256);
+        perf_convolutiondepthwise(RandomMat(7, 7, 512), 512, 3, 1, 512);
+        perf_convolutiondepthwise(RandomMat(56, 56, 64), 64, 5, 1, 64);
+    }
+
     return 0;
 }
 

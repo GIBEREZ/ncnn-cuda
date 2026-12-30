@@ -7,6 +7,7 @@
 
 #include "command.h"
 
+#include <algorithm>
 #include <cuda_fp16.h>
 #include <limits.h>
 #include <stdint.h>
@@ -1383,6 +1384,96 @@ namespace ncnn {
 
     // Traditional W8A8 (18=2), with one scale for the entire B matrix.
 #if NCNN_INT8
+    // B uses one scale over the entire logical matrix. Limit the number
+    // of partials to one CTA's worth, and never read channel padding.
+    template<typename T>
+    static __global__ void gemm_absmax_b_int8_kernel(GemmOperand<T> B, float* maxima, int count, int width, int stride)
+    {
+        const int tid = threadIdx.x;
+        float peak = 0.f;
+        for (unsigned int i = blockIdx.x * blockDim.x + tid; i < count; i += gridDim.x * blockDim.x)
+        {
+            const unsigned int index = width == stride ? i : i + (i / width) * (stride - width);
+            peak = fmaxf(peak, fabsf(B[index]));
+        }
+        __shared__ float partial[8];
+        peak = gemm_warp_max(peak);
+        if (!(tid & 31))
+            partial[tid / 32] = peak;
+        __syncthreads();
+        if (tid < 32)
+        {
+            peak = gemm_warp_max(tid < 8 ? partial[tid] : 0.f);
+            if (tid == 0)
+                maxima[blockIdx.x] = peak;
+        }
+    }
+
+    // A model with constant A already has per-row scales. Combine them
+    // with B here, independently of the layout of either operand.
+    static __global__ void gemm_scales_int8_kernel(const float* maxima, int blocks, float* dynamic_scale,
+                                                   float B_scale, const float* A_scales, float* descales, int M)
+    {
+        const int tid = threadIdx.x;
+        if (blocks)
+        {
+            __shared__ float partial[8];
+            float peak = gemm_warp_max(tid < blocks ? maxima[tid] : 0.f);
+            if (!(tid & 31))
+                partial[tid / 32] = peak;
+            __syncthreads();
+            peak = gemm_warp_max((tid & 31) < 8 ? partial[tid & 31] : 0.f);
+            B_scale = peak == 0.f ? 1.f : 127.f / peak;
+            if (!blockIdx.x && !tid)
+                *dynamic_scale = B_scale;
+        }
+        const int row = blockIdx.x * blockDim.x + tid;
+        if (A_scales && row < M)
+            descales[row] = 1.f / (A_scales[row] * B_scale);
+    }
+
+    static __device__ __forceinline__ signed char gemm_quantize_int8_value(float value, float scale)
+    {
+        return (signed char)fminf(127.f, fmaxf(-127.f, roundf(value * scale)));
+    }
+
+    template<typename T>
+    static __global__ void gemm_pack_b_int8_kernel(GemmOperand<T> B, signed char* packed, const float* scale, int count, int K, int stride)
+    {
+        const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < count)
+        {
+            const unsigned int index = stride == K ? i : i + (i / K) * (stride - K);
+            packed[i] = gemm_quantize_int8_value(B[index], *scale);
+        }
+    }
+
+    // For row-major K by N inputs, fuse quantization and transpose.
+    // Warps read consecutive columns and write consecutive K values.
+    template<typename T>
+    static __global__ void gemm_transpose_b_int8_kernel(GemmOperand<T> B, signed char* packed, const float* scale,
+                                                        int N, int K, int stride, int tiles_n)
+    {
+        __shared__ signed char tile[32][33];
+        const int x = threadIdx.x;
+        const int y = threadIdx.y;
+        const int j = blockIdx.x % tiles_n * 32;
+        const int k = blockIdx.x / tiles_n * 32;
+        #pragma unroll
+        for (int r = 0; r < 32; r += 8)
+        {
+            if (k + y + r < K && j + x < N)
+                tile[y + r][x] = gemm_quantize_int8_value(B[(k + y + r) * stride + j + x], *scale);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 32; r += 8)
+        {
+            if (j + y + r < N && k + x < K)
+                packed[(j + y + r) * K + k + x] = tile[x][y + r];
+        }
+    }
+
     // One contiguous group of up to 4 activations per thread per pass.
     // Reuse the loaded values for the max reduction and quantization.
     template<typename T, int Passes>
@@ -1471,9 +1562,10 @@ namespace ncnn {
 
     template<typename T>
     static __global__ void gemm_quantize_int8_kernel(GemmOperand<T> A, signed char* packed, float* descales,
-                                                     int K, int row_step, int k_step, float B_scale)
+                                                     int K, int row_step, int k_step, float B_scale, const float* dynamic_scale)
     {
-        const float descale = gemm_quantize_int8_row(A, packed + (size_t)blockIdx.x * K, K, row_step, k_step, B_scale);
+        const float descale = gemm_quantize_int8_row(A, packed + (size_t)blockIdx.x * K, K, row_step, k_step,
+                                                     dynamic_scale ? *dynamic_scale : B_scale);
         if (threadIdx.x == 0)
             descales[blockIdx.x] = descale;
     }
@@ -1698,10 +1790,10 @@ namespace ncnn {
 
     template<typename T>
     static int gemm_pack_int8_activations(cudaStream_t stream, GemmOperand<T> a, signed char* aq, float* scales,
-                                          int M, int K, int a_stride, bool transA, float B_scale)
+                                          int M, int K, int a_stride, bool transA, float B_scale, const float* dynamic_scale)
     {
         const int threads_per_block = 256;
-        if (!transA && a.narrow && a_stride == K && K % 4 == 0 && K <= 6144 && (uintptr_t)a.data % 8 == 0)
+        if (!dynamic_scale && !transA && a.narrow && a_stride == K && K % 4 == 0 && K <= 6144 && (uintptr_t)a.data % 8 == 0)
         {
             if (K <= 1024)
                 gemm_pack_row_kernel<T, 1><<<M, threads_per_block, 0, stream>>>(
@@ -1715,12 +1807,13 @@ namespace ncnn {
         }
         else
             gemm_quantize_int8_kernel<<<M, threads_per_block, 0, stream>>>(
-                a, aq, scales, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale);
+                a, aq, scales, K, transA ? 1 : a_stride, transA ? a_stride : 1, B_scale, dynamic_scale);
         return gemm_cuda_check(cudaGetLastError(), "quantize INT8 activations");
     }
 
     template<typename T>
-    static int gemm_launch_int8(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+    static int gemm_launch_int8(CudaCompute& cmd, cudaStream_t stream, const CudaMat& A, const CudaMat& B, const CudaMat& C,
+                                const CudaMat& A_scales, CudaMat& output,
                                 int M, int N, int K, bool transA, bool transB, bool trans_output,
                                 int broadcast, float alpha, float beta, float B_scale, const Option& opt)
     {
@@ -1730,11 +1823,19 @@ namespace ncnn {
         const int out_stride = output.dims == 3 ? (int)output.cstep : output.w;
         const GemmInt8Output<T> out = {c, output.gpu_data, out_stride, broadcast, trans_output,
                                        output.elemsize == 2u, alpha, beta};
+        const bool constant_a = A.elemsize == 1u;
+        const bool dynamic_b = B.elemsize != 1u;
+        if (constant_a && (transA || A_scales.empty() || A_scales.w != M || A_scales.elemsize != 4u))
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  INT8 A requires contiguous K rows and M scales");
+            return -1;
+        }
+        const bool packed_b = transB || dynamic_b;
         const signed char* bq = static_cast<const signed char*>(B.gpu_data);
         const int threads_per_block = 256;
         const int count = M * N;
-        const bool packed_dot = opt.use_int8_storage && opt.use_int8_arithmetic && transB && K % 4 == 0;
-        if (K <= 256 && N <= 128 && (size_t)count * K < 512 * 1024)
+        const bool packed_dot = opt.use_int8_storage && opt.use_int8_arithmetic && packed_b && K % 4 == 0;
+        if (!constant_a && !dynamic_b && K <= 256 && N <= 128 && (size_t)count * K < 512 * 1024)
         {
             // Keep all eight warps for the row absmax. Only vary how many
             // CTAs repeat that work to cover independent output columns.
@@ -1762,8 +1863,12 @@ namespace ncnn {
                                 && K % 16 == 0 && (uintptr_t)bq % 16 == 0;
         const bool use_blas = !mma && !vector_dot && packed_dot && M >= 4 && N % 4 == 0
                               && (size_t)count * K >= 512 * 1024 && count <= 16 * 1024 * 1024;
-        const size_t packed_words = ((size_t)M * K + 3) / 4;
-        const size_t words = packed_words + M + (use_blas ? count : 0);
+        // All temporary arrays share the command allocator. Keep each packed
+        // operand 16-byte aligned for the vector and tensor-core paths.
+        const size_t a_words = constant_a ? 0 : ((size_t)M * K + 15) / 16 * 4;
+        const size_t b_words = dynamic_b ? ((size_t)N * K + 15) / 16 * 4 : 0;
+        const int partials = dynamic_b ? std::min(256, (N * K - 1) / 512 + 1) : 0;
+        const size_t words = a_words + b_words + M + (use_blas ? count : 0) + (dynamic_b ? partials + 1 : 0);
         CudaMat workspace;
         if (words <= INT_MAX)
             workspace.create((int)words, (size_t)4u, allocator);
@@ -1772,9 +1877,47 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Gemm forward failed  INT8 activation workspace allocation failed");
             return -100;
         }
-        signed char* aq = static_cast<signed char*>(workspace.gpu_data);
-        float* scales = static_cast<float*>(workspace.gpu_data) + packed_words;
-        if (gemm_pack_int8_activations(stream, a, aq, scales, M, K, a_stride, transA, B_scale))
+        float* base = static_cast<float*>(workspace.gpu_data);
+        float* scales = base + a_words + b_words;
+        const signed char* aq = constant_a ? static_cast<const signed char*>(A.gpu_data) : reinterpret_cast<signed char*>(base);
+        float* maxima = scales + M + (use_blas ? count : 0);
+        float* dynamic_scale = dynamic_b ? maxima + partials : nullptr;
+        const GemmOperand<T> b = {B.gpu_data, B.elemsize == 2u};
+        const int b_stride = B.dims == 3 ? (int)B.cstep : B.w;
+        if (dynamic_b)
+        {
+            gemm_absmax_b_int8_kernel<<<partials, threads_per_block, 0, stream>>>(b, maxima, N * K, B.w, b_stride);
+            if (gemm_cuda_check(cudaGetLastError(), "reduce dynamic INT8 B"))
+                return -1;
+        }
+        if (dynamic_b || constant_a)
+        {
+            const int blocks_per_grid = constant_a ? (M - 1) / threads_per_block + 1 : 1;
+            gemm_scales_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                maxima, partials, dynamic_scale, B_scale, static_cast<const float*>(A_scales.gpu_data), scales, M);
+            if (gemm_cuda_check(cudaGetLastError(), "compute INT8 scales"))
+                return -1;
+        }
+        if (dynamic_b)
+        {
+            signed char* packed = reinterpret_cast<signed char*>(base + a_words);
+            if (transB)
+            {
+                const int blocks_per_grid = (N * K - 1) / threads_per_block + 1;
+                gemm_pack_b_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(b, packed, dynamic_scale, N * K, K, b_stride);
+            }
+            else
+            {
+                const int tiles_n = (N - 1) / 32 + 1;
+                const int blocks_per_grid = tiles_n * ((K - 1) / 32 + 1);
+                gemm_transpose_b_int8_kernel<<<blocks_per_grid, dim3(32, 8), 0, stream>>>(b, packed, dynamic_scale, N, K, b_stride, tiles_n);
+            }
+            if (gemm_cuda_check(cudaGetLastError(), "quantize dynamic INT8 B"))
+                return -1;
+            bq = packed;
+        }
+        if (!constant_a && gemm_pack_int8_activations(stream, a, reinterpret_cast<signed char*>(base), scales,
+                                                      M, K, a_stride, transA, B_scale, dynamic_scale))
             return -1;
 
         if (use_blas)
@@ -1838,11 +1981,19 @@ namespace ncnn {
         }
 
         const int blocks_per_grid = (count - 1) / (threads_per_block / 32) + 1;
-        gemm_dot_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(aq, bq, scales, out, count, N, K, transB, packed_dot);
+        gemm_dot_int8_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(aq, bq, scales, out, count, N, K, packed_b, packed_dot);
         return gemm_cuda_check(cudaGetLastError(), "launch INT8 dot product");
     }
 
     int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, CudaMat& output,
+                       int M, int N, int K, bool transA, bool transB, bool trans_output,
+                       int broadcast_type_C, float alpha, float beta, float B_scale, CudaCompute& cmd, const Option& options)
+    {
+        return gemm_cuda_int8(A, B, C, CudaMat(), output, M, N, K, transA, transB, trans_output,
+                              broadcast_type_C, alpha, beta, B_scale, cmd, options);
+    }
+
+    int gemm_cuda_int8(const CudaMat& A, const CudaMat& B, const CudaMat& C, const CudaMat& A_scales, CudaMat& output,
                        int M, int N, int K, bool transA, bool transB, bool trans_output,
                        int broadcast_type_C, float alpha, float beta, float B_scale, CudaCompute& cmd, const Option& options)
     {
@@ -1859,9 +2010,9 @@ namespace ncnn {
             opt.workspace_cudaallocator = cmd.blob_allocator();
         gemm_algorithm = "w8a8";
         if (opt.use_bf16_storage)
-            return gemm_launch_int8<GemmStorage16<true>>(cmd, stream, A, B, C, output, M, N, K, transA, transB, trans_output,
+            return gemm_launch_int8<GemmStorage16<true>>(cmd, stream, A, B, C, A_scales, output, M, N, K, transA, transB, trans_output,
                                                          broadcast_type_C, alpha, beta, B_scale, opt);
-        return gemm_launch_int8<GemmStorage16<false>>(cmd, stream, A, B, C, output, M, N, K, transA, transB, trans_output,
+        return gemm_launch_int8<GemmStorage16<false>>(cmd, stream, A, B, C, A_scales, output, M, N, K, transA, transB, trans_output,
                                                       broadcast_type_C, alpha, beta, B_scale, opt);
     }
 #endif // NCNN_INT8
@@ -1933,7 +2084,13 @@ namespace ncnn {
         const float scale = maximum == 0.f ? 1.f : __fdiv_rn(127.f, maximum);
         for (int t = tid; t < length; t += blockDim.x)
         {
-            const float q = roundf(src.load(i, start + t) * scale);
+            // NCNN's pack1 INT8 dot path combines the block and input
+            // scales before multiplying A. Changing that FP32 rounding
+            // point can change the integer code at half-integer ties.
+            const int k = start + t;
+            const float value = src.A[(size_t)i * src.row_step + (size_t)k * src.k_step];
+            const float factor = src.scales ? __fmul_rn(scale, src.scales[k]) : scale;
+            const float q = roundf(__fmul_rn(value, factor));
             dst[(size_t)i * K + start + t] = (signed char)fminf(127.f, fmaxf(-127.f, q));
         }
         if (tid == 0)

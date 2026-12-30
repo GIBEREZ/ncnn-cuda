@@ -55,7 +55,23 @@ static int test_cuda_unaryop_operation()
 
 int run()
 {
-    return test_cuda_unaryop_operation();
+    int ret = test_cuda_unaryop_operation();
+    for (int op : {5, 6, 7, 8, 16, 17})
+    {
+        ncnn::ParamDict pd;
+        pd.set(0, op);
+        ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(1), 0.f, 1.f), "op=%d", op);
+        ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(32, 5, 3, 7), 0.999f, 1.01f), "op=%d", op);
+        if (op == 7 || op == 16)
+            ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(129), 9.f), "op=%d", op);
+    }
+    for (int op : {0, 1, 2, 3, 4, 18, 19, 20})
+    {
+        ncnn::ParamDict pd;
+        pd.set(0, op);
+        ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(129), 4.f), "op=%d signed input", op);
+    }
+    return ret;
 }
 
 } // namespace test_cuda_unaryop

@@ -15,6 +15,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int Concat_cuda::load_param(const ParamDict& pd)
@@ -41,7 +42,7 @@ namespace ncnn {
             return -1;
         }
 
-        if (first.elemsize != sizeof(float)
+        if (first.elemsize != sizeof(float) && first.elemsize != 1u
             && !(first.elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
             NCNN_LOGE("  *  CUDA Concat forward failed  unsupported input storage");

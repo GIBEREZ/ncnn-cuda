@@ -11,7 +11,7 @@
 namespace ncnn {
 
 // Both widths are contiguous. The other axes select independent matrices.
-// Use padded 32-bit words in shared memory even for 16-bit storage.
+// Use padded 32-bit words in shared memory also for byte and 16-bit storage.
 template<typename T>
 static __device__ __forceinline__ void permute_transpose_tile(const T* __restrict__ src, T* __restrict__ dst,
                                                               unsigned w, unsigned h, unsigned tx, unsigned ty,
@@ -391,6 +391,8 @@ int permute_cuda(const CudaMat& input_blob, CudaMat& output_blob, const int* axe
         return ret;
     }
 
+    if (input_blob.elemsize == 1u)
+        return launch_permute<unsigned char>(input_blob, output_blob, axes, stream);
     if (input_blob.elemsize == 2u)
         return launch_permute<unsigned short>(input_blob, output_blob, axes, stream);
 

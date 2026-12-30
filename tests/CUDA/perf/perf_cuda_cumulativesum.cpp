@@ -30,6 +30,10 @@ int run()
     perf_cumulativesum(a4, 3);
     perf_cumulativesum(make_input(ncnn::Mat(256, 128)), 1);
     perf_cumulativesum(make_input(ncnn::Mat(100000)), 0);
+    perf_cumulativesum(make_input(ncnn::Mat(129)), 0);
+    perf_cumulativesum(make_input(ncnn::Mat(1024)), 0);
+    perf_cumulativesum(make_input(ncnn::Mat(1025)), 0);
+    perf_cumulativesum(make_input(ncnn::Mat(129, 128)), 1);
     return 0;
 }
 

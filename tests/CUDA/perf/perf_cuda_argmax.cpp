@@ -12,15 +12,24 @@ extern const char layer[] = "ArgMax";
 
 static ncnn::Mat argmax_input(int size)
 {
+    if (current_precision() == Precision::int8)
+    {
+        ncnn::Mat bytes(size, (size_t)1u);
+        for (int i = 0; i < size; i++)
+            ((signed char*)bytes.data)[i] = (signed char)((i * 37 + 11) % 256 - 128);
+        return bytes;
+    }
     ncnn::Mat a(size);
     // CPU ArgMax scans Mat::total(). The async upload copies only valid elements.
     // Keep the padding below every valid input so it cannot win a tie.
     for (size_t i = size; i < a.total(); i++)
         ((float*)a.data)[i] = -1.f;
+    // Keep the full ordering range representable before FP16 rounding.
+    const float scale = current_precision() == Precision::fp16 ? 0.5f : 1.f;
     float* ptr = a;
     for (int i = 0; i < size; i++)
     {
-        ptr[i] = (float)((i * 37 + 11) % 100003);
+        ptr[i] = (float)((i * 37 + 11) % 100003) * scale;
     }
     return a;
 }
@@ -43,6 +52,9 @@ int run()
     perf_argmax(argmax_input(100000), 0, 1);
     perf_argmax(argmax_input(100000), 0, 5);
     perf_argmax(argmax_input(100000), 1, 5);
+    perf_argmax(argmax_input(1024), 1, 5);
+    perf_argmax(argmax_input(8192), 1, 5);
+    perf_argmax(argmax_input(262148), 1, 5);
     return 0;
 }
 

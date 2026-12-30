@@ -22,7 +22,14 @@ static int test_cuda_reorg_mode()
 {
     return 0
            || test_cuda_reorg(RandomMat(8, 6, 3), 2, 0)
-           || test_cuda_reorg(RandomMat(8, 6, 3), 2, 1);
+           || test_cuda_reorg(RandomMat(8, 6, 3), 2, 1)
+           || test_cuda_reorg(RandomMat(1, 1, 1), 1, 0)
+           || test_cuda_reorg(RandomMat(7, 5, 3), 2, 1)
+           || test_cuda_reorg(make_input(ncnn::Mat(13, 11, 5), 127.f), 3, 0)
+           || test_cuda_reorg(RandomMat(9, 9, 3), 3, 1)
+           || test_cuda_reorg(RandomMat(17, 11, 3), 4, 0)
+           || test_cuda_reorg(RandomMat(16, 12, 3), 4, 1)
+           || test_cuda_reorg(RandomMat(11, 13, 2), 5, 0);
 }
 
 int run()

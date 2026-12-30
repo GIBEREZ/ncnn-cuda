@@ -17,6 +17,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     static int get_slice_size(const int* slices_ptr, const int* indices_ptr, int output_index, int output_count, int start, int extent)
@@ -75,7 +76,7 @@ namespace ncnn {
 
         const CudaMat& input_blob = input_blobs[0];
         const size_t elemsize = input_blob.elemsize;
-        if (elemsize != sizeof(float) && !(elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
+        if (elemsize != sizeof(float) && elemsize != 1u && !(elemsize == 2u && (opt.use_bf16_storage || opt.use_fp16_storage)))
         {
             NCNN_LOGE("  *  CUDA Slice forward failed  unsupported input storage");
             return -1;

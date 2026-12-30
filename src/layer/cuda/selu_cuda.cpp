@@ -19,8 +19,8 @@ namespace ncnn {
 
     int SELU_cuda::load_param(const ParamDict& pd)
     {
-        alpha = pd.get(0, 1.673264f);
-        lambda = pd.get(1, 1.050700f);
+        alpha = pd.get(0, 1.67326324f);
+        lambda = pd.get(1, 1.050700987f);
         return 0;
     }
 

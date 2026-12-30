@@ -12,6 +12,8 @@ namespace ncnn {
         one_blob_only = true;
         support_inplace = true;
         support_cuda = true;
+        support_fp16_storage = true;
+        support_bf16_storage = true;
     }
 
     int Bias_cuda::load_param(const ParamDict& pd)
@@ -54,13 +56,13 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA Bias inplace failed  input_blob is empty");
             return -100;
         }
-        if (input_blob.elemsize != sizeof(float) || bias_blob.empty() || bias_blob.w < input_blob.c)
+        if (bias_blob.empty() || bias_blob.elemsize != sizeof(float) || bias_blob.w < input_blob.c)
         {
-            NCNN_LOGE("  *  CUDA Bias inplace failed  expected FP32 input and one bias per channel");
+            NCNN_LOGE("  *  CUDA Bias inplace failed  expected one FP32 bias per channel");
             return -100;
         }
 
-        const int ret = bias_cuda_inplace(input_blob, cmd, opt);
+        const int ret = bias_cuda_inplace(input_blob, bias_blob, cmd, opt);
         if (ret != 0)
         {
             NCNN_LOGE("  *  CUDA Bias inplace failed  bias_cuda_inplace returned %d", ret);

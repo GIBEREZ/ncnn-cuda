@@ -1,6 +1,5 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
-// SELU CUDA kernel: f(x) = lambda * (x if x > 0 else alpha * (exp(x) - 1))
 
 #include "selu_cuda.h"
 
@@ -9,6 +8,11 @@
 #include <cuda_fp16.h>
 
 namespace ncnn {
+
+    static __device__ __forceinline__ float selu_value(float x, float alpha, float lambda)
+    {
+        return x < 0.f ? (expf(x) - 1.f) * (alpha * lambda) : x * lambda;
+    }
 
     __global__ void selu_kernel(const float* input, float* output, int number,
                                 float alpha, float lambda)
@@ -20,10 +24,10 @@ namespace ncnn {
         {
             float4 vec_in = *(const float4*)&input[idxElement];
             float4 vec_out;
-            vec_out.x = vec_in.x > 0.f ? lambda * vec_in.x : lambda * alpha * (expf(vec_in.x) - 1.f);
-            vec_out.y = vec_in.y > 0.f ? lambda * vec_in.y : lambda * alpha * (expf(vec_in.y) - 1.f);
-            vec_out.z = vec_in.z > 0.f ? lambda * vec_in.z : lambda * alpha * (expf(vec_in.z) - 1.f);
-            vec_out.w = vec_in.w > 0.f ? lambda * vec_in.w : lambda * alpha * (expf(vec_in.w) - 1.f);
+            vec_out.x = selu_value(vec_in.x, alpha, lambda);
+            vec_out.y = selu_value(vec_in.y, alpha, lambda);
+            vec_out.z = selu_value(vec_in.z, alpha, lambda);
+            vec_out.w = selu_value(vec_in.w, alpha, lambda);
             *(float4*)&output[idxElement] = vec_out;
         }
         else
@@ -34,10 +38,24 @@ namespace ncnn {
                 if (elem_idx < number)
                 {
                     float val = input[elem_idx];
-                    output[elem_idx] = val > 0.f ? lambda * val : lambda * alpha * (expf(val) - 1.f);
+                    output[elem_idx] = selu_value(val, alpha, lambda);
                 }
             }
         }
+    }
+
+    // Borrowed views need scalar accesses and independent channel strides.
+    static __global__ void selu_view_kernel(const float* input, float* output, int count, int plane,
+                                           size_t input_step, size_t output_step, float alpha, float lambda)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / plane;
+        const int j = i - q * plane;
+        const float x = input[q * input_step + j];
+        output[q * output_step + j] = selu_value(x, alpha, lambda);
     }
 
     template<bool bf16>
@@ -51,7 +69,7 @@ namespace ncnn {
         const int q = input_padding || output_padding ? i / channel_size : 0;
         const unsigned short bits = input[i + q * input_padding];
         const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-        const float y = x < 0.f ? (expf(x) - 1.f) * (alpha * lambda) : x * lambda;
+        const float y = selu_value(x, alpha, lambda);
         output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
                                               : __half_as_ushort(__float2half_rn(y));
     }
@@ -95,6 +113,24 @@ namespace ncnn {
             return 0;
         }
 
+        if (!input_blob.refcount || !output_blob.refcount || input_blob.cstep != output_blob.cstep)
+        {
+            const int plane = input_blob.w * input_blob.h * input_blob.d;
+            const int count = plane * input_blob.c;
+            const int threads_per_block = 256;
+            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+            selu_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data),
+                count, plane, input_blob.cstep, output_blob.cstep, alpha, lambda);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA SELU %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+                return -1;
+            }
+            return 0;
+        }
+
         int number = input_blob.total();
 
         int threads_per_block = 256;
@@ -117,7 +153,7 @@ namespace ncnn {
 
     int selu_cuda_inplace(CudaMat& input_blob, float alpha, float lambda, CudaCompute& cmd, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.elemsize != sizeof(float) || !input_blob.refcount)
             return selu_cuda(input_blob, input_blob, alpha, lambda, cmd, opt);
 
         cudaStream_t stream = nullptr;

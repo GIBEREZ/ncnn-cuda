@@ -318,8 +318,7 @@ __global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
     const int warp = threadIdx.x >> 5;
     const int max_dim = p.embed_dim > p.out_embed_dim ? p.embed_dim : p.out_embed_dim;
     float* tile = shared;
-    float* probabilities = tile + keys_per_tile * (max_dim + 1);
-    float* query_shared = probabilities + queries_per_block * keys_per_tile;
+    float* query_shared = tile + keys_per_tile * (max_dim + 1);
 
     const int query_tiles = p.src_seqlen / queries_per_block;
     const int head = blockIdx.x / query_tiles;
@@ -384,16 +383,28 @@ __global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
         float score1 = -FLT_MAX;
         if (lane < key_count)
         {
-            float dot0 = 0.f;
-            float dot1 = 0.f;
-            for (int d = 0; d < p.embed_dim; d++)
+            // Independent partial sums avoid a head-width FMA dependency chain.
+            constexpr int parts = Dim ? 4 : 1;
+            float dot0[parts] = {};
+            float dot1[parts] = {};
+            for (int d = 0; d < p.embed_dim; d += parts)
             {
-                const float kval = tile[lane * (p.embed_dim + 1) + d];
-                dot0 = fmaf(qptr0[d], kval, dot0);
-                dot1 = fmaf(qptr1[d], kval, dot1);
+                #pragma unroll
+                for (int i = 0; i < parts; i++)
+                {
+                    const float kval = tile[lane * (p.embed_dim + 1) + d + i];
+                    dot0[i] = fmaf(qptr0[d + i], kval, dot0[i]);
+                    dot1[i] = fmaf(qptr1[d + i], kval, dot1[i]);
+                }
             }
-            score0 = dot0 * p.scale;
-            score1 = dot1 * p.scale;
+            #pragma unroll
+            for (int i = 1; i < parts; i++)
+            {
+                dot0[0] += dot0[i];
+                dot1[0] += dot1[i];
+            }
+            score0 = dot0[0] * p.scale;
+            score1 = dot1[0] * p.scale;
             if (maskptr0)
             {
                 score0 += maskptr0[key_start + lane];
@@ -419,8 +430,6 @@ __global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
         row_sum1 = row_sum1 * correction1 + tile_sum1;
         row_max0 = new_max0;
         row_max1 = new_max1;
-        probabilities[warp * 64 + lane] = probability0;
-        probabilities[warp * 64 + 32 + lane] = probability1;
 
         __syncthreads();
         const int value_load_count = key_count * p.out_embed_dim;
@@ -441,8 +450,8 @@ __global__ void sdpa_tiled16_attention_kernel(const float* __restrict__ query,
         }
         for (int j = 0; j < key_count; j++)
         {
-            const float p0 = probabilities[warp * 64 + j];
-            const float p1 = probabilities[warp * 64 + 32 + j];
+            const float p0 = __shfl_sync(0xffffffffu, probability0, j);
+            const float p1 = __shfl_sync(0xffffffffu, probability1, j);
             #pragma unroll
             for (int i = 0; i < 8; i++)
             {
@@ -481,7 +490,7 @@ static int sdpa_cuda_launch_tiled16_attention(cudaStream_t stream, const CudaMat
     if (value.w > 256)
         return 1;
     const int max_dim = query.w > value.w ? query.w : value.w;
-    const size_t shared_bytes = ((size_t)32 * (max_dim + 1) + 16 * 32 + 16 * (query.w + 1)) * sizeof(float);
+    const size_t shared_bytes = ((size_t)32 * (max_dim + 1) + 16 * (query.w + 1)) * sizeof(float);
     if (shared_bytes > 48u * 1024u)
         return 1;
 
@@ -508,6 +517,7 @@ static int sdpa_cuda_launch_tiled16_attention(cudaStream_t stream, const CudaMat
     auto kernel = query.w == 64 && value.w == 64 ? sdpa_tiled16_attention_kernel<64>
                 : query.w == 128 && value.w == 128 ? sdpa_tiled16_attention_kernel<128>
                                                     : sdpa_tiled16_attention_kernel<0>;
+    sdpa_algorithm = "tiled16_fp32";
     kernel<<<blocks, 256, shared_bytes, stream>>>(
         (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
         attn_mask ? (const float*)attn_mask->gpu_data : 0, (float*)output.gpu_data, p);
@@ -549,16 +559,11 @@ static int sdpa_cuda_launch_tiled_attention(cudaStream_t stream, const CudaMat& 
     p.mask_cstep = attn_mask ? attn_mask->cstep : 0;
     p.scale = scale;
 
+    sdpa_algorithm = "tiled_fp32";
     sdpa_tiled_attention_kernel<<<blocks, queries_per_block * 32, shared_bytes, stream>>>(
         (const float*)query.gpu_data, (const float*)key.gpu_data, (const float*)value.gpu_data,
         attn_mask ? (const float*)attn_mask->gpu_data : 0, (float*)output.gpu_data, p);
-    const cudaError_t error = cudaGetLastError();
-    if (error != cudaSuccess)
-    {
-        NCNN_LOGE("  *  CUDA SDPA tiled launch failed: %s", cudaGetErrorString(error));
-        return -1;
-    }
-    return 0;
+    return sdpa_cuda_check_error();
 }
 
 // Split long decode rows so multiple blocks work on each head. Each warp
@@ -646,7 +651,14 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
     __shared__ SDPADecodePack<float> accum[Heads][8][32 * Packs];
     // Each warp consumes at most 32 keys. Keep one logit per lane and
     // broadcast it within that same warp for PV, including partial splits.
-    const int slot = warp + lane * 8;
+    // Independent subwarps cover several keys at once. A lane keeps
+    // one logit from its own group for the later full-warp PV pass.
+    constexpr int group_lanes = Heads == 4 || Packs == 2 ? 16 : 8;
+    constexpr int groups = 32 / group_lanes;
+    constexpr int query_packs = Packs * groups;
+    const int sublane = lane % group_lanes;
+    const int group = lane / group_lanes;
+    const int slot = warp + (sublane * groups + group) * 8;
     float scores[Heads] = {};
     if (attn_mask && slot < count)
     {
@@ -655,16 +667,16 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
         for (int h = 0; h < Heads; h++)
             scores[h] = attn_mask[(head + h) * step + start + slot];
     }
-    float qv[Heads][Packs][4];
+    float qv[Heads][query_packs][4];
     float maximum[Heads];
     #pragma unroll
     for (int h = 0; h < Heads; h++)
     {
         const Pack* q = (const Pack*)(query + (size_t)(head + h) * p.query_cstep);
         #pragma unroll
-        for (int i = 0; i < Packs; i++)
+        for (int i = 0; i < query_packs; i++)
         {
-            const int col = i * 32 + lane;
+            const int col = i * group_lanes + sublane;
             const Pack x = col < qwidth ? q[col] : Pack{};
             #pragma unroll
             for (int t = 0; t < 4; t++)
@@ -673,15 +685,16 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
     }
     // Grouped queries use identical K/V rows. Keep their numerators
     // and normalization factors independent while sharing the loads.
-    #pragma unroll 4
-    for (int j = warp; j < count; j += 8)
+    #pragma unroll 2
+    for (int base = warp; base < count; base += groups * 8)
     {
+        const int j = base + group * 8;
         float dot[Heads] = {};
         #pragma unroll
-        for (int i = 0; i < Packs; i++)
+        for (int i = 0; i < query_packs; i++)
         {
-            const int col = i * 32 + lane;
-            if (col < qwidth)
+            const int col = i * group_lanes + sublane;
+            if (j < count && col < qwidth)
             {
                 Pack x;
                 if constexpr (Cache::enabled)
@@ -701,8 +714,8 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
         for (int h = 0; h < Heads; h++)
         {
             #pragma unroll
-            for (int offset = 16; offset; offset >>= 1)
-                dot[h] += __shfl_xor_sync(0xffffffffu, dot[h], offset);
+            for (int offset = group_lanes / 2; offset; offset >>= 1)
+                dot[h] += __shfl_xor_sync(0xffffffffu, dot[h], offset, group_lanes);
             if (slot == j)
                 scores[h] = dot[h] * p.scale + scores[h];
         }
@@ -720,7 +733,7 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
     {
         const float m = sdpa_cuda_warp_max(lane < 8 ? maxima[h][lane] : -FLT_MAX);
         maximum[h] = __shfl_sync(0xffffffffu, m, 0);
-        scores[h] = slot < count ? expf(scores[h] - maximum[h]) : 0.f;
+        scores[h] = slot < count ? __expf(scores[h] - maximum[h]) : 0.f;
         const float sum = sdpa_cuda_warp_sum(scores[h]);
         if (lane == 0)
             sums[h][warp] = sum;
@@ -746,7 +759,8 @@ __global__ void sdpa_decode_vector_kernel(const Storage* __restrict__ query,
             #pragma unroll
             for (int h = 0; h < Heads; h++)
             {
-                const float weight = __shfl_sync(0xffffffffu, scores[h], j >> 3);
+                const int src = (j / 8) / groups + ((j / 8) % groups) * group_lanes;
+                const float weight = __shfl_sync(0xffffffffu, scores[h], src);
                 #pragma unroll
                 for (int t = 0; t < 4; t++)
                     a[h][t] = fmaf(weight, x.x[t], a[h][t]);
@@ -1353,6 +1367,7 @@ static int sdpa_cuda_launch_attention(cudaStream_t stream, const CudaMat& query,
     p.mask_cstep = attn_mask ? attn_mask->cstep : 0;
     p.scale = scale;
 
+    sdpa_algorithm = "warp_fp32";
     for (int out_start = 0; out_start < value.w; out_start += 256)
     {
         p.out_start = out_start;
@@ -1537,6 +1552,22 @@ static __device__ __forceinline__ unsigned int sdpa_flash_address(uint4* tile, i
 template<int Dim, int Columns, int Threads>
 static __device__ __forceinline__ void sdpa_flash_copy(uint4* tile, const unsigned short* src, int length, int width)
 {
+    // A complete, unpadded tile needs neither per-vector bounds checks
+    // nor zero-fill predicates. Partial and strided tiles keep the guarded path.
+    if (length >= Columns && width == Dim)
+    {
+        #pragma unroll
+        for (int i = 0; i < Columns * (Dim / 8); i += Threads)
+        {
+            const int index = i + threadIdx.x;
+            const unsigned int dst = sdpa_flash_address<Dim>(tile, index / (Dim / 8), index % (Dim / 8));
+            const uint4* ptr = reinterpret_cast<const uint4*>(src) + index;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(dst), "l"(ptr) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" : : : "memory");
+        return;
+    }
+
     #pragma unroll
     for (int i = 0; i < Columns * (Dim / 8); i += Threads)
     {
@@ -2202,6 +2233,166 @@ static int sdpa_cuda_launch_int8(cudaStream_t stream, const CudaMat& query, cons
     return sdpa_cuda_check_error();
 }
 
+// Several queries of a single head reuse each vector loaded from K/V.
+// One warp normalizes each row, then all warps cooperate on the PV sum.
+// Keep scores in shared memory to avoid two short GEMMs and a score buffer.
+template<int Width, int Rows, int MaxLength>
+static __global__ void sdpa_short_fp32_kernel(const float4* query, const float4* key, const float4* value,
+                                              const float* mask, float4* output, SDPACudaParam p)
+{
+    constexpr int packs = Width / 4;
+    constexpr int threads = 32 * Rows;
+    constexpr int stripes = threads / packs;
+    const int tid = threadIdx.x;
+    const int head = blockIdx.y;
+    const int group = head / p.num_heads_per_group;
+    const int first = blockIdx.x * Rows;
+    const int lane = tid & 31;
+    const int warp = tid / 32;
+    const int sublane = tid & 15;
+    const int length = p.dst_seqlen;
+    const int queries = min(Rows, p.src_seqlen - first);
+    __shared__ float scores[Rows][MaxLength];
+    __shared__ float4 partial[Rows][threads];
+
+    query += head * (p.query_cstep / 4) + (size_t)first * packs;
+    key += group * (p.key_cstep / 4);
+    value += group * (p.value_cstep / 4);
+    if (mask)
+        mask += head * p.mask_cstep + (size_t)first * p.mask_w;
+    float4 q[Rows][packs / 16];
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+    {
+        #pragma unroll
+        for (int i = 0; i < packs / 16; i++)
+            q[r][i] = query[min(r, queries - 1) * packs + i * 16 + sublane];
+    }
+    for (int base = 0; base < length; base += threads / 16)
+    {
+        const int col = base + tid / 16;
+        float dot[Rows] = {};
+        #pragma unroll
+        for (int i = 0; i < packs / 16; i++)
+        {
+            const float4 k = key[min(col, length - 1) * packs + i * 16 + sublane];
+            #pragma unroll
+            for (int r = 0; r < Rows; r++)
+            {
+                dot[r] = fmaf(q[r][i].x, k.x, dot[r]);
+                dot[r] = fmaf(q[r][i].y, k.y, dot[r]);
+                dot[r] = fmaf(q[r][i].z, k.z, dot[r]);
+                dot[r] = fmaf(q[r][i].w, k.w, dot[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < Rows; r++)
+        {
+            #pragma unroll
+            for (int step = 8; step; step >>= 1)
+                dot[r] += __shfl_down_sync(0xffffffffu, dot[r], step, 16);
+            if (sublane == 0 && col < length)
+                scores[r][col] = dot[r] * p.scale;
+        }
+    }
+    __syncthreads();
+
+    float prob[MaxLength / 32];
+    float maximum = -FLT_MAX;
+    #pragma unroll
+    for (int j = 0; j < MaxLength / 32; j++)
+    {
+        const int col = j * 32 + lane;
+        const float bias = mask && warp < queries && col < length ? mask[(size_t)warp * p.mask_w + col] : 0.f;
+        prob[j] = col < length ? scores[warp][col] + bias : -FLT_MAX;
+        maximum = fmaxf(maximum, prob[j]);
+    }
+    maximum = __shfl_sync(0xffffffffu, sdpa_cuda_warp_max(maximum), 0);
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < MaxLength / 32; j++)
+    {
+        prob[j] = j * 32 + lane < length ? __expf(prob[j] - maximum) : 0.f;
+        sum += prob[j];
+    }
+    const float inv = 1.f / __shfl_sync(0xffffffffu, sdpa_cuda_warp_sum(sum), 0);
+    #pragma unroll
+    for (int j = 0; j < MaxLength / 32; j++)
+        scores[warp][j * 32 + lane] = prob[j] * inv;
+    __syncthreads();
+
+    const int channel = tid % packs;
+    float4 accum[Rows] = {};
+    #pragma unroll 4
+    for (int col = tid / packs; col < length; col += stripes)
+    {
+        const float4 v = value[col * packs + channel];
+        #pragma unroll
+        for (int r = 0; r < Rows; r++)
+        {
+            const float weight = scores[r][col];
+            accum[r].x = fmaf(weight, v.x, accum[r].x);
+            accum[r].y = fmaf(weight, v.y, accum[r].y);
+            accum[r].z = fmaf(weight, v.z, accum[r].z);
+            accum[r].w = fmaf(weight, v.w, accum[r].w);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; r++)
+        partial[r][tid] = accum[r];
+    __syncthreads();
+    const int row = tid / packs;
+    if (row < queries)
+    {
+        float4 total = partial[row][channel];
+        #pragma unroll
+        for (int i = 1; i < stripes; i++)
+        {
+            const float4 x = partial[row][i * packs + channel];
+            total.x += x.x;
+            total.y += x.y;
+            total.z += x.z;
+            total.w += x.w;
+        }
+        output[head * (p.output_cstep / 4) + (size_t)(first + row) * packs + channel] = total;
+    }
+}
+
+static int sdpa_cuda_launch_short_fp32(cudaStream_t stream, const CudaMat& query, const CudaMat& key, const CudaMat& value,
+                                       const CudaMat* mask, CudaMat& output, float scale)
+{
+    if (query.w != value.w || (query.w != 64 && query.w != 128) || query.c > 65535 || key.h > 512 || query.h < 2)
+        return 1;
+    // Views must preserve vector alignment across all channel pitches.
+    const uintptr_t ptrs = (uintptr_t)query.gpu_data | (uintptr_t)key.gpu_data | (uintptr_t)value.gpu_data | (uintptr_t)output.gpu_data;
+    if ((ptrs & 15) || ((query.cstep | key.cstep | value.cstep | output.cstep) & 3))
+        return 1;
+
+    SDPACudaParam p = {};
+    p.src_seqlen = query.h;
+    p.dst_seqlen = key.h;
+    p.num_heads_per_group = query.c / key.c;
+    p.query_cstep = query.cstep;
+    p.key_cstep = key.cstep;
+    p.value_cstep = value.cstep;
+    p.output_cstep = output.cstep;
+    p.mask_cstep = mask && mask->c > 1 ? mask->cstep : 0;
+    p.mask_w = mask ? mask->w : 0;
+    p.scale = scale;
+    const int rows = query.w == 64 ? 4 : 8;
+    const int threads_per_block = rows * 32;
+    const dim3 blocks_per_grid((query.h - 1) / rows + 1, query.c);
+    auto kernel = query.w == 64
+                ? (key.h <= 128 ? sdpa_short_fp32_kernel<64, 4, 128> : sdpa_short_fp32_kernel<64, 4, 512>)
+                : (key.h <= 128 ? sdpa_short_fp32_kernel<128, 8, 128> : sdpa_short_fp32_kernel<128, 8, 512>);
+    kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+        static_cast<const float4*>(query.gpu_data), static_cast<const float4*>(key.gpu_data),
+        static_cast<const float4*>(value.gpu_data), mask ? static_cast<const float*>(mask->gpu_data) : 0,
+        static_cast<float4*>(output.gpu_data), p);
+    sdpa_algorithm = "short_fp32";
+    return sdpa_cuda_check_error();
+}
+
 // A four-warp block produces 64 complete FP32 query rows. Two shared
 // tiles let each warp overlap its QK work with the V transfer, then its
 // PV work with the next K transfer. No global score matrix is needed.
@@ -2620,12 +2811,12 @@ struct SDPACacheCopy
     size_t count;
 };
 
-static SDPACacheCopy sdpa_cache_copy(CudaMat& dst, const CudaMat& past, const CudaMat& current)
+static SDPACacheCopy sdpa_cache_copy(CudaMat& dst, const CudaMat& past, const CudaMat& current, bool include_prefix = false)
 {
     // A reused cache already contains the prefix. When growing, copy the
     // valid history and append the new rows in the same launch.
     const size_t history = (size_t)(dst.h - current.h) * current.w;
-    const size_t skip = dst.gpu_data == past.gpu_data ? history : 0;
+    const size_t skip = !include_prefix && dst.gpu_data == past.gpu_data ? history : 0;
     return {(unsigned char*)dst.gpu_data + skip * dst.elemsize, past.gpu_data, current.gpu_data,
             dst.cstep, past.cstep, current.cstep, history - skip, (size_t)dst.h * dst.w - skip};
 }
@@ -2673,6 +2864,469 @@ static int sdpa_cuda_append_kv(cudaStream_t stream, const SDPACacheCopy& key, co
         sdpa_append_kv_kernel<float><<<blocks_per_grid, threads_per_block, 0, stream>>>(key, value, channels);
     return sdpa_cuda_check_error();
 }
+
+#if NCNN_INT8
+// These are NCNN's model-requested dynamic INT8 products. Unlike the
+// adaptive flash path, both QK and PV use signed bytes and INT32 sums.
+struct SDPAInt8
+{
+    int width;
+    int key_stride;
+    int channels;
+    int queries;
+    int length;
+    int heads_per_group;
+    int query_words;
+    int probability_words;
+    size_t query_step;
+    size_t key_step;
+    size_t value_step;
+    size_t output_step;
+    size_t mask_step;
+    int mask_width;
+    float scale;
+    int* q;
+    int* k;
+    int* v;
+    int* probabilities;
+    float* scores;
+    float* q_scales;
+    float* k_scales;
+    float* v_scales;
+};
+
+static __device__ __forceinline__ float sdpa_int8_scale(float absmax)
+{
+    return absmax == 0.f ? 1.f : __fdiv_rn(127.f, absmax);
+}
+
+static __device__ __forceinline__ int sdpa_int8_quantize(float x, float scale)
+{
+    return max(-127, min(127, (int)roundf(__fmul_rn(x, scale))));
+}
+
+static __device__ __forceinline__ int sdpa_int8_pack(const float* src, int valid, int stride, float scale)
+{
+    unsigned int word = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+    {
+        const unsigned int x = i < valid ? sdpa_int8_quantize(src[(size_t)i * stride], scale) : 0;
+        word |= (x & 255u) << (8 * i);
+    }
+    return (int)word;
+}
+
+static __device__ __forceinline__ int sdpa_int8_dot(int a, int b, int sum)
+{
+#if __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, sum);
+#else
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        sum += (signed char)(a >> (8 * i)) * (signed char)(b >> (8 * i));
+    return sum;
+#endif
+}
+
+template<bool Maximum>
+static __device__ __forceinline__ float sdpa_int8_reduce(float x)
+{
+    __shared__ float partial[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    x = Maximum ? sdpa_cuda_warp_max(x) : sdpa_cuda_warp_sum(x);
+    if (!lane)
+        partial[warp] = x;
+    __syncthreads();
+    x = lane < blockDim.x / 32 ? partial[lane] : Maximum ? -FLT_MAX : 0.f;
+    x = Maximum ? sdpa_cuda_warp_max(x) : sdpa_cuda_warp_sum(x);
+    return __shfl_sync(0xffffffffu, x, 0);
+}
+
+// Scan K and V in parallel over each head. Cache growth and the first
+// reduction consume the same FP32 values, including a reused prefix.
+template<typename T, int Lanes>
+static __global__ void sdpa_int8_max_kernel(SDPACacheCopy key, SDPACacheCopy value, float* maxima)
+{
+    const SDPACacheCopy copy = blockIdx.z ? value : key;
+    const int group = blockIdx.x;
+    const size_t prefix = copy.prefix / Lanes;
+    const size_t count = copy.count / Lanes;
+    const T* past = static_cast<const T*>(copy.past);
+    const T* current = static_cast<const T*>(copy.current) + group * (copy.current_step / Lanes);
+    T* dst = static_cast<T*>(copy.dst);
+    float absmax = 0.f;
+    for (size_t i = blockIdx.y * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.y)
+    {
+        const T x = i < prefix ? past[group * (copy.past_step / Lanes) + i] : current[i - prefix];
+        if (dst && (i >= prefix || dst != past))
+            dst[group * (copy.dst_step / Lanes) + i] = x;
+        if constexpr (Lanes == 4)
+            absmax = fmaxf(absmax, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
+        else
+            absmax = fmaxf(absmax, fabsf(x));
+    }
+    absmax = sdpa_int8_reduce<true>(absmax);
+    if (!threadIdx.x)
+        maxima[(blockIdx.z * gridDim.x + group) * gridDim.y + blockIdx.y] = absmax;
+}
+
+// Without a cache, the CPU quantizes only the first Q.w elements of
+// each physical K row. Exclude the suffix even from the group scale.
+static __global__ void sdpa_int8_strided_max_kernel(const float* key, const float* value, float* maxima, SDPAInt8 p)
+{
+    const int group = blockIdx.x;
+    const bool is_key = blockIdx.z == 0;
+    const float* src = is_key ? key + group * p.key_step : value + group * p.value_step;
+    const int stride = is_key ? p.key_stride : p.channels;
+    const int width = is_key ? p.width : p.channels;
+    float absmax = 0.f;
+    for (size_t row = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32; row < p.length; row += gridDim.y * (blockDim.x / 32))
+    {
+        const float* ptr = src + row * stride;
+        for (size_t col = threadIdx.x & 31; col < width; col += 32)
+            absmax = fmaxf(absmax, fabsf(ptr[col]));
+    }
+    absmax = sdpa_int8_reduce<true>(absmax);
+    if (!threadIdx.x)
+        maxima[(blockIdx.z * gridDim.x + group) * gridDim.y + blockIdx.y] = absmax;
+}
+
+// K is transposed by packed words. A warp can now read one word
+// from 32 different keys in one coalesced operation. V is packed down
+// the sequence so each DP4A consumes four probabilities at a time.
+static __global__ void sdpa_int8_kv_kernel(const float* key, const float* value, const float* maxima, SDPAInt8 p)
+{
+    const int group = blockIdx.x;
+    const bool is_key = blockIdx.z == 0;
+    const float* src = is_key ? key + group * p.key_step : value + group * p.value_step;
+    const int width = is_key ? p.width : p.channels;
+    const int tid = threadIdx.x;
+    const float part = tid < gridDim.y ? maxima[(blockIdx.z * gridDim.x + group) * gridDim.y + tid] : 0.f;
+    const float scale = sdpa_int8_scale(sdpa_int8_reduce<true>(part));
+    if (!tid && !blockIdx.y)
+        (is_key ? p.k_scales : p.v_scales)[group] = scale;
+
+    if (is_key)
+    {
+        __shared__ int packed[32][33];
+        int* out = p.k + (size_t)group * p.query_words * p.length;
+        const int x = tid & 31;
+        const int y = tid >> 5;
+        for (int start = blockIdx.y * 32; start < p.length; start += gridDim.y * 32)
+        {
+            for (int w = 0; w < p.query_words; w += 32)
+            {
+                const int col = (w + x) * 4;
+                #pragma unroll
+                for (int i = y; i < 32; i += 8)
+                {
+                    if (col < width && start + i < p.length)
+                        packed[i][x] = sdpa_int8_pack(src + (size_t)(start + i) * p.key_stride + col, width - col, 1, scale);
+                }
+                __syncthreads();
+                #pragma unroll
+                for (int i = y; i < 32; i += 8)
+                {
+                    if (w + i < p.query_words && start + x < p.length)
+                        out[(size_t)(w + i) * p.length + start + x] = packed[x][i];
+                }
+                __syncthreads();
+            }
+        }
+    }
+    else
+    {
+        const int words = p.probability_words * width;
+        int* out = p.v + (size_t)group * words;
+        for (int i = blockIdx.y * blockDim.x + tid; i < words; i += gridDim.y * blockDim.x)
+        {
+            const int row = i / width * 4;
+            const int col = i % width;
+            out[i] = sdpa_int8_pack(src + (size_t)row * width + col, p.length - row, width, scale);
+        }
+    }
+}
+
+static __global__ void sdpa_int8_query_kernel(const float* query, SDPAInt8 p, int first)
+{
+    const int row = first + blockIdx.x;
+    const float* src = query + (row / p.queries) * p.query_step + (size_t)(row % p.queries) * p.width;
+    float absmax = 0.f;
+    for (int i = threadIdx.x; i < p.width; i += blockDim.x)
+        absmax = fmaxf(absmax, fabsf(src[i]));
+    const float scale = sdpa_int8_scale(sdpa_int8_reduce<true>(absmax));
+    if (!threadIdx.x)
+        p.q_scales[blockIdx.x] = scale;
+    for (int i = threadIdx.x; i < p.query_words; i += blockDim.x)
+        p.q[(size_t)blockIdx.x * p.query_words + i] = sdpa_int8_pack(src + i * 4, p.width - i * 4, 1, scale);
+}
+
+static __global__ void sdpa_int8_qk_kernel(const float* mask, SDPAInt8 p, int first)
+{
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= p.length)
+        return;
+    const int row = first + blockIdx.y;
+    const int head = row / p.queries;
+    const int group = head / p.heads_per_group;
+    const int* q = p.q + (size_t)blockIdx.y * p.query_words;
+    const int* k = p.k + (size_t)group * p.length * p.query_words + col;
+    int sum = 0;
+    #pragma unroll 8
+    for (int i = 0; i < p.query_words; i++)
+        sum = sdpa_int8_dot(q[i], k[(size_t)i * p.length], sum);
+    const float descale = __fdiv_rn(1.f, p.q_scales[blockIdx.y] * p.k_scales[group]);
+    const float score = __fmul_rn(sum * descale, p.scale);
+    const float bias = mask ? mask[head * p.mask_step + (size_t)(row % p.queries) * p.mask_width + col] : 0.f;
+    p.scores[(size_t)blockIdx.y * p.length + col] = score + bias;
+}
+
+// For short contexts keep the quantized query and the probabilities
+// on chip. Each thread owns one key in each strip of the score row.
+template<int Threads, int Strips>
+static __global__ void sdpa_int8_fused_kernel(const float* query, const float* mask, float* output, SDPAInt8 p)
+{
+    __shared__ int q[64];
+    __shared__ int probabilities[Threads * Strips / 4];
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x % p.queries;
+    const int head = blockIdx.x / p.queries;
+    const int group = head / p.heads_per_group;
+    const float* src = query + head * p.query_step + (size_t)row * p.width;
+    float qmax = 0.f;
+    for (int i = tid; i < p.width; i += Threads)
+        qmax = fmaxf(qmax, fabsf(src[i]));
+    const float qscale = sdpa_int8_scale(sdpa_int8_reduce<true>(qmax));
+    if (tid < p.query_words)
+        q[tid] = sdpa_int8_pack(src + tid * 4, p.width - tid * 4, 1, qscale);
+    __syncthreads();
+
+    const int* k = p.k + (size_t)group * p.query_words * p.length;
+    int dot[Strips] = {};
+    #pragma unroll 4
+    for (int i = 0; i < p.query_words; i++)
+    {
+        const int a = q[i];
+        #pragma unroll
+        for (int j = 0; j < Strips; j++)
+        {
+            const int col = j * Threads + tid;
+            if (col < p.length)
+                dot[j] = sdpa_int8_dot(a, k[(size_t)i * p.length + col], dot[j]);
+        }
+    }
+    const float descale = __fdiv_rn(1.f, qscale * p.k_scales[group]);
+    float scores[Strips];
+    float maximum = -FLT_MAX;
+    #pragma unroll
+    for (int j = 0; j < Strips; j++)
+    {
+        const int col = j * Threads + tid;
+        const float bias = mask && col < p.length ? mask[head * p.mask_step + (size_t)row * p.mask_width + col] : 0.f;
+        scores[j] = col < p.length ? __fmul_rn(dot[j] * descale, p.scale) + bias : -FLT_MAX;
+        maximum = fmaxf(maximum, scores[j]);
+    }
+    maximum = sdpa_int8_reduce<true>(maximum);
+    float sum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < Strips; j++)
+    {
+        scores[j] = j * Threads + tid < p.length ? expf(scores[j] - maximum) : 0.f;
+        sum += scores[j];
+    }
+    sum = sdpa_int8_reduce<false>(sum);
+    const float pscale = sdpa_int8_scale(__fdiv_rn(1.f, sum));
+    #pragma unroll
+    for (int j = 0; j < Strips; j++)
+        reinterpret_cast<signed char*>(probabilities)[j * Threads + tid] = (signed char)sdpa_int8_quantize(__fdiv_rn(scores[j], sum), pscale);
+    __syncthreads();
+
+    const int* v = p.v + (size_t)group * p.probability_words * p.channels;
+    const float out_scale = __fdiv_rn(1.f, pscale * p.v_scales[group]);
+    for (int col = tid; col < p.channels; col += Threads)
+    {
+        int acc = 0;
+        #pragma unroll 8
+        for (int i = 0; i < p.probability_words; i++)
+            acc = sdpa_int8_dot(probabilities[i], v[(size_t)i * p.channels + col], acc);
+        output[head * p.output_step + (size_t)row * p.channels + col] = acc * out_scale;
+    }
+}
+
+// Softmax stays in FP32. The maximum probability is exactly 1/sum,
+// since the largest shifted score is zero. Keep both divisions before
+// rounding to reproduce NCNN's quantization near half-integer thresholds.
+static __global__ void sdpa_int8_softmax_kernel(SDPAInt8 p)
+{
+    float* row = p.scores + (size_t)blockIdx.x * p.length;
+    float maximum = -FLT_MAX;
+    for (int j = threadIdx.x; j < p.length; j += blockDim.x)
+        maximum = fmaxf(maximum, row[j]);
+    maximum = sdpa_int8_reduce<true>(maximum);
+    float sum = 0.f;
+    for (int j = threadIdx.x; j < p.length; j += blockDim.x)
+    {
+        const float x = expf(row[j] - maximum);
+        row[j] = x;
+        sum += x;
+    }
+    sum = sdpa_int8_reduce<false>(sum);
+    const float scale = sdpa_int8_scale(__fdiv_rn(1.f, sum));
+    if (!threadIdx.x)
+        p.q_scales[blockIdx.x] = scale;
+    for (int j = threadIdx.x; j < p.probability_words; j += blockDim.x)
+    {
+        unsigned int word = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+        {
+            const int col = j * 4 + i;
+            if (col < p.length)
+                word |= (unsigned int)sdpa_int8_quantize(__fdiv_rn(row[col], sum), scale) << (i * 8);
+        }
+        p.probabilities[(size_t)blockIdx.x * p.probability_words + j] = (int)word;
+    }
+}
+
+static __global__ void sdpa_int8_pv_kernel(float* output, SDPAInt8 p, int first)
+{
+    // Split long sequence reductions across eight warps per output tile.
+    __shared__ int partial[8][32];
+    const int row = first + blockIdx.y;
+    const int head = row / p.queries;
+    const int group = head / p.heads_per_group;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int col = blockIdx.x * 32 + lane;
+    const int* prob = p.probabilities + (size_t)blockIdx.y * p.probability_words;
+    const int* v = p.v + (size_t)group * p.probability_words * p.channels;
+    int sum = 0;
+    if (col < p.channels)
+    {
+        #pragma unroll 4
+        for (int i = warp; i < p.probability_words; i += 8)
+            sum = sdpa_int8_dot(prob[i], v[(size_t)i * p.channels + col], sum);
+    }
+    partial[warp][lane] = sum;
+    __syncthreads();
+    if (!warp && col < p.channels)
+    {
+        #pragma unroll
+        for (int i = 1; i < 8; i++)
+            sum += partial[i][lane];
+        const float descale = __fdiv_rn(1.f, p.q_scales[blockIdx.y] * p.v_scales[group]);
+        output[head * p.output_step + (size_t)(row % p.queries) * p.channels + col] = sum * descale;
+    }
+}
+
+static int sdpa_cuda_launch_dynamic_int8(cudaStream_t stream, const CudaMat& query, const CudaMat& key, const CudaMat& value,
+                                         const CudaMat* mask, CudaMat& output, float scale, const SDPAWorkspace& workspace,
+                                         const SDPACacheCopy& key_copy, const SDPACacheCopy& value_copy)
+{
+    SDPAInt8 p = {};
+    p.width = query.w;
+    p.key_stride = key.w;
+    p.channels = value.w;
+    p.queries = query.h;
+    p.length = key.h;
+    p.heads_per_group = query.c / key.c;
+    p.query_words = (query.w - 1) / 4 + 1;
+    p.probability_words = (key.h - 1) / 4 + 1;
+    p.query_step = query.cstep;
+    p.key_step = key.cstep;
+    p.value_step = value.cstep;
+    p.output_step = output.cstep;
+    p.mask_step = mask && mask->c > 1 ? mask->cstep : 0;
+    p.mask_width = mask ? mask->w : 0;
+    p.scale = scale;
+
+    // Cache quantized K/V once per group. Bound the quadratic score matrix
+    // by recycling a tile of rows on the command's stream.
+    const int splits = std::min(256, (key.h - 1) / 32 + 1);
+    const size_t metadata = 2u + 2u * splits;
+    const size_t row_words = (size_t)p.query_words + p.probability_words + p.length + 1;
+    const size_t key_words = (size_t)p.query_words * p.length;
+    const size_t value_words = (size_t)p.probability_words * p.channels;
+    if (query.h > INT_MAX / query.c || row_words > INT_MAX || key_words + value_words + metadata > (INT_MAX - row_words) / key.c)
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  dynamic INT8 workspace exceeds tensor index range");
+        return -100;
+    }
+    const int rows = query.c * query.h;
+    const bool fused = p.width <= 256 && (key.h <= 256 || (key.h <= 1024 && rows >= 128));
+    const size_t kv_words = (key_words + value_words + metadata) * key.c;
+    const size_t tile_budget = std::min((size_t)INT_MAX - kv_words, sdpa_workspace_limit / sizeof(float));
+    const int tile_rows = fused ? 0 : std::min(std::min(rows, 65535), std::max(1, (int)(tile_budget / row_words)));
+    workspace.buffer.create((int)(kv_words + tile_rows * row_words), sizeof(float), workspace.allocator);
+    if (workspace.buffer.empty())
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  dynamic INT8 workspace allocation failed");
+        return -100;
+    }
+    p.k = static_cast<int*>(workspace.buffer.gpu_data);
+    p.v = p.k + key_words * key.c;
+    float* maxima = reinterpret_cast<float*>(p.v + value_words * key.c);
+    p.k_scales = maxima + 2 * splits * key.c;
+    p.v_scales = p.k_scales + key.c;
+    p.q = reinterpret_cast<int*>(p.v_scales + key.c);
+    p.probabilities = p.q + tile_rows * p.query_words;
+    p.q_scales = reinterpret_cast<float*>(p.probabilities + tile_rows * p.probability_words);
+    p.scores = p.q_scales + tile_rows;
+
+    sdpa_algorithm = fused ? "dynamic_int8_fused" : "dynamic_int8";
+    const int threads_per_block = 256;
+    const dim3 blocks_per_grid(key.c, splits, 2);
+    if (key.w == query.w)
+    {
+        const bool aligned = sdpa_cache_aligned(key_copy, 4) && sdpa_cache_aligned(value_copy, 4);
+        auto reduce = aligned ? sdpa_int8_max_kernel<float4, 4> : sdpa_int8_max_kernel<float, 1>;
+        reduce<<<blocks_per_grid, threads_per_block, 0, stream>>>(key_copy, value_copy, maxima);
+    }
+    else
+    {
+        sdpa_int8_strided_max_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+            static_cast<const float*>(key.gpu_data), static_cast<const float*>(value.gpu_data), maxima, p);
+    }
+    if (sdpa_cuda_check_error() != 0)
+        return -1;
+    sdpa_int8_kv_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+        static_cast<const float*>(key.gpu_data), static_cast<const float*>(value.gpu_data), maxima, p);
+    if (sdpa_cuda_check_error() != 0)
+        return -1;
+    if (fused)
+    {
+        auto kernel = key.h <= 128 ? sdpa_int8_fused_kernel<128, 1>
+                    : key.h <= 256 ? sdpa_int8_fused_kernel<128, 2> : sdpa_int8_fused_kernel<256, 4>;
+        kernel<<<rows, key.h <= 256 ? 128 : 256, 0, stream>>>(
+            static_cast<const float*>(query.gpu_data), mask ? static_cast<const float*>(mask->gpu_data) : 0,
+            static_cast<float*>(output.gpu_data), p);
+        return sdpa_cuda_check_error();
+    }
+    for (int first = 0; first < rows;)
+    {
+        const int count = std::min(rows - first, tile_rows);
+        sdpa_int8_query_kernel<<<count, 128, 0, stream>>>(static_cast<const float*>(query.gpu_data), p, first);
+        if (sdpa_cuda_check_error() != 0)
+            return -1;
+        const dim3 qk_blocks((key.h - 1) / 128 + 1, count);
+        sdpa_int8_qk_kernel<<<qk_blocks, 128, 0, stream>>>(
+            mask ? static_cast<const float*>(mask->gpu_data) : 0, p, first);
+        if (sdpa_cuda_check_error() != 0)
+            return -1;
+        sdpa_int8_softmax_kernel<<<count, threads_per_block, 0, stream>>>(p);
+        if (sdpa_cuda_check_error() != 0)
+            return -1;
+        const dim3 pv_blocks((value.w - 1) / 32 + 1, count);
+        sdpa_int8_pv_kernel<<<pv_blocks, threads_per_block, 0, stream>>>(static_cast<float*>(output.gpu_data), p, first);
+        if (sdpa_cuda_check_error() != 0)
+            return -1;
+        first += count;
+    }
+    return 0;
+}
+#endif // NCNN_INT8
 
 int SDPA_cuda::create_or_grow_cuda_cache(const CudaMat& cache, CudaMat& new_cache, int new_seqlen,
                                         int num_kv_heads, int head_dim, size_t elemsize, const Option& opt)
@@ -2737,14 +3391,24 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
     if (query.dims != 3 || cur_key.dims != 3 || cur_value.dims != 3
             || query.w <= 0 || query.h <= 0 || query.c <= 0
             || cur_key.h <= 0 || cur_key.c <= 0 || cur_value.w <= 0 || cur_value.h <= 0 || cur_value.c <= 0)
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  Q, K and V require positive three-dimensional shapes");
         return -1;
-    if (query.w != cur_key.w || cur_key.h != cur_value.h || cur_key.c != cur_value.c
+    }
+    const bool wider_key = int8_scale_term && !kv_cache && cur_key.w > query.w;
+    if ((query.w != cur_key.w && !wider_key) || cur_key.h != cur_value.h || cur_key.c != cur_value.c
             || query.c % cur_key.c != 0)
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  mismatched Q/K/V dimensions or head groups");
         return -1;
+    }
     const bool past_cache_empty = kv_cache && past_key->empty() && past_value->empty();
     const int past_seqlen = kv_cache && !past_cache_empty ? past_key->h : 0;
     if (past_seqlen < 0 || cur_key.h > INT_MAX - past_seqlen)
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  invalid combined KV length");
         return -1;
+    }
     const int dst_seqlen = past_seqlen + cur_key.h;
     if (mask && (mask->dims < 2 || mask->dims > 3 || mask->w < dst_seqlen || mask->h < query.h
                  || (mask->c != 1 && mask->c != query.c)))
@@ -2757,7 +3421,10 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
                 || past_key->w != query.w || past_value->w != cur_value.w
                 || past_key->c != cur_key.c || past_value->c != cur_value.c
                 || past_key->h != past_value->h))
+    {
+        NCNN_LOGE("  *  CUDA SDPA forward failed  past key and value dimensions do not match current K/V");
         return -1;
+    }
 
     // Commands on different streams must not share mutable scratch storage.
     CudaMat local_workspace;
@@ -2800,6 +3467,13 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
         if (ret != 0)
             return ret;
 
+#if NCNN_INT8
+        if (int8_scale_term)
+            return sdpa_cuda_launch_dynamic_int8(stream, query, cached_key, cached_value, mask, output_blobs[0], actual_scale, workspace,
+                                                 sdpa_cache_copy(cached_key, *past_key, cur_key, true),
+                                                 sdpa_cache_copy(cached_value, *past_value, cur_value, true));
+#endif
+
         // Long grouped decode can relocate both caches during attention,
         // saving the prefix copy launch and a second pass over the history.
         // Keep the existing append for in-place reuse and mixed mask types.
@@ -2834,14 +3508,26 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
         value = cached_value;
     }
 
+#if NCNN_INT8
+    if (int8_scale_term)
+    {
+        const SDPACacheCopy key_src = {0, 0, key.gpu_data, 0, 0, key.cstep, 0, (size_t)key.w * key.h};
+        const SDPACacheCopy value_src = {0, 0, value.gpu_data, 0, 0, value.cstep, 0, (size_t)value.w * value.h};
+        return sdpa_cuda_launch_dynamic_int8(stream, query, key, value, mask, output_blobs[0], actual_scale, workspace, key_src, value_src);
+    }
+#endif
+
     if (query.elemsize == 2u || (mask && mask->elemsize == 2u))
     {
         const int heads_per_group = query.c / key.c;
         // A wider head uses at least two warps. Keep short attention
         // on the generic path unless there are multiple K tiles to reuse.
         const bool wide_qk = query.w == 192 && value.w == 128 && (query.h >= 32 || key.h >= 64);
-        const bool wide_mask = mask && query.w == value.w && (query.w == 256 || query.w == 512);
-        const bool exact_flash = wide_qk || wide_mask || (query.w == value.w && (query.w == 64 || query.w == 128));
+        // Wider QK heads can share the existing flash reduction while
+        // slicing V into complete 128- or 96-channel output fragments.
+        const bool wide_128 = (query.w == 256 || query.w == 512) && value.w % 128 == 0 && value.w <= 512;
+        const bool wide_96 = query.w == 256 && value.w % 96 == 0 && value.w <= 384;
+        const bool exact_flash = wide_qk || wide_128 || wide_96 || (query.w == value.w && (query.w == 64 || query.w == 128));
         const bool padded_flash = !mask && query.w >= 64 && query.w <= 128 && value.w >= 64 && value.w <= 128 && ((query.w | value.w) & 7) == 0;
         if (query.elemsize == 2u && (exact_flash || padded_flash) && query.h >= 16 && key.h >= 16 && key.h <= INT_MAX - 63 && query.c <= 65535
                 && ((query.cstep | key.cstep | value.cstep | output_blobs[0].cstep) & 7) == 0
@@ -2864,11 +3550,15 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
                     ? sdpa_cuda_launch_flash<128, true>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask)
                     : sdpa_cuda_launch_flash<128, false>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask);
             }
-            else if (wide_mask && query.w == 256)
+            else if (wide_128 && query.w == 256)
                 ret = opt.use_bf16_storage
                     ? sdpa_cuda_launch_flash<128, true, false, 256>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace)
                     : sdpa_cuda_launch_flash<128, false, false, 256>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace);
-            else if (wide_mask)
+            else if (wide_96)
+                ret = opt.use_bf16_storage
+                    ? sdpa_cuda_launch_flash<96, true, false, 256>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace)
+                    : sdpa_cuda_launch_flash<96, false, false, 256>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace);
+            else if (wide_128)
                 ret = opt.use_bf16_storage
                     ? sdpa_cuda_launch_flash<128, true, false, 512>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace)
                     : sdpa_cuda_launch_flash<128, false, false, 512>(stream, query, key, value, output_blobs[0], actual_scale, heads_per_group, mask, &workspace);
@@ -2914,6 +3604,12 @@ int SDPA_cuda::sdpa_cuda(const std::vector<CudaMat>& input_blobs, std::vector<Cu
             stream, query, key, value, mask, output_blobs[0], actual_scale, query.c / cur_key.c, workspace);
         if (decode_ret != 1)
             return decode_ret;
+    }
+    if (mask || (query.h <= 128 && key.h <= 128))
+    {
+        const int short_ret = sdpa_cuda_launch_short_fp32(stream, query, key, value, mask, output_blobs[0], actual_scale);
+        if (short_ret != 1)
+            return short_ret;
     }
     // Extend the fused path only while each head has a short reduction
     // and the query grid is small enough to favor a single launch.

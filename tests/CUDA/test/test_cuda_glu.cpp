@@ -26,9 +26,32 @@ static int test_cuda_glu_axis()
            || test_cuda_glu(RandomMat(8, 5, 3), -1);
 }
 
+static int test_cuda_glu_all_axes(const ncnn::Mat& input)
+{
+    for (int axis = 0; axis < input.dims; ++axis)
+    {
+        if (test_cuda_glu(input, axis) || test_cuda_glu(input, axis - input.dims))
+            return 1;
+    }
+    return 0;
+}
+
 int run()
 {
-    return test_cuda_glu_axis();
+    // Odd split lengths drop the trailing value. Input and output channel padding can differ.
+    return test_cuda_glu_axis()
+           || test_cuda_glu(RandomMat(2), -1)
+           || test_cuda_glu(RandomMat(7), 0)
+           || test_cuda_glu(RandomMat(48), 0)
+           || test_cuda_glu_all_axes(RandomMat(3, 5))
+           || test_cuda_glu_all_axes(RandomMat(16, 8))
+           || test_cuda_glu_all_axes(RandomMat(7, 9, 5))
+           || test_cuda_glu_all_axes(RandomMat(8, 6, 4))
+           || test_cuda_glu_all_axes(RandomMat(5, 7, 3, 9))
+           || test_cuda_glu_all_axes(RandomMat(16, 4, 6, 8))
+           || test_cuda_glu(RandomMat(2050, 3, 8), -1)
+           || test_cuda_glu(RandomMat(4096, 128), 1)
+           || test_cuda_glu(RandomMat(55, 57, 128), 0);
 }
 
 } // namespace test_cuda_glu

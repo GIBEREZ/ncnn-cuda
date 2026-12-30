@@ -221,12 +221,6 @@ void benchmark(const char* comment, const ncnn::Mat& _in, const ncnn::Option& op
 void show_usage()
 {
     fprintf(stderr, "Usage: benchncnn [loop count] [num threads] [powersave] [gpu device] [cooling down] [(key=value)...]\n");
-#if NCNN_CUDA
-    fprintf(stderr, "  gpu device: -1 for CPU, non-negative index for CUDA\n");
-    fprintf(stderr, "  CUDA defaults to FP32 for floating-point models and INT8 for quantized models\n");
-    fprintf(stderr, "  fp32=1 or FP32=1 (also accepts fp32 or FP32)\n");
-    fprintf(stderr, "  device = capabilities, options = benchmark settings, p/s/u/a = packed/storage/uniform/arithmetic\n");
-#endif // NCNN_CUDA
     fprintf(stderr, "  param=model.param\n");
     fprintf(stderr, "  shape=[227,227,3],...\n");
 }
@@ -347,16 +341,6 @@ int main(int argc, char** argv)
         char* eqs = strchr(kv, '=');
         if (eqs == NULL)
         {
-#if NCNN_CUDA
-            if (gpu_device >= 0)
-            {
-                if (strcmp(kv, "fp32") == 0 || strcmp(kv, "FP32") == 0)
-                    continue;
-
-                fprintf(stderr, "unrecognized CUDA benchmark option %s\n", kv);
-                return -1;
-            }
-#endif // NCNN_CUDA
             fprintf(stderr, "unrecognized arg %s\n", kv);
             continue;
         }
@@ -366,21 +350,6 @@ int main(int argc, char** argv)
         const char* key = kv;
         char* value = eqs + 1;
 
-#if NCNN_CUDA
-        if (strcmp(key, "fp32") == 0 || strcmp(key, "FP32") == 0)
-        {
-            if (strcmp(value, "1") == 0)
-                continue;
-
-            fprintf(stderr, "invalid %s value %s (expected 1)\n", key, value);
-            return -1;
-        }
-        if (gpu_device >= 0 && strcmp(key, "param") != 0 && strcmp(key, "shape") != 0)
-        {
-            fprintf(stderr, "unrecognized CUDA benchmark option %s=%s\n", key, value);
-            return -1;
-        }
-#endif // NCNN_CUDA
         if (strcmp(key, "param") == 0)
             model = value;
         if (strcmp(key, "shape") == 0)

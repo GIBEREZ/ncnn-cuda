@@ -62,6 +62,20 @@ static int erf_cuda_launch(const float* input, float* output, int size, cudaStre
     return erf_check_launch(input == output ? "inplace" : "forward");
 }
 
+// Borrowed views need scalar accesses and independent channel strides.
+static __global__ void erf_view_kernel(const float* input, float* output, int count, int plane,
+                                       size_t input_step, size_t output_step)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+
+    const int q = i / plane;
+    const int j = i - q * plane;
+    const float x = input[q * input_step + j];
+    output[q * output_step + j] = erff(x);
+}
+
 template<bool bf16>
 static __global__ void erf_16_kernel(const unsigned short* input, unsigned short* output, int count, int channel_size,
                                       int input_padding, int output_padding)
@@ -109,12 +123,24 @@ int erf_cuda(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, 
     if (!erf_cuda_valid(input_blob) || !output_blob.gpu_data || output_blob.elemsize != sizeof(float))
         return -100;
 
+    if (!input_blob.refcount || !output_blob.refcount || input_blob.cstep != output_blob.cstep)
+    {
+        const int plane = input_blob.w * input_blob.h * input_blob.d;
+        const int count = plane * input_blob.c;
+        const int threads_per_block = 256;
+        const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+        erf_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+            static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data),
+            count, plane, input_blob.cstep, output_blob.cstep);
+        return erf_check_launch(path);
+    }
+
     return erf_cuda_launch(static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data), input_blob.total(), stream);
 }
 
 int erf_cuda_inplace(CudaMat& input_blob, CudaCompute& cmd, const Option& opt)
 {
-    if (input_blob.elemsize != sizeof(float))
+    if (input_blob.elemsize != sizeof(float) || !input_blob.refcount)
         return erf_cuda(input_blob, input_blob, cmd, opt);
 
     cudaStream_t stream = nullptr;

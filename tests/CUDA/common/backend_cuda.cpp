@@ -23,11 +23,12 @@ struct Events
     }
 };
 
-static int expected_input_bits(const LayerCase& c)
+static int expected_input_bits(const LayerCase& c, size_t input)
 {
     // Dequantization consumes INT32 accumulators. W8A8 and quantized
     // convolutions receive FP32 activations and quantize inside the layer.
     if (named(c.layer, {"Dequantize", "Requantize", "Embed"})) return 32;
+    if (std::string_view(c.layer) == "GridSample" && c.precision == Precision::int8 && input == 1) return 32;
     if (c.precision == Precision::fp16 || c.precision == Precision::bf16) return 16;
     if (c.precision != Precision::int8 || native_quantization(c.layer) || quantized_model(c.layer, c.params)) return 32;
     return 8;
@@ -48,8 +49,10 @@ static Timing prepare_cuda(const LayerCase& c, Pipeline& p, const CudaDevice* de
         p.opt.use_cooperative_matrix = true;
     }
     const bool w8a8 = gemm_w8a8(c.layer, c.params);
-    p.opt.use_int8_storage = c.precision == Precision::int8 || w8a8;
+    p.opt.use_int8_storage = c.precision == Precision::int8 || (std::string_view(c.layer) == "Gemm" && quantized_model(c.layer, c.params));
     p.opt.use_int8_inference = p.opt.use_int8_storage;
+    if (named(c.layer, {"RNN", "GRU", "LSTM", "SDPA", "MultiHeadAttention"}) && quantized_model(c.layer, c.params))
+        p.opt.use_int8_arithmetic = true;
     if (w8a8)
     {
         p.opt.use_int8_arithmetic = true;
@@ -62,7 +65,9 @@ static Timing prepare_cuda(const LayerCase& c, Pipeline& p, const CudaDevice* de
         return skip("unsupported CUDA device storage");
     if ((p.opt.use_fp16_storage && !p.op->support_fp16_storage) ||
         (p.opt.use_bf16_storage && !p.op->support_bf16_storage) ||
-        (quantized_model(c.layer, c.params) && !p.op->support_int8_storage))
+        ((quantized_model(c.layer, c.params) || (p.opt.use_int8_storage &&
+          named(c.layer, {"ReLU", "ArgMax", "Pooling", "Pooling1D", "Pooling3D", "GridSample", "Interp", "Dropout"}))) &&
+         !p.op->support_int8_storage))
         return skip("unsupported CUDA layer storage");
     apply_shape_hint(c, *p.op);
     if (!p.prepare(c.weights)) return fail("CUDA model or pipeline");
@@ -87,7 +92,7 @@ static Timing upload_inputs(const LayerCase& c, const Pipeline& p, CudaCompute& 
     for (size_t i = 0; i < populated; ++i)
     {
         // Inputs have already been encoded. A second cast would change the oracle.
-        if (inputs[i].elembits() != expected_input_bits(c))
+        if (inputs[i].elembits() != expected_input_bits(c, i))
             return fail("CUDA input precision does not match the declared path");
         Mat raw = inputs[i];
         if (raw.elempack != 1)
@@ -120,6 +125,12 @@ static Timing check_outputs(const LayerCase& c, const Pipeline& p, CudaCompute& 
     for (size_t j = 0; j < out.size(); ++j)
     {
         const auto& gpu = out[j];
+        if (reference[j].empty())
+        {
+            if (!gpu.empty() || gpu.gpu_data) return fail("CUDA expected an empty output");
+            if (execution.output_bits.size() == j) execution.output_bits.push_back(0);
+            continue;
+        }
         if (gpu.empty() || gpu.elemsize != reference[j].elemsize) return fail("CUDA output storage");
         if (!execution.inplace && named(c.layer, {"DeepCopy", "ReLU"}) && gpu.gpu_data == uploaded[0].gpu_data)
             return fail("CUDA forward aliased its input");
@@ -139,7 +150,7 @@ static Timing check_outputs(const LayerCase& c, const Pipeline& p, CudaCompute& 
     {
         if (std::string_view(c.layer) == "Packing")
         {
-            const size_t lane = c.precision == Precision::fp32 ? 4u : 2u;
+            const size_t lane = c.precision == Precision::fp32 ? 4u : c.precision == Precision::int8 ? 1u : 2u;
             if (host[j].elemsize != lane * reference[j].elempack) return fail("CUDA packing width");
             host[j].elempack = int(host[j].elemsize / lane);
         }

@@ -30,7 +30,17 @@ static int test_cuda_log_base()
 
 int run()
 {
-    return test_cuda_log_base();
+    int ret = test_cuda_log_base();
+    for (float base : {-1.f, 0.5f, 2.f, 10.f, 1.0001f})
+    {
+        ncnn::ParamDict pd;
+        pd.set(0, base);
+        pd.set(1, -0.25f);
+        pd.set(2, 1.f);
+        ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(31, 17, 5)), "base=%g", base);
+        ret |= test_layer(layer, pd, {}, make_input(ncnn::Mat(64, 8, 3, 9)), "base=%g", base);
+    }
+    return ret;
 }
 
 } // namespace test_cuda_log

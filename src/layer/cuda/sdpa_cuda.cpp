@@ -19,9 +19,10 @@ namespace ncnn {
     int SDPA_cuda::load_param(const ParamDict& pd)
     {
         const int ret = SDPA::load_param(pd);
-        support_cuda = ret == 0 && !int8_scale_term;
-        support_fp16_storage = support_cuda;
-        support_bf16_storage = support_cuda;
+        support_cuda = ret == 0 && (!int8_scale_term || NCNN_INT8);
+        support_int8_storage = support_cuda && int8_scale_term;
+        support_fp16_storage = support_cuda && !int8_scale_term;
+        support_bf16_storage = support_cuda && !int8_scale_term;
         return ret;
     }
 
@@ -29,9 +30,9 @@ namespace ncnn {
     {
         NCNN_LOGE("  *  Running CUDA SDPA forward  attn_mask=%d scale=%.6f kv_cache=%d int8_scale_term=%d", attn_mask, scale, kv_cache, int8_scale_term);
 
-        if (int8_scale_term)
+        if (int8_scale_term && (!support_int8_storage || !opt.use_int8_inference || !opt.use_int8_storage || !opt.use_int8_arithmetic))
         {
-            NCNN_LOGE("  *  CUDA SDPA forward failed  int8 storage is outside the FP32 CUDA scope");
+            NCNN_LOGE("  *  CUDA SDPA forward failed  dynamic INT8 requires INT8 inference, storage and arithmetic");
             return -1;
         }
 
@@ -45,7 +46,7 @@ namespace ncnn {
         }
 
         const size_t elemsize = input_blobs[0].elemsize;
-        const bool low_storage = opt.use_bf16_storage || opt.use_fp16_storage;
+        const bool low_storage = !int8_scale_term && (opt.use_bf16_storage || opt.use_fp16_storage);
         for (int i = 0; i < required_nonempty_bottom_blobs; i++)
         {
             if (input_blobs[i].empty() || input_blobs[i].gpu_data == 0
@@ -99,6 +100,11 @@ namespace ncnn {
 
         for (int i = 0; i < required_top_blobs; i++)
         {
+            if (output_blobs[i].empty())
+            {
+                NCNN_LOGE("  *  CUDA SDPA forward failed  output_blob[%d] is empty", i);
+                return -100;
+            }
             NCNN_LOGE("  *  forward output_blob[%d] w=%d,h=%d,d=%d,c=%d,dims=%d", i, output_blobs[i].w, output_blobs[i].h,
                       output_blobs[i].d, output_blobs[i].c, output_blobs[i].dims);
         }

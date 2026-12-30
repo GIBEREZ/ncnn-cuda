@@ -32,7 +32,11 @@ static int test_cuda_hardsigmoid_alpha_beta()
 
 int run()
 {
-    return test_cuda_hardsigmoid_alpha_beta();
+    return test_cuda_hardsigmoid_alpha_beta()
+           || test_layer(layer, {}, {}, make_input(ncnn::Mat(1), 0.f))
+           || test_cuda_hardsigmoid(make_input(ncnn::Mat(33, 3), 4.f), 1.f / 6.f, 0.5f)
+           || test_cuda_hardsigmoid(make_input(ncnn::Mat(9, 3, 5, 3), 4.f), 0.f, 0.25f)
+           || test_cuda_hardsigmoid(make_input(ncnn::Mat(1025), 4.f), 0.25f, 0.5f);
 }
 
 } // namespace test_cuda_hardsigmoid

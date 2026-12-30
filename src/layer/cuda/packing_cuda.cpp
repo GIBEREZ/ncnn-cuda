@@ -18,6 +18,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     static bool packing_float_type(int type)
@@ -31,8 +32,11 @@ namespace ncnn {
         if (ret != 0)
             return ret;
 
-        support_cuda = packing_float_type(cast_type_from) && packing_float_type(cast_type_to);
         const bool automatic = !cast_type_from && !cast_type_to;
+        // Type 4 denotes INT8 in Packing. This layer moves bytes without a scale.
+        support_int8_storage = (cast_type_from == 0 || cast_type_from == 4)
+                               && (cast_type_to == 0 || cast_type_to == 4);
+        support_cuda = support_int8_storage || (packing_float_type(cast_type_from) && packing_float_type(cast_type_to));
         support_fp16_storage = support_cuda && (automatic || cast_type_from == 2 || cast_type_to == 2);
         support_bf16_storage = support_cuda && (automatic || cast_type_from == 5 || cast_type_to == 5);
         return 0;
@@ -67,8 +71,8 @@ namespace ncnn {
 
     int Packing_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
-        // CudaMat stores the packed byte size. Auto mode distinguishes FP32 pack1/4
-        // (4/16 bytes) from FP16 and BF16 pack1/4 (2/8 bytes).
+        // CudaMat stores only the packed byte size. A single byte is unambiguous.
+        // Packed INT8 inputs use type 4 so pack4 cannot be mistaken for FP32.
         // An omitted endpoint inherits its peer, preserving the same-type auto path.
         const int type_from = cast_type_from ? cast_type_from : cast_type_to;
         const int type_to = cast_type_to ? cast_type_to : type_from;
@@ -77,7 +81,8 @@ namespace ncnn {
                                || (support_bf16_storage && opt.use_bf16_storage);
         const bool use16 = type_from == 2 || type_from == 5
                            || (type_from == 0 && storage16 && (input_blob.elemsize == 2u || input_blob.elemsize == 8u));
-        const size_t lane_size = use16 ? 2u : 4u;
+        const bool use8 = type_from == 4 || (type_from == 0 && input_blob.elemsize == 1u);
+        const size_t lane_size = use8 ? 1u : use16 ? 2u : 4u;
         const int in_elempack = (int)(input_blob.elemsize / lane_size);
         NCNN_LOGE("  *  Running CUDA Packing forward  out_elempack=%d use_padding=%d in_elempack=%d cast=%d to %d",
                   out_elempack, use_padding, in_elempack, type_from, type_to);

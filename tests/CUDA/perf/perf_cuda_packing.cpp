@@ -39,6 +39,11 @@ static void perf_packing(const ncnn::Mat& input, int out_elempack)
     ncnn::ParamDict pd;
     pd.set(0, out_elempack);
     pd.set(1, 0);
+    if (current_precision() == Precision::int8)
+    {
+        pd.set(2, 4);
+        pd.set(3, 4);
+    }
 
     const std::vector<ncnn::Mat> weights;
     perf_layer(layer, pd, weights, input, "in_pack=%d out_pack=%d", input.elempack, out_elempack);
@@ -49,6 +54,17 @@ int run()
     perf_packing(make_pack1_input(64, 64, 128), 4);
     perf_packing(make_pack4_input(64, 64, 32), 1);
     perf_packing(make_pack4_input(64, 64, 32), 8);
+    perf_packing(make_pack1_input(63, 65, 128), 4);
+    perf_packing(make_pack4_input(63, 65, 32), 1);
+    if (current_precision() == Precision::int8)
+    {
+        const ncnn::Mat input = make_input(ncnn::Mat(63, 65, 128), 127.f);
+        ncnn::Mat packed;
+        ncnn::convert_packing(input, packed, 8, fp32_options());
+        if (packed.empty() || packed.elempack != 8) return 1;
+        perf_packing(input, 8);
+        perf_packing(packed, 1);
+    }
     return 0;
 }
 

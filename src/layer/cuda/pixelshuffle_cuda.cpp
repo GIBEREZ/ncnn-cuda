@@ -16,6 +16,7 @@ namespace ncnn {
         support_cuda = true;
         support_fp16_storage = true;
         support_bf16_storage = true;
+        support_int8_storage = true;
     }
 
     int PixelShuffle_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
@@ -27,13 +28,13 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA PixelShuffle forward failed  input must be a non-empty 3D tensor");
             return -1;
         }
-        if (input_blob.elemsize != sizeof(float)
+        if (input_blob.elemsize != sizeof(float) && input_blob.elemsize != 1u
             && !(input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage)))
         {
-            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  expected FP32 or enabled FP16/BF16 pack1 input");
+            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  expected FP32, INT8 or enabled FP16/BF16 pack1 input");
             return -1;
         }
-        if (upscale_factor <= 0 || upscale_factor > 32767)
+        if (upscale_factor <= 0 || upscale_factor > INT_MAX / upscale_factor)
         {
             NCNN_LOGE("  *  CUDA PixelShuffle forward failed  invalid upscale_factor=%d", upscale_factor);
             return -1;
@@ -45,9 +46,9 @@ namespace ncnn {
         }
 
         const int factor_squared = upscale_factor * upscale_factor;
-        if (input_blob.c % factor_squared != 0)
+        if (input_blob.c < factor_squared)
         {
-            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  input channels=%d is not divisible by upscale_factor^2=%d",
+            NCNN_LOGE("  *  CUDA PixelShuffle forward failed  input channels=%d is smaller than upscale_factor^2=%d",
                       input_blob.c, factor_squared);
             return -1;
         }
@@ -59,6 +60,7 @@ namespace ncnn {
 
         const int outw = input_blob.w * upscale_factor;
         const int outh = input_blob.h * upscale_factor;
+        // CPU PixelShuffle consumes complete phase groups only, in both modes.
         const int outc = input_blob.c / factor_squared;
 
         const bool reuse_output = output_blob.dims == 3

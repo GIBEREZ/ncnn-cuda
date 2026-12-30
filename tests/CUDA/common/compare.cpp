@@ -23,13 +23,16 @@ static bool exact_output(const LayerCase& c)
     const std::string_view layer(c.layer);
     if (layer == "GridSample") return c.params.get(0, 1) == 2;
     if (layer == "Embed") return !c.params.get(2, 0) && !quantized_model(layer, c.params);
-    return named(layer, {"ArgMax", "Cast", "Concat", "Crop", "DeepCopy", "Flatten", "MemoryData", "Noop", "Packing",
+    return named(layer, {"Input", "CopyTo", "Diag", "Squeeze", "ExpandDims", "Flip", "Threshold",
+                         "ArgMax", "Cast", "Concat", "Crop", "DeepCopy", "Flatten", "MemoryData", "Noop", "Packing",
                          "Padding", "Permute", "PixelShuffle", "Quantize", "Reorg", "Requantize", "Reshape", "ShuffleChannel",
                          "Slice", "Split", "Tile", "Unfold"});
 }
 
 bool matches(const Mat& m, const Mat& ref, const LayerCase& c, float* max_abs_error, bool exact)
 {
+    if (ref.empty() && std::string_view(c.layer) == "Diag")
+        return m.empty();
     if (!same_shape(m, ref))
     {
         std::fprintf(stderr, "%s output: actual dims=%d [%d,%d,%d,%d] bytes=%zu pack=%d; expected dims=%d [%d,%d,%d,%d] bytes=%zu pack=%d\n",

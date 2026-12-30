@@ -25,9 +25,31 @@ static int test_cuda_softplus_shapes()
            || test_cuda_softplus(RandomMat(3, 4, 5, 7));
 }
 
+static int test_cuda_softplus_parity()
+{
+    return 0
+           || test_cuda_softplus(RandomMat(124))
+           || test_cuda_softplus(RandomMat(127))
+           || test_cuda_softplus(RandomMat(128))
+           || test_cuda_softplus(RandomMat(17, 12))
+           || test_cuda_softplus(RandomMat(19, 15))
+           || test_cuda_softplus(RandomMat(3, 5, 13))
+           || test_cuda_softplus(RandomMat(5, 7, 24))
+           || test_cuda_softplus(RandomMat(7, 9, 12))
+           || test_cuda_softplus(RandomMat(3, 4, 5, 13))
+           || test_cuda_softplus(RandomMat(5, 6, 7, 24))
+           || test_cuda_softplus(RandomMat(7, 8, 9, 12))
+           || test_cuda_softplus(RandomMat(57, 55, 64))
+           || test_cuda_softplus(RandomMat(257, 1024))
+           || test_cuda_softplus(make_input(ncnn::Mat(7), 0.0001f))
+           || test_cuda_softplus(make_input(ncnn::Mat(128), 24.f))
+           || test_cuda_softplus(make_input(ncnn::Mat(257), 80.f));
+}
+
 int run()
 {
-    return test_cuda_softplus_shapes();
+    return test_cuda_softplus_shapes()
+           || test_cuda_softplus_parity();
 }
 
 } // namespace test_cuda_softplus

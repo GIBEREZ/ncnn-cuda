@@ -26,11 +26,26 @@ static int test_cuda_dropout_scale()
            || test_cuda_dropout(a, 1.f)
            || test_cuda_dropout(b, 1.f)
            || test_cuda_dropout(a, 0.25f)
-           || test_cuda_dropout(b, 0.25f);
+           || test_cuda_dropout(b, 0.25f)
+           || test_cuda_dropout(RandomMat(1), 0.f)
+           || test_cuda_dropout(RandomMat(8), -0.75f)
+           || test_cuda_dropout(RandomMat(17, 13), 0.75f)
+           || test_cuda_dropout(RandomMat(17, 13, 3, 7), -1.125f)
+           || test_cuda_dropout(RandomMat(64, 64, 16), 1.5f);
 }
 
 int run()
 {
+    if (current_precision() == Precision::int8)
+    {
+        ncnn::Mat bytes(256, (size_t)1u);
+        for (int i = 0; i < bytes.w; i++)
+            static_cast<signed char*>(bytes.data)[i] = (signed char)(i - 128);
+        return test_cuda_dropout(bytes, 1.f)
+               || test_cuda_dropout(RandomMat(129), 1.f)
+               || test_cuda_dropout(RandomMat(7, 5, 3), 1.f)
+               || test_cuda_dropout(RandomMat(17, 13, 3, 7), 1.f);
+    }
     return test_cuda_dropout_scale();
 }
 

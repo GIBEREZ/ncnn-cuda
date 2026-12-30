@@ -14,6 +14,13 @@ namespace ncnn {
         support_bf16_storage = true;
     }
 
+    int GridSample_cuda::load_param(const ParamDict& pd)
+    {
+        const int ret = GridSample::load_param(pd);
+        support_int8_storage = ret == 0 && sample_type == Interpolation_NEAREST;
+        return ret;
+    }
+
     int GridSample_cuda::forward(const std::vector<CudaMat>& input_blobs, std::vector<CudaMat>& output_blobs, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA GridSample forward  sample_type=%d padding_mode=%d align_corner=%d permute_fusion=%d",
@@ -43,7 +50,8 @@ namespace ncnn {
             return -1;
         }
         const bool narrow = input_blob.elemsize == 2u && (opt.use_fp16_storage || opt.use_bf16_storage);
-        if ((!narrow && input_blob.elemsize != 4u) || (grid.elemsize != input_blob.elemsize && grid.elemsize != 4u))
+        const bool bytes = input_blob.elemsize == 1u && opt.use_int8_storage && sample_type == Interpolation_NEAREST;
+        if ((!narrow && !bytes && input_blob.elemsize != 4u) || (grid.elemsize != 4u && !(narrow && grid.elemsize == 2u)))
         {
             NCNN_LOGE("  *  CUDA GridSample forward failed  unsupported storage for image (%zu bytes) or grid (%zu bytes)", input_blob.elemsize, grid.elemsize);
             return -1;

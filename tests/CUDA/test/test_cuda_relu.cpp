@@ -22,7 +22,7 @@ static int test_cuda_relu_slopes(const ncnn::Mat& a)
 {
     return 0
            || test_cuda_relu(a, 0.f)
-           || test_cuda_relu(a, 0.1f);
+           || (current_precision() != Precision::int8 && test_cuda_relu(a, 0.1f));
 }
 
 static int test_cuda_relu_vector_tail()
@@ -62,6 +62,14 @@ static int test_cuda_relu_streams()
 
 int run()
 {
+    if (current_precision() == Precision::int8)
+    {
+        ncnn::Mat values(256, (size_t)1u);
+        for (int i = 0; i < values.w; ++i)
+            static_cast<signed char*>(values.data)[i] = (signed char)(i - 128);
+        if (test_cuda_relu(values, 0.f))
+            return 1;
+    }
     return 0
            || test_cuda_relu_vector_tail()
            || test_cuda_relu_shapes()

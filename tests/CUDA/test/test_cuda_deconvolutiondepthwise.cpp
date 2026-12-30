@@ -30,6 +30,29 @@ static int test_cuda_deconvolutiondepthwise(const ncnn::Mat& a, int outputs, int
                       outputs, kernel, stride, groups, output_pad);
 }
 
+static int test_cuda_deconvolutiondepthwise_dynamic(int groups, bool bias)
+{
+    ncnn::ParamDict pd;
+    pd.set(28, 1);
+    pd.set(3, 2);
+    pd.set(13, 1);
+    pd.set(4, 1);
+    pd.set(14, 0);
+    pd.set(15, 2);
+    pd.set(5, (int)bias);
+    pd.set(7, groups);
+    pd.set(9, 1);
+    pd.set(18, 1);
+    pd.set(19, 0);
+
+    const int outputs_per_group = 6 / groups;
+    const int kernel = groups == 6 ? 12 : 5;
+    std::vector<ncnn::Mat> inputs = {RandomMat(17, 3, 6), RandomMat(kernel, 1, outputs_per_group, 6)};
+    if (bias)
+        inputs.push_back(RandomMat(3, 1, 2));
+    return test_layer(layer, pd, {}, inputs, 1, "dynamic=1 group=%d bias=%d", groups, (int)bias);
+}
+
 static int test_cuda_deconvolutiondepthwise_groups()
 {
     return 0
@@ -40,7 +63,17 @@ static int test_cuda_deconvolutiondepthwise_groups()
 
 int run()
 {
-    return test_cuda_deconvolutiondepthwise_groups();
+    int ret = test_cuda_deconvolutiondepthwise_groups();
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(1, 1, 1), 1, 1, 1, 1, 0);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(33, 5, 5), 5, 3, 2, 5, 1);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(15, 7, 8), 8, 4, 2, 8, 0);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(15, 5, 8), 16, 3, 1, 2, 0);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(16, 4, 8), 16, 3, 1, 2, 0);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(17, 5, 16), 32, 3, 1, 2, 0);
+    ret |= test_cuda_deconvolutiondepthwise(RandomMat(17, 3, 6), 9, 3, 1, 3, 0);
+    ret |= test_cuda_deconvolutiondepthwise_dynamic(6, false);
+    ret |= test_cuda_deconvolutiondepthwise_dynamic(2, true);
+    return ret;
 }
 
 } // namespace test_cuda_deconvolutiondepthwise

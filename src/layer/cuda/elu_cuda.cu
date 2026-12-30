@@ -1,6 +1,5 @@
 // Copyright 2026 GIBEREZ
 // SPDX-License-Identifier: BSD-3-Clause
-// ELU CUDA kernel: f(x) = x > 0 ? x : alpha * (exp(x) - 1)
 
 #include "elu_cuda.h"
 
@@ -9,6 +8,11 @@
 #include <cuda_fp16.h>
 
 namespace ncnn {
+
+    static __device__ __forceinline__ float elu_value(float x, float alpha)
+    {
+        return x < 0.f ? alpha * (expf(x) - 1.f) : x;
+    }
 
     __global__ void elu_kernel(const float* input, float* output, int number, float alpha)
     {
@@ -19,10 +23,10 @@ namespace ncnn {
         {
             float4 vec_in = *(const float4*)&input[idxElement];
             float4 vec_out;
-            vec_out.x = vec_in.x > 0.f ? vec_in.x : alpha * (expf(vec_in.x) - 1.f);
-            vec_out.y = vec_in.y > 0.f ? vec_in.y : alpha * (expf(vec_in.y) - 1.f);
-            vec_out.z = vec_in.z > 0.f ? vec_in.z : alpha * (expf(vec_in.z) - 1.f);
-            vec_out.w = vec_in.w > 0.f ? vec_in.w : alpha * (expf(vec_in.w) - 1.f);
+            vec_out.x = elu_value(vec_in.x, alpha);
+            vec_out.y = elu_value(vec_in.y, alpha);
+            vec_out.z = elu_value(vec_in.z, alpha);
+            vec_out.w = elu_value(vec_in.w, alpha);
             *(float4*)&output[idxElement] = vec_out;
         }
         else
@@ -33,10 +37,24 @@ namespace ncnn {
                 if (elem_idx < number)
                 {
                     float val = input[elem_idx];
-                    output[elem_idx] = val > 0.f ? val : alpha * (expf(val) - 1.f);
+                    output[elem_idx] = elu_value(val, alpha);
                 }
             }
         }
+    }
+
+    // Borrowed views need scalar accesses and independent channel strides.
+    static __global__ void elu_view_kernel(const float* input, float* output, int count, int plane,
+                                           size_t input_step, size_t output_step, float alpha)
+    {
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+
+        const int q = i / plane;
+        const int j = i - q * plane;
+        const float x = input[q * input_step + j];
+        output[q * output_step + j] = elu_value(x, alpha);
     }
 
     template<bool bf16>
@@ -50,7 +68,7 @@ namespace ncnn {
         const int q = input_padding || output_padding ? i / channel_size : 0;
         const unsigned short bits = input[i + q * input_padding];
         const float x = bf16 ? __uint_as_float((unsigned int)bits << 16) : __half2float(__ushort_as_half(bits));
-        const float y = x < 0.f ? alpha * (expf(x) - 1.f) : x;
+        const float y = elu_value(x, alpha);
         output[i + q * output_padding] = bf16 ? (unsigned short)((__float_as_uint(y) + 0x8000u) >> 16)
                                               : __half_as_ushort(__float2half_rn(y));
     }
@@ -94,6 +112,24 @@ namespace ncnn {
             return 0;
         }
 
+        if (!input_blob.refcount || !output_blob.refcount || input_blob.cstep != output_blob.cstep)
+        {
+            const int plane = input_blob.w * input_blob.h * input_blob.d;
+            const int count = plane * input_blob.c;
+            const int threads_per_block = 256;
+            const int blocks_per_grid = 1 + (count - 1) / threads_per_block;
+            elu_view_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                static_cast<const float*>(input_blob.gpu_data), static_cast<float*>(output_blob.gpu_data),
+                count, plane, input_blob.cstep, output_blob.cstep, alpha);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+            {
+                NCNN_LOGE("  *  CUDA ELU %s failed  kernel launch failed  %s", path, cudaGetErrorString(err));
+                return -1;
+            }
+            return 0;
+        }
+
         int number = input_blob.total();
 
         int threads_per_block = 256;
@@ -116,7 +152,7 @@ namespace ncnn {
 
     int elu_cuda_inplace(CudaMat& input_blob, float alpha, CudaCompute& cmd, const Option& opt)
     {
-        if (input_blob.elemsize != sizeof(float))
+        if (input_blob.elemsize != sizeof(float) || !input_blob.refcount)
             return elu_cuda(input_blob, input_blob, alpha, cmd, opt);
 
         cudaStream_t stream = nullptr;

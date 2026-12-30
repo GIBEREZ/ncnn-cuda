@@ -67,7 +67,7 @@ static bool check_submission(ncnn::Layer& op, StreamRun& run, bool inplace)
 int check_relu_streams(Precision precision)
 {
     int index;
-    if (cudaGetDevice(&index) != cudaSuccess || precision == Precision::int8)
+    if (cudaGetDevice(&index) != cudaSuccess)
         return 1;
     const ncnn::CudaDevice* device = ncnn::get_gpu_device_cuda(index);
     std::unique_ptr<ncnn::Layer> cpu(ncnn::create_layer_naive("ReLU"));
@@ -75,9 +75,9 @@ int check_relu_streams(Precision precision)
     if (!device || !device->is_valid() || !cpu || !gpu)
         return 1;
 
-    // Inputs and leaky products are exactly representable in all three formats.
+    // Test ordinary ReLU on signed bytes and exactly representable leaky products on floating inputs.
     ncnn::ParamDict pd;
-    pd.set(0, 0.125f);
+    pd.set(0, precision == Precision::int8 ? 0.f : 0.125f);
     gpu->cudadev = device;
     if (cpu->load_param(pd) || gpu->load_param(pd) || !gpu->support_cuda || !gpu->support_inplace)
         return 1;
@@ -92,15 +92,16 @@ int check_relu_streams(Precision precision)
         r.opt.cuda_device_index = index;
         r.opt.use_fp16_storage = precision == Precision::fp16;
         r.opt.use_bf16_storage = precision == Precision::bf16;
+        r.opt.use_int8_storage = r.opt.use_int8_inference = precision == Precision::int8;
         r.opt.blob_cudaallocator = r.opt.workspace_cudaallocator = r.cmd.blob_allocator();
         r.reference.create(257);
         if (!r.opt.blob_cudaallocator || r.reference.empty())
             return 1;
         for (int j = 0; j < r.reference.w; ++j)
-            r.reference[j] = ((j * 7 + i * 11) % 63 - 31) / 16.f;
+            r.reference[j] = precision == Precision::int8 ? (float)((j * 7 + i * 11) % 255 - 127) : ((j * 7 + i * 11) % 63 - 31) / 16.f;
 
         const ncnn::Mat input = encode(r.reference, precision);
-        if (input.empty() || input.elemsize != (precision == Precision::fp32 ? 4u : 2u))
+        if (input.empty() || input.elemsize != (precision == Precision::fp32 ? 4u : precision == Precision::int8 ? 1u : 2u))
             return 1;
         r.cmd.record_clone(input, r.input, r.opt);
         if (r.input.empty() || cpu->forward_inplace(r.reference, fp32_options()) != 0)
