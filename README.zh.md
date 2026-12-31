@@ -65,19 +65,23 @@ CUDA 和 Vulkan 可以在同一次构建中启用。运行时，每个网络选�
 
 ### YOLO26 性能实测
 
-在 [35 个模型的对比测试](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md)中，**33 个模型的 CUDA 平均推理耗时低于 Vulkan**。下表列出 5 个目标检测模型在 640 × 640 输入下的平均耗时。
+下表列出 5 个 YOLO26 目标检测模型在 640 × 640 输入下的平均推理耗时。三个后端均使用 FP32，批大小为 1。CUDA 关闭了 TF32。
 
 | 模型 | CPU (ms) | Vulkan (ms) | CUDA (ms) |
 | --- | ---: | ---: | ---: |
-| YOLO26n | 31.132 | 5.268 | 5.002 |
-| YOLO26s | 82.253 | 6.649 | 5.004 |
-| YOLO26m | 194.601 | 9.710 | 6.980 |
-| YOLO26l | 234.418 | 11.912 | 8.983 |
-| YOLO26x | 406.532 | 32.273 | 12.568 |
+| YOLO26n | 30.119 | 4.347 | 1.935 |
+| YOLO26s | 78.587 | 6.032 | 2.940 |
+| YOLO26m | 220.462 | 9.532 | 5.109 |
+| YOLO26l | 269.330 | 18.059 | 6.484 |
+| YOLO26x | 492.898 | 26.502 | 10.361 |
 
-测试使用 [ncnn-cuda `ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04)，运行环境为 Windows x64、AMD Ryzen 5 7500F（6 线程）和 NVIDIA GeForce RTX 4080 SUPER。三个后端均使用 FP32，批大小为 1。
+测试使用 ncnn-cuda [`32675d75`](https://github.com/GIBEREZ/ncnn-cuda/commit/32675d75875230ff642f438f6535e8984d30d81e) 的 Windows x64 Release 构建。CPU 为 AMD Ryzen 5 7500F，使用 6 个线程。CUDA 和 Vulkan 通过设备 UUID 配对，均在同一块 NVIDIA GeForce RTX 4080 SUPER 上运行。
 
-各后端预热 1 次，再运行 20 次取平均值。GPU 耗时包含输入上传和输出回读。所有后端的耗时均不包含预处理和后处理。
+每个模型使用 `bus.jpg`，各后端预热 1 次、正式计时 20 次。GPU 耗时包含输入上传和输出回读。所有计时均排除模型加载、预处理、后处理和文件写入。
+
+均值保留了全部 20 次测量。部分较慢的 Vulkan 样本拉高了 YOLO26l 和 YOLO26x 的均值，两者的 Vulkan 中位数分别为 11.525 ms 和 17.398 ms。
+
+[测试方法](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/test/README.md) · [早期 35 个模型的测试报告](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/8227cdc93e3726d52558cbd571d1b034fd808e98/RESULTS.md)
 
 ---
 

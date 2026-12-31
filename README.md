@@ -76,23 +76,23 @@ CUDA and Vulkan can be built together. Select one GPU backend per network.
 
 ### YOLO26 benchmark
 
-The table shows mean inference latency for the five YOLO26 object detectors at 640 × 640. All three backends used FP32 with a batch size of 1.
+The table shows mean inference latency for the five YOLO26 object detectors at 640 × 640. All three backends used FP32 with a batch size of 1. TF32 was disabled on CUDA.
 
 | Model | CPU (ms) | Vulkan (ms) | CUDA (ms) |
 | --- | ---: | ---: | ---: |
-| YOLO26n | 30.305 | 5.007 | 2.366 |
-| YOLO26s | 84.995 | 6.310 | 5.251 |
-| YOLO26m | 213.376 | 17.642 | 6.033 |
-| YOLO26l | 272.516 | 27.855 | 7.812 |
-| YOLO26x | 450.575 | 38.191 | 12.721 |
+| YOLO26n | 30.119 | 4.347 | 1.935 |
+| YOLO26s | 78.587 | 6.032 | 2.940 |
+| YOLO26m | 220.462 | 9.532 | 5.109 |
+| YOLO26l | 269.330 | 18.059 | 6.484 |
+| YOLO26x | 492.898 | 26.502 | 10.361 |
 
-We tested a Windows x64 Release build with the pinned host memory changes in [`a6781e75`](https://github.com/GIBEREZ/ncnn-cuda/commit/a6781e75e4b5a0af0f7c8a0a70c4460748659ce5). The CPU used six threads on an AMD Ryzen 5 7500F. Both GPU backends ran on the same NVIDIA GeForce RTX 4080 SUPER.
+We tested ncnn-cuda [`32675d75`](https://github.com/GIBEREZ/ncnn-cuda/commit/32675d75875230ff642f438f6535e8984d30d81e) in a Windows x64 Release build. The CPU used six threads on an AMD Ryzen 5 7500F. CUDA and Vulkan ran on the same NVIDIA GeForce RTX 4080 SUPER, matched by device UUID.
 
-Each backend ran one warm-up followed by 20 timed runs per model. GPU timings include input upload and output readback. All timings exclude preprocessing and postprocessing.
+Each backend ran one warm-up followed by 20 timed runs per model on `bus.jpg`. GPU timings include input upload and output readback. All timings exclude model loading, preprocessing, postprocessing and file output.
 
-The means include all 20 samples. Latency spikes affected several results. Median Vulkan latency was 10.428 ms for YOLO26m, 14.491 ms for YOLO26l and 21.670 ms for YOLO26x. Median CUDA latency for YOLO26s was 3.991 ms.
+The means include all 20 samples. Slower Vulkan runs raised the means for YOLO26l and YOLO26x. Their Vulkan medians were 11.525 ms and 17.398 ms, respectively.
 
-The earlier [35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/RESULTS.md) covers all seven tasks and used [`ba820bf`](https://github.com/GIBEREZ/ncnn-cuda/commit/ba820bfb07cf27b110932db6539076f1ee286c04).
+[Benchmark instructions](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/main/test/README.md) · [Earlier 35-model benchmark](https://github.com/GIBEREZ/YOLOV26_NCNN_CUDA/blob/8227cdc93e3726d52558cbd571d1b034fd808e98/RESULTS.md)
 
 ---
 
