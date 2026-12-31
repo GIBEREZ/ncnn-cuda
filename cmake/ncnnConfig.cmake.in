@@ -1,7 +1,60 @@
+# The source build includes this template only for the CUDA dependencies.
+if(_ncnn_cuda_dependencies_only)
+    find_package(CUDAToolkit REQUIRED)
+else()
+    set(NCNN_CUDA @NCNN_CUDA@)
+    if(NCNN_CUDA)
+        include(CMakeFindDependencyMacro)
+        find_dependency(CUDAToolkit)
+    endif()
+endif()
+
+if(NCNN_CUDA)
+    if(NOT TARGET CUDNN::cudnn)
+        set(_ncnn_cudnn_hints "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH)
+        find_path(CUDNN_INCLUDE_DIR cudnn.h
+            HINTS ${_ncnn_cudnn_hints}
+            PATH_SUFFIXES include
+            PATHS ${CUDAToolkit_INCLUDE_DIRS})
+        find_library(CUDNN_LIBRARY NAMES cudnn
+            HINTS ${_ncnn_cudnn_hints}
+            PATH_SUFFIXES lib/x64 lib64 lib
+            PATHS "${CUDAToolkit_LIBRARY_DIR}")
+        unset(_ncnn_cudnn_hints)
+        mark_as_advanced(CUDNN_INCLUDE_DIR CUDNN_LIBRARY)
+
+        if(EXISTS "${CUDNN_INCLUDE_DIR}/cudnn.h" AND EXISTS "${CUDNN_LIBRARY}" AND NOT IS_DIRECTORY "${CUDNN_LIBRARY}")
+            add_library(CUDNN::cudnn UNKNOWN IMPORTED)
+            set_target_properties(CUDNN::cudnn PROPERTIES
+                IMPORTED_LOCATION "${CUDNN_LIBRARY}"
+                INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}")
+        endif()
+    endif()
+
+    foreach(_target CUDA::cudart CUDA::cublas CUDA::cublasLt CUDNN::cudnn)
+        if(NOT TARGET ${_target})
+            if(_target STREQUAL "CUDNN::cudnn")
+                set(ncnn_NOT_FOUND_MESSAGE "The ncnn CUDA backend requires cuDNN. Set NCNN_CUDNN_PATH or CUDNN_ROOT to its installation directory.")
+            else()
+                set(ncnn_NOT_FOUND_MESSAGE "ncnn requires ${_target} from CUDAToolkit")
+            endif()
+            if(_ncnn_cuda_dependencies_only)
+                message(FATAL_ERROR "${ncnn_NOT_FOUND_MESSAGE}")
+            endif()
+            set(ncnn_FOUND FALSE)
+            return()
+        endif()
+    endforeach()
+    unset(_target)
+endif()
+
+if(_ncnn_cuda_dependencies_only)
+    return()
+endif()
+
 set(NCNN_VERSION @NCNN_VERSION@)
 set(NCNN_OPENMP @NCNN_OPENMP@)
 set(NCNN_THREADS @NCNN_THREADS@)
-set(NCNN_CUDA @NCNN_CUDA@)
 set(NCNN_VULKAN @NCNN_VULKAN@)
 set(NCNN_SHARED_LIB @NCNN_SHARED_LIB@)
 set(NCNN_SYSTEM_GLSLANG @NCNN_SYSTEM_GLSLANG@)
@@ -15,41 +68,6 @@ if(NCNN_THREADS)
     set(CMAKE_THREAD_PREFER_PTHREAD TRUE)
     set(THREADS_PREFER_PTHREAD_FLAG TRUE)
     find_package(Threads REQUIRED)
-endif()
-
-if(NCNN_CUDA)
-    include(CMakeFindDependencyMacro)
-    find_dependency(CUDAToolkit)
-    foreach(_target CUDA::cudart CUDA::cublas CUDA::cublasLt)
-        if(NOT TARGET ${_target})
-            set(ncnn_FOUND FALSE)
-            set(ncnn_NOT_FOUND_MESSAGE "ncnn requires ${_target} from CUDAToolkit")
-            return()
-        endif()
-    endforeach()
-    unset(_target)
-
-    set(NCNN_CUDNN @NCNN_CUDNN@)
-    if(NCNN_CUDNN AND NOT TARGET CUDNN::cudnn)
-        find_path(CUDNN_INCLUDE_DIR cudnn.h
-            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
-            PATH_SUFFIXES include
-            PATHS ${CUDAToolkit_INCLUDE_DIRS})
-        find_library(CUDNN_LIBRARY NAMES cudnn
-            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
-            PATH_SUFFIXES lib/x64 lib64 lib
-            PATHS "${CUDAToolkit_LIBRARY_DIR}")
-        if(NOT CUDNN_INCLUDE_DIR OR NOT CUDNN_LIBRARY)
-            set(ncnn_FOUND FALSE)
-            set(ncnn_NOT_FOUND_MESSAGE "ncnn requires cuDNN. Set NCNN_CUDNN_PATH or CUDNN_ROOT.")
-            return()
-        endif()
-        add_library(CUDNN::cudnn UNKNOWN IMPORTED)
-        set_target_properties(CUDNN::cudnn PROPERTIES
-            IMPORTED_LOCATION "${CUDNN_LIBRARY}"
-            INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}")
-        mark_as_advanced(CUDNN_INCLUDE_DIR CUDNN_LIBRARY)
-    endif()
 endif()
 
 if(NCNN_VULKAN)

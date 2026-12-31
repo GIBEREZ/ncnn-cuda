@@ -507,6 +507,7 @@ namespace ncnn {
         CudaMat blas_workspace;
         std::vector<cublasHandle_t> blas_handles;
         int bind_cublas_workspace(cublasHandle_t handle);
+        bool cudnn_deferred = false;
         cudaGraph_t graph = nullptr;
     };
 
@@ -2107,6 +2108,30 @@ namespace ncnn {
         if (!blob_allocator())
             return d->status ? d->status : -1;
         return cudadev->get_cublaslt_handle(d->stream, handle);
+    }
+
+    int CudaCompute::get_cudnn_handle(cudnnContext*& handle)
+    {
+        handle = nullptr;
+        CudaAllocator* allocator = blob_allocator();
+        if (!allocator)
+            return d->status ? d->status : -1;
+
+        CudaCaptureScope* capture = CudaCaptureScope::current;
+        if (capture && capture->cudnn_deferred)
+            return 1;
+
+        CudaBlobAllocator* blob = static_cast<CudaBlobAllocator*>(allocator);
+        const int ret = blob->get_cudnn_handle(handle);
+        if (ret == 1 && capture)
+        {
+            // All layers in this capture retry with the same stream's handle.
+            capture->cudnn_deferred = defer_initialization([blob]() {
+                cudnnContext* prepared;
+                return blob->get_cudnn_handle(prepared);
+            });
+        }
+        return ret;
     }
 
     int CudaCompute::prepare_cublas(bool standard, bool pedantic, bool gemm)

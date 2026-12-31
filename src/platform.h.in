@@ -72,7 +72,6 @@
 #cmakedefine01 NCNN_BF16
 #cmakedefine01 NCNN_FORCE_INLINE
 #cmakedefine01 NCNN_CUDA
-#cmakedefine01 NCNN_CUDNN
 
 #cmakedefine NCNN_VERSION_STRING "@NCNN_VERSION_STRING@"
 #cmakedefine NCNN_VERSION_NUMBER @NCNN_VERSION_NUMBER@

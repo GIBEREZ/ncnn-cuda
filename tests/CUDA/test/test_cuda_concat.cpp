@@ -27,6 +27,13 @@ static int test_cuda_concat_many()
     return test_layer(layer, pd, {}, inputs, 1, "axis=-1 inputs=9");
 }
 
+static int test_cuda_concat_three(const ncnn::Mat& a, const ncnn::Mat& b, const ncnn::Mat& c, int axis)
+{
+    ncnn::ParamDict pd;
+    pd.set(0, axis);
+    return test_layer(layer, pd, {}, {a, b, c}, 1, "axis=%d inputs=3", axis);
+}
+
 static int test_cuda_concat_axis()
 {
     return 0
@@ -43,6 +50,11 @@ static int test_cuda_concat_axis()
            || test_cuda_concat(RandomMat(5, 3, 2, 3), RandomMat(5, 3, 1, 3), -3)
            || test_cuda_concat(RandomMat(5, 3, 2, 3), RandomMat(5, 4, 2, 3), -2)
            || test_cuda_concat(RandomMat(5, 3, 2, 3), RandomMat(3, 3, 2, 3), -1)
+           || test_cuda_concat(RandomMat(160, 1), RandomMat(160, 17), 0)
+           || test_cuda_concat_three(RandomMat(7, 5, 1), RandomMat(7, 5, 3), RandomMat(7, 5, 2), -3)
+           || test_cuda_concat_three(RandomMat(64, 4, 5), RandomMat(64, 4, 5), RandomMat(64, 4, 5), 0)
+           || test_cuda_concat_three(RandomMat(6400, 4), RandomMat(1600, 4), RandomMat(400, 4), 1)
+           || test_cuda_concat_three(RandomMat(1, 9), RandomMat(129, 9), RandomMat(3, 9), -1)
            || test_cuda_concat_many();
 }
 

@@ -34,6 +34,21 @@ int run()
     perf_convolution(RandomMat(55, 57, 32), 32, 3, 1);
     perf_convolution(RandomMat(28, 28, 64), 64, 3, 2);
 
+    if (current_precision() == Precision::fp32)
+    {
+        // Pointwise projections at different feature pyramid levels.
+        perf_convolution(RandomMat(160, 160, 32), 32, 1, 1);
+        perf_convolution(RandomMat(80, 80, 64), 32, 1, 1);
+        perf_convolution(RandomMat(80, 80, 64), 64, 1, 1);
+        perf_convolution(RandomMat(80, 80, 80), 80, 1, 1);
+        perf_convolution(RandomMat(40, 40, 128), 128, 1, 1);
+        perf_convolution(RandomMat(40, 40, 192), 64, 1, 1);
+        perf_convolution(RandomMat(20, 20, 256), 256, 1, 1);
+        perf_convolution(RandomMat(20, 20, 384), 128, 1, 1);
+        perf_convolution(RandomMat(20, 20, 512), 256, 1, 1);
+        perf_convolution(RandomMat(31, 33, 64), 65, 1, 1);
+    }
+
     // The original adapter supplies floating weights only. Run the same
     // geometries with signed kernels and a scale per output channel.
     if (current_precision() == Precision::int8)

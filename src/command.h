@@ -14,6 +14,7 @@
 
 struct cublasContext;
 struct cublasLtContext;
+struct cudnnContext;
 
 namespace ncnn {
 
@@ -94,6 +95,8 @@ namespace ncnn {
         // math_mode 取 cuBLAS 的数学模式常量，默认值为 CUBLAS_DEFAULT_MATH。
         int get_cublas_handle(cublasContext*& handle, int math_mode = 0);
         int get_cublaslt_handle(cublasLtContext*& handle);
+        // 借用本流的句柄。首次录图时无法创建则返回 1，调用方沿用原有实现。
+        int get_cudnn_handle(cudnnContext*& handle);
 
         // 自动录图时在本轮捕获结束后初始化持久权重。返回 false 时由调用方立即处理。
         bool defer_initialization(const std::function<int()>& initialize);

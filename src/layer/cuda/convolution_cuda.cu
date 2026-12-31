@@ -9,9 +9,13 @@
 #include "gpu.h"
 
 #include <algorithm>
+#ifdef _WIN32
+#include <cwchar>
+#endif
 #include <limits.h>
 
 #include <cublas_v2.h>
+#include <cudnn.h>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #if NCNN_INT8
@@ -1463,7 +1467,8 @@ int Convolution_cuda::convolution_cuda_int8(const CudaMat& input, CudaMat& outpu
     // workspace cases on the original direct kernels.
     const bool wide_gemm = opt.use_int8_storage && !opt.use_int8_arithmetic && input.elemsize == 4u
                            && num_output >= 16 && num_output <= 65535
-                           && (!tiled_3x3 || input.c >= 128) && input.c > 0 && input.cstep <= (size_t)INT_MAX / input.c
+                           && (!tiled_3x3 || input.c >= 128 || (input.c >= 64 && num_output >= 64))
+                           && input.c > 0 && input.cstep <= (size_t)INT_MAX / input.c
                            && spatial >= 32 && K >= 16
                            && (size_t)spatial * num_output >= 16384
                            && (size_t)aligned_k * ((spatial + 3) / 4 * 4) <= 8u * 1024 * 1024;
@@ -2245,6 +2250,138 @@ int Convolution_cuda::convolution_cuda_dynamic(const std::vector<CudaMat>& input
     return 0;
 }
 
+static bool convolution_cudnn_available()
+{
+#ifdef _WIN32
+    // A missing delay-loaded cuBLASLt DLL can terminate the process before cuDNN returns a status.
+    wchar_t dll[32];
+    const unsigned int major = (unsigned int)(cudnnGetCudartVersion() / 1000);
+    if (std::swprintf(dll, sizeof(dll) / sizeof(dll[0]), L"cublasLt64_%u.dll", major) <= 0)
+        return false;
+    return GetModuleHandleW(dll) || SearchPathW(nullptr, dll, nullptr, 0, nullptr, nullptr);
+#else
+    return true;
+#endif
+}
+
+// Return 1 only when the caller can continue with the native CUDA implementation.
+static int convolution_cudnn_check(cudnnStatus_t status, const char* operation)
+{
+    if (status == CUDNN_STATUS_SUCCESS)
+        return 0;
+
+#ifdef CUDNN_STATUS_CATEGORY
+    if (CUDNN_STATUS_CATEGORY(status) == CUDNN_STATUS_NOT_SUPPORTED)
+#else
+    if (status == CUDNN_STATUS_NOT_SUPPORTED || status == CUDNN_STATUS_ARCH_MISMATCH || status == CUDNN_STATUS_RUNTIME_PREREQUISITE_MISSING)
+#endif
+        return 1;
+
+    NCNN_LOGE("  *  CUDA Convolution forward failed  %s  %s", operation, cudnnGetErrorString(status));
+    return -1;
+}
+
+// Only host descriptors are cached. The command owns the stream and handle.
+struct ConvolutionCudnnPlan
+{
+    cudnnTensorDescriptor_t x = nullptr;
+    cudnnTensorDescriptor_t y = nullptr;
+    cudnnTensorDescriptor_t b = nullptr;
+    cudnnFilterDescriptor_t filter = nullptr;
+    cudnnConvolutionDescriptor_t conv = nullptr;
+    cudnnActivationDescriptor_t activation = nullptr;
+    int device = -1;
+    int w = 0, h = 0, c = 0, m = 0, kernel = 0, relu = 0;
+    bool supported = false;
+
+    ~ConvolutionCudnnPlan()
+    {
+        if (activation) convolution_cudnn_check(cudnnDestroyActivationDescriptor(activation), "destroy activation descriptor");
+        if (conv) convolution_cudnn_check(cudnnDestroyConvolutionDescriptor(conv), "destroy convolution descriptor");
+        if (filter) convolution_cudnn_check(cudnnDestroyFilterDescriptor(filter), "destroy filter descriptor");
+        if (b) convolution_cudnn_check(cudnnDestroyTensorDescriptor(b), "destroy bias descriptor");
+        if (y) convolution_cudnn_check(cudnnDestroyTensorDescriptor(y), "destroy output descriptor");
+        if (x) convolution_cudnn_check(cudnnDestroyTensorDescriptor(x), "destroy input descriptor");
+    }
+
+    int prepare(cudnnHandle_t handle, int index, const CudaMat& input, const CudaMat& output, int k, int act)
+    {
+        if (device == index && w == input.w && h == input.h && c == input.c && m == output.c && kernel == k && relu == act)
+            return supported ? 0 : 1;
+
+        device = -1;
+        int result = 0;
+        const auto check = [&result](cudnnStatus_t status, const char* operation) {
+            result = convolution_cudnn_check(status, operation);
+            return result != 0;
+        };
+
+        if ((!x && check(cudnnCreateTensorDescriptor(&x), "create input descriptor"))
+            || (!y && check(cudnnCreateTensorDescriptor(&y), "create output descriptor"))
+            || (!b && check(cudnnCreateTensorDescriptor(&b), "create bias descriptor"))
+            || (!filter && check(cudnnCreateFilterDescriptor(&filter), "create filter descriptor"))
+            || (!conv && check(cudnnCreateConvolutionDescriptor(&conv), "create convolution descriptor"))
+            || (!activation && check(cudnnCreateActivationDescriptor(&activation), "create activation descriptor")))
+            return result;
+
+        if (check(cudnnSetTensor4dDescriptor(x, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, input.c, input.h, input.w), "describe input")
+            || check(cudnnSetTensor4dDescriptor(y, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, output.c, output.h, output.w), "describe output")
+            || check(cudnnSetTensor4dDescriptor(b, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, output.c, 1, 1), "describe bias")
+            || check(cudnnSetFilter4dDescriptor(filter, CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW, output.c, input.c, k, k), "describe filter")
+            || check(cudnnSetConvolution2dDescriptor(conv, k / 2, k / 2, 2, 2, 1, 1, CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT), "describe convolution")
+            || check(cudnnSetConvolutionMathType(conv, CUDNN_FMA_MATH), "disable TF32")
+            || check(cudnnSetActivationDescriptor(activation, act ? CUDNN_ACTIVATION_RELU : CUDNN_ACTIVATION_IDENTITY, CUDNN_NOT_PROPAGATE_NAN, 0.), "describe activation"))
+            return result;
+
+        size_t bytes = 0;
+        const cudnnStatus_t status = cudnnGetConvolutionForwardWorkspaceSize(handle, x, filter, conv, y, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, &bytes);
+        result = convolution_cudnn_check(status, "query cuDNN workspace");
+        if (result < 0)
+            return result;
+        supported = result == 0 && bytes == 0;
+        device = index;
+        w = input.w;
+        h = input.h;
+        c = input.c;
+        m = output.c;
+        kernel = k;
+        relu = act;
+        return supported ? 0 : 1;
+    }
+};
+
+static int convolution_cudnn_stride2(const CudaMat& input, const CudaMat& weights, const CudaMat& bias,
+                                     CudaMat& output, int kernel, int activation, int device, CudaCompute& cmd)
+{
+    static const bool available = convolution_cudnn_available();
+    if (!available)
+        return 1;
+
+    cudnnHandle_t handle;
+    const int ret = cmd.get_cudnn_handle(handle);
+    if (ret != 0)
+    {
+        if (ret < 0)
+            NCNN_LOGE("  *  CUDA Convolution forward failed  get_cudnn_handle returned %d", ret);
+        return ret;
+    }
+
+    static thread_local ConvolutionCudnnPlan plan;
+    const int prepared = plan.prepare(handle, device, input, output, kernel, activation);
+    if (prepared != 0)
+        return prepared;
+
+    const float one = 1.f;
+    const float zero = 0.f;
+    const cudnnStatus_t status = cudnnConvolutionBiasActivationForward(handle, &one, plan.x, input.gpu_data,
+        plan.filter, weights.gpu_data, plan.conv, CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM, nullptr, 0,
+        &zero, plan.y, output.gpu_data, plan.b, bias.gpu_data, plan.activation, plan.y, output.gpu_data);
+    const int result = convolution_cudnn_check(status, "cuDNN fused convolution");
+    if (result == 1)
+        plan.supported = false;
+    return result == 0 ? convolution_check_launch() : result;
+}
+
 int Convolution_cuda::convolution_cuda(
     const CudaMat& input_blob,
     CudaMat& output_blob,
@@ -2373,21 +2510,66 @@ int Convolution_cuda::convolution_cuda(
         return 0;
     }
 
+    // Offline selection on SM 8.9. Replay removes the library dispatch cost
+    // that makes small, fused kernels faster for individual submissions.
+    const bool sm89 = cudadev && cudadev->info.hw_compute_capability_major() == 8 && cudadev->info.hw_compute_capability_minor() == 9;
+    const bool small_projection = input_blob.dims == 3 && kernel_w == 1 && kernel_h == 1 && no_padding
+                                  && M <= 512 && K <= 512 && (int64_t)M * N * K <= 32 * 1024 * 1024;
+    const bool dense_projection = sm89 && small_projection && is_1x1s1d1 && K >= 128 && M >= 64 && K % 16 == 0 && M % 16 == 0 && N >= 256;
+    // Strict FP32, symmetric zero padding and a contiguous NCHW layout.
+    const bool downsample = sm89 && input_blob.dims == 3 && bias_term && (activation_type == 0 || activation_type == 1)
+        && stride_w == 2 && stride_h == 2 && dilation_w == 1 && dilation_h == 1 && kernel_w == kernel_h
+        && pad_value == 0.f && pad_left == kernel_w / 2 && pad_right == pad_left && pad_top == pad_left && pad_bottom == pad_left
+        && input_blob.cstep == (size_t)inw * inh && output_blob.cstep == (size_t)N
+        && ((kernel_w == 7 && inch == 3 && M >= 32 && M <= 128 && M % 32 == 0 && N >= 56 * 56)
+            || (kernel_w == 3 && (inch == 16 || inch == 32) && M == 2 * inch && N >= 64 * 64));
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (dense_projection || downsample)
+    {
+        const cudaError_t err = cudaStreamIsCapturing(stream, &capture);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("  *  CUDA Convolution forward failed  query stream capture  %s", cudaGetErrorString(err));
+            return -1;
+        }
+    }
+    if (downsample && capture == cudaStreamCaptureStatusActive)
+    {
+        const int result = convolution_cudnn_stride2(input_blob, weight_blob, bias_blob, output_blob, kernel_w, activation_type, cudadev->info.device_index(), cmd);
+        if (result != 1)
+            return result;
+    }
+
     const bool im2col_bias = use_im2col3x3 && bias_term && activation_type == 0 && batch == 1;
 
     // Small pointwise convolutions can finish the projection and activation in one launch.
-    if (input_blob.dims == 3 && kernel_w == 1 && kernel_h == 1 && no_padding && M <= 512 && K <= 512 && (int64_t)M * N * K <= 32 * 1024 * 1024)
+    if (small_projection && !(dense_projection && capture == cudaStreamCaptureStatusActive))
     {
-        convolution_pointwise_kernel<<<dim3((N + 31) / 32, (M + 15) / 16), dim3(32, 8), 0, stream>>>(
-            static_cast<const float*>(input_blob.gpu_data), static_cast<const float*>(weight_blob.gpu_data),
-            bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0, static_cast<float*>(output_blob.gpu_data),
-            inw, outw, N, inch, M, in_cstep, out_cstep, stride_w, stride_h, activation_type, param0, param1);
-        if (cudaError_t err = cudaGetLastError())
+        const float* input = static_cast<const float*>(input_blob.gpu_data);
+        const float* weights = static_cast<const float*>(weight_blob.gpu_data);
+        const float* bias = bias_term ? static_cast<const float*>(bias_blob.gpu_data) : 0;
+        float* output = static_cast<float*>(output_blob.gpu_data);
+
+        // Each 64x32 tile replaces four 32x16 blocks. Keep the smaller blocks
+        // when even the original grid has less than one full block per SM.
+        if (is_1x1s1d1 && K % 16 == 0 && M >= 32 && M % 16 == 0 && cudadev
+            && (int64_t)M * N >= 32 * 16 * cudadev->info.hw_multiprocessor_count()
+            && (in_cstep | out_cstep) % 4 == 0
+            && (reinterpret_cast<size_t>(input) | reinterpret_cast<size_t>(weights) | reinterpret_cast<size_t>(output)) % alignof(float4) == 0)
         {
-            NCNN_LOGE("  *  CUDA Convolution forward failed  %s (%d)", cudaGetErrorString(err), -1);
-            return -1;
+            const dim3 threads_per_block(16, 8);
+            const dim3 blocks_per_grid((N - 1) / 64 + 1, (M - 1) / 32 + 1);
+            convolution_pointwise_tiled_kernel<false><<<blocks_per_grid, threads_per_block, 0, stream>>>(
+                input, weights, bias, output, N, inch, M, in_cstep, out_cstep, activation_type, param0, param1);
+            return convolution_check_launch();
         }
-        return 0;
+
+        const dim3 threads_per_block(32, 8);
+        const dim3 blocks_per_grid((N - 1) / 32 + 1, (M - 1) / 16 + 1);
+        convolution_pointwise_kernel<<<blocks_per_grid, threads_per_block, 0, stream>>>(
+            input, weights, bias, output, inw, outw, N, inch, M, in_cstep, out_cstep,
+            stride_w, stride_h, activation_type, param0, param1);
+        return convolution_check_launch();
     }
 
     const bool small_winograd = (N >= 144 && N <= 256 && inch >= 256 && M >= 256)

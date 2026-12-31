@@ -17,6 +17,7 @@
 #include <cuda_runtime_api.h>
 
 struct cublasContext;
+struct cudnnContext;
 #endif
 
 #if NCNN_PLATFORM_API
@@ -279,6 +280,7 @@ private:
     cudaError_t end_capture(cudaGraph_t& graph);
     int get_cublas_handle(cublasContext*& handle, int math_mode);
     int restore_cublas_workspace(cublasContext* handle);
+    int get_cudnn_handle(cudnnContext*& handle);
     void destroy_blas_handles();
 
     CudaBlobAllocatorPrivate* const d;

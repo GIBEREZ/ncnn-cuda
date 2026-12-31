@@ -9,8 +9,10 @@
 #if NCNN_CUDA
 #include "mat.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cublas_v2.h>
+#include <cudnn.h>
 #include <memory>
 #include <mutex>
 #if __linux__
@@ -398,6 +400,24 @@ static void clear_cuda_allocator_fallback_error(cudaError_t error)
         (void)cudaGetLastError();
 }
 
+static void destroy_handle(cublasHandle_t handle)
+{
+    if (!handle)
+        return;
+    const cublasStatus_t status = cublasDestroy(handle);
+    if (status != CUBLAS_STATUS_SUCCESS)
+        NCNN_LOGE("CUDA cuBLAS handle destroy failed (%d)", (int)status);
+}
+
+static void destroy_handle(cudnnHandle_t handle)
+{
+    if (!handle)
+        return;
+    const cudnnStatus_t status = cudnnDestroy(handle);
+    if (status != CUDNN_STATUS_SUCCESS)
+        NCNN_LOGE("CUDA cuDNN handle destroy failed: %s", cudnnGetErrorString(status));
+}
+
 class CudaBlobAllocatorPrivate
 {
 public:
@@ -409,8 +429,39 @@ public:
     std::vector<void*> deferred_frees;
     cudaError_t release(void* ptr);
 
-    Mutex blas_lock;
-    cublasHandle_t handles[3] = {};
+    Mutex handle_lock;
+    std::atomic<cublasHandle_t> blas_handles[3] = {nullptr, nullptr, nullptr};
+    std::atomic<cudnnHandle_t> cudnn_handle{nullptr};
+
+    template<typename T, typename Create>
+    int get_handle(std::atomic<T>& slot, T& handle, const Create& create)
+    {
+        // Publish only fully configured handles. Stream submission still owns workspace changes.
+        handle = slot.load(std::memory_order_acquire);
+        if (handle)
+            return 0;
+
+        MutexLockGuard guard(handle_lock);
+        handle = slot.load(std::memory_order_relaxed);
+        if (handle)
+            return 0;
+
+        ScopedCudaDevice scope;
+        if (scope.select(device_index) != 0)
+            return -1;
+
+        T created = nullptr;
+        const int ret = create(created);
+        if (ret != 0)
+        {
+            destroy_handle(created);
+            return ret;
+        }
+        slot.store(created, std::memory_order_release);
+        handle = created;
+        return 0;
+    }
+
     int device_index;
     cudaStream_t stream;
 #if CUDART_VERSION >= 11020
@@ -459,27 +510,21 @@ CudaBlobAllocator::~CudaBlobAllocator()
 
 void CudaBlobAllocator::destroy_blas_handles()
 {
-    if (!d->handles[0] && !d->handles[1] && !d->handles[2])
+    MutexLockGuard guard(d->handle_lock);
+    if (!d->blas_handles[0] && !d->blas_handles[1] && !d->blas_handles[2] && !d->cudnn_handle)
         return;
 
     ScopedCudaDevice scope;
     if (scope.select(d->device_index) != 0)
         return;
 
-    for (cublasHandle_t& handle : d->handles)
-    {
-        if (!handle)
-            continue;
-        const cublasStatus_t status = cublasDestroy(handle);
-        if (status != CUBLAS_STATUS_SUCCESS)
-            NCNN_LOGE("CUDA cuBLAS handle destroy failed (%d)", (int)status);
-        handle = nullptr;
-    }
+    destroy_handle(d->cudnn_handle.exchange(nullptr));
+    for (auto& slot : d->blas_handles)
+        destroy_handle(slot.exchange(nullptr));
 }
 
 int CudaBlobAllocator::get_cublas_handle(cublasHandle_t& handle, int math_mode)
 {
-    handle = nullptr;
     int slot;
     if (math_mode == CUBLAS_DEFAULT_MATH)
         slot = 0;
@@ -489,19 +534,15 @@ int CudaBlobAllocator::get_cublas_handle(cublasHandle_t& handle, int math_mode)
         slot = 2;
     else
     {
+        handle = nullptr;
         NCNN_LOGE("Unsupported cuBLAS math mode %d", math_mode);
         return -1;
     }
 
-    // 流与数学模式只在首次创建时设置。并发前向不共享可变的句柄配置。
-    MutexLockGuard guard(d->blas_lock);
-    if (!d->handles[slot])
-    {
-        ScopedCudaDevice scope;
-        if (scope.select(d->device_index) != 0 || !CudaDevice::can_create_cublas_handle(d->stream))
+    return d->get_handle(d->blas_handles[slot], handle, [this, math_mode](cublasHandle_t& created) {
+        if (!CudaDevice::can_create_cublas_handle(d->stream))
             return -1;
 
-        cublasHandle_t created = nullptr;
         cublasStatus_t status = cublasCreate(&created);
         if (status == CUBLAS_STATUS_SUCCESS && math_mode != CUBLAS_DEFAULT_MATH)
             status = cublasSetMathMode(created, static_cast<cublasMath_t>(math_mode));
@@ -510,42 +551,58 @@ int CudaBlobAllocator::get_cublas_handle(cublasHandle_t& handle, int math_mode)
         if (status != CUBLAS_STATUS_SUCCESS)
         {
             NCNN_LOGE("CUDA cuBLAS handle setup failed (%d)", (int)status);
-            if (created)
-            {
-                const cublasStatus_t cleanup = cublasDestroy(created);
-                if (cleanup != CUBLAS_STATUS_SUCCESS)
-                    NCNN_LOGE("CUDA cuBLAS handle cleanup failed (%d)", (int)cleanup);
-            }
             return -1;
         }
-        d->handles[slot] = created;
-    }
+        return 0;
+    });
+}
 
-    handle = d->handles[slot];
-    return 0;
+int CudaBlobAllocator::get_cudnn_handle(cudnnHandle_t& handle)
+{
+    return d->get_handle(d->cudnn_handle, handle, [this](cudnnHandle_t& created) {
+        cudaStreamCaptureStatus capture;
+        const cudaError_t err = cudaStreamIsCapturing(d->stream, &capture);
+        if (err != cudaSuccess)
+        {
+            NCNN_LOGE("CUDA cuDNN stream capture query failed: %s", cudaGetErrorString(err));
+            return -1;
+        }
+        if (capture != cudaStreamCaptureStatusNone)
+            return 1;
+
+        cudnnStatus_t status = cudnnCreate(&created);
+        if (status == CUDNN_STATUS_SUCCESS)
+            status = cudnnSetStream(created, d->stream);
+        if (status != CUDNN_STATUS_SUCCESS)
+        {
+            NCNN_LOGE("CUDA cuDNN handle setup failed: %s", cudnnGetErrorString(status));
+            return -1;
+        }
+        return 0;
+    });
 }
 
 int CudaBlobAllocator::restore_cublas_workspace(cublasHandle_t handle)
 {
-    MutexLockGuard guard(d->blas_lock);
-
-    // 即使流相同，重新绑定也会恢复 cuBLAS 默认工作区，避免其他请求引用图内存。
-    const cublasStatus_t status = cublasSetStream(handle, d->stream);
-    if (status == CUBLAS_STATUS_SUCCESS)
-        return 0;
-
-    NCNN_LOGE("CUDA cuBLAS workspace reset failed (%d)", (int)status);
-    for (cublasHandle_t& cached : d->handles)
+    MutexLockGuard guard(d->handle_lock);
+    for (auto& slot : d->blas_handles)
     {
-        if (cached == handle)
+        if (slot.load(std::memory_order_relaxed) != handle)
+            continue;
+
+        // Rebinding the same stream restores the default workspace. Block new lookups until it is safe.
+        slot.store(nullptr, std::memory_order_release);
+        const cublasStatus_t status = cublasSetStream(handle, d->stream);
+        if (status != CUBLAS_STATUS_SUCCESS)
         {
-            cached = nullptr;
-            const cublasStatus_t cleanup = cublasDestroy(handle);
-            if (cleanup != CUBLAS_STATUS_SUCCESS)
-                NCNN_LOGE("CUDA cuBLAS handle cleanup failed (%d)", (int)cleanup);
-            break;
+            NCNN_LOGE("CUDA cuBLAS workspace reset failed (%d)", (int)status);
+            destroy_handle(handle);
+            return -1;
         }
+        slot.store(handle, std::memory_order_release);
+        return 0;
     }
+    NCNN_LOGE("CUDA cuBLAS workspace reset failed: unknown handle");
     return -1;
 }
 

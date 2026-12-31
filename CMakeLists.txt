@@ -95,7 +95,7 @@ option(NCNN_INT8 "int8 inference" ON)
 option(NCNN_WEIGHT_QUANT "weight quantized inference" ON)
 option(NCNN_BF16 "bf16 inference" ON)
 option(NCNN_FORCE_INLINE "force inline some function" ON)
-option(NCNN_CUDA "Enable NVIDIA-CUDA GPU backend" ON)
+option(NCNN_CUDA "Enable the NVIDIA CUDA backend (requires cuDNN)" ON)
 
 # 检查互斥条件
 if(NCNN_CUDA AND NCNN_VULKAN)
@@ -929,12 +929,11 @@ if(NCNN_CUDA)
     endif()
     cmake_policy(SET CMP0104 NEW)
     enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED)
-    foreach(_target CUDA::cudart CUDA::cublas CUDA::cublasLt)
-        if(NOT TARGET ${_target})
-            message(FATAL_ERROR "The CUDA backend requires ${_target} from CUDAToolkit")
-        endif()
-    endforeach()
+
+    # Resolve the same dependencies as find_package(ncnn).
+    set(_ncnn_cuda_dependencies_only ON)
+    include(cmake/ncnnConfig.cmake.in)
+    unset(_ncnn_cuda_dependencies_only)
 
     if(NOT DEFINED _ncnn_archs)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13)
@@ -954,23 +953,6 @@ if(NCNN_CUDA)
     # Also propagate the selection to examples and tests that link CUDA objects.
     set(CMAKE_CUDA_ARCHITECTURES "${NCNN_CUDA_ARCHITECTURES}")
     message(STATUS "CUDA ${CUDAToolkit_VERSION} architectures: ${NCNN_CUDA_ARCHITECTURES}")
-
-    option(NCNN_CUDNN "Enable cuDNN for the CUDA backend" ON)
-    if(NCNN_CUDNN AND NOT TARGET CUDNN::cudnn)
-        find_path(CUDNN_INCLUDE_DIR cudnn.h
-            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
-            PATH_SUFFIXES include
-            PATHS ${CUDAToolkit_INCLUDE_DIRS} REQUIRED)
-        find_library(CUDNN_LIBRARY NAMES cudnn
-            HINTS "${NCNN_CUDNN_PATH}" "${CUDNN_ROOT}" ENV CUDNN_ROOT ENV CUDNN_PATH
-            PATH_SUFFIXES lib/x64 lib64 lib
-            PATHS "${CUDAToolkit_LIBRARY_DIR}" REQUIRED)
-        add_library(CUDNN::cudnn UNKNOWN IMPORTED)
-        set_target_properties(CUDNN::cudnn PROPERTIES
-            IMPORTED_LOCATION "${CUDNN_LIBRARY}"
-            INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}")
-        mark_as_advanced(CUDNN_INCLUDE_DIR CUDNN_LIBRARY)
-    endif()
 
     if(NCNN_BUILD_EXAMPLES)
         add_executable(ncnn_cuda main.cpp)

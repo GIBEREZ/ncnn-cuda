@@ -14,7 +14,7 @@ using namespace cuda_test;
 
 extern const char layer[] = "Convolution";
 
-static int test_cuda_convolution(const ncnn::Mat& a, int outputs, int kernel, int stride, bool requantize = false)
+static int test_cuda_convolution(const ncnn::Mat& a, int outputs, int kernel, int stride, bool requantize = false, int activation = 0)
 {
     const int channels = a.c;
     const int size = outputs * channels * kernel * kernel;
@@ -27,6 +27,7 @@ static int test_cuda_convolution(const ncnn::Mat& a, int outputs, int kernel, in
     pd.set(5, 1);
     pd.set(6, size);
     pd.set(8, current_precision() == Precision::int8 ? (requantize ? 101 : 1) : 0);
+    pd.set(9, activation);
 
     auto weights = make_linear_weights(size, outputs, outputs);
     if (requantize)
@@ -37,6 +38,21 @@ static int test_cuda_convolution(const ncnn::Mat& a, int outputs, int kernel, in
     }
     return test_layer(layer, pd, weights, a, "out=%d kernel=%d stride=%d",
                       outputs, kernel, stride);
+}
+
+static int test_cuda_pointwise(const ncnn::Mat& a, int outputs, int bias, int activation)
+{
+    const int size = a.c * outputs;
+    ncnn::ParamDict pd;
+    pd.set(0, outputs);
+    pd.set(1, 1);
+    pd.set(5, bias);
+    pd.set(6, size);
+    pd.set(9, activation);
+    auto weights = make_linear_weights(size, outputs, outputs);
+    if (!bias)
+        weights.pop_back();
+    return test_layer(layer, pd, weights, a, "out=%d kernel=1 bias=%d activation=%d", outputs, bias, activation);
 }
 
 static int test_cuda_convolution_kernel_stride()
@@ -132,6 +148,26 @@ int run()
 {
     if (test_cuda_convolution_kernel_stride())
         return 1;
+
+    if (current_precision() == Precision::fp32)
+    {
+        return 0
+               || test_cuda_pointwise(RandomMat(33, 31, 64), 65, 1, 1)
+               || test_cuda_pointwise(RandomMat(32, 32, 63), 63, 0, 0)
+               || test_cuda_pointwise(RandomMat(80, 80, 64), 32, 0, 1)
+               || test_cuda_pointwise(RandomMat(40, 40, 128), 128, 1, 4)
+               || test_cuda_pointwise(RandomMat(20, 20, 256), 256, 1, 0)
+               || test_cuda_pointwise(RandomMat(20, 20, 384), 128, 0, 0)
+               || test_cuda_pointwise(RandomMat(16, 16, 256), 512, 1, 0)
+               || test_cuda_pointwise(RandomMat(17, 16, 256), 512, 1, 0)
+               || test_cuda_convolution(RandomMat(63, 65, 32), 64, 1, 2)
+               || test_cuda_pointwise(RandomMat(31, 33, 64), 64, 1, 1)
+               || test_cuda_convolution(RandomMat(128, 128, 16), 32, 3, 2)
+               || test_cuda_convolution(RandomMat(160, 160, 32), 64, 3, 2, false, 1)
+               || test_cuda_convolution(RandomMat(224, 224, 3), 64, 7, 2)
+               || test_cuda_convolution(RandomMat(256, 256, 3), 64, 7, 2)
+               || test_cuda_convolution(RandomMat(129, 129, 16), 32, 3, 2);
+    }
 
     if (current_precision() == Precision::int8)
     {
