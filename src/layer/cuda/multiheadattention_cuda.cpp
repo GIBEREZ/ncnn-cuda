@@ -40,9 +40,9 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid projection dimensions");
             return -1;
         }
+#if NCNN_WEIGHT_QUANT
         if (weight_block_quantize)
         {
-#if NCNN_WEIGHT_QUANT
             if (weight_dynamic_int8)
             {
                 // Dynamic W4A8 activation quantization is not implemented on CUDA.
@@ -56,11 +56,10 @@ namespace ncnn {
             model.bits = weight_bits;
             model.block_size = weight_block_size;
             model.has_input_scales = weight_has_input_scale;
-#else
-            return -1;
-#endif
         }
-        else if (quantize_term)
+        else
+#endif // NCNN_WEIGHT_QUANT
+        if (quantize_term)
             model.bits = 8;
 
         support_cuda = true;

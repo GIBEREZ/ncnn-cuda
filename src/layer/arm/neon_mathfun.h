@@ -30,6 +30,15 @@
 
 #include <arm_neon.h>
 
+// Portable FMA macros: use hardware FMA on AArch64, fall back to MLA on AArch32
+#if defined(__aarch64__)
+#define VFMAQ_F32(a, b, c) vfmaq_f32(a, b, c)
+#define VFMSQ_F32(a, b, c) vfmsq_f32(a, b, c)
+#else
+#define VFMAQ_F32(a, b, c) vmlaq_f32(a, b, c)
+#define VFMSQ_F32(a, b, c) vmlsq_f32(a, b, c)
+#endif
+
 #define c_inv_mant_mask ~0x7f800000u
 #define c_cephes_SQRTHF 0.707106781186547524
 #define c_cephes_log_p0 7.0376836292E-2
@@ -558,7 +567,7 @@ static inline float32x4_t remainder_ps(const float32x4_t& x, const float32x4_t& 
     float32x4_t half = vbslq_f32(vdupq_n_u32(0x80000000), q, vdupq_n_f32(0.5f));
     q = trunc_ps(vaddq_f32(q, half));
 #endif
-    float32x4_t r = vmlsq_f32(x, q, y);
+    float32x4_t r = VFMSQ_F32(x, q, y);
     uint32x4_t sign_y = vandq_u32(vreinterpretq_u32_f32(y), vdupq_n_u32(0x80000000));
     uint32x4_t mask = vcltq_f32(vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(r), sign_y)), vdupq_n_f32(0.f));
     return vaddq_f32(r, vreinterpretq_f32_u32(vandq_u32(mask, vreinterpretq_u32_f32(y))));

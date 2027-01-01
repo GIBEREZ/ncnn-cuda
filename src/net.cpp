@@ -4689,6 +4689,12 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
     // empty is valid for outputs
     if (!feat.empty())
     {
+        // preserve kv cache storage layout and reserved capacity
+        const int producer = d->net->blobs()[blob_index].producer;
+        const Layer* layer = producer >= 0 && producer < (int)d->net->layers().size() ? d->net->layers()[producer] : 0;
+        if (layer && is_kvcache_layer(layer) && blob_index != layer->tops[0])
+            type = 1;
+
         if (d->opt.use_packing_layout && (type == 0) && feat.elempack != 1)
         {
             Mat feat_unpacked;

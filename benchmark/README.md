@@ -38,6 +38,24 @@ uses Q4_K for every Gemm in the decoder and output projection. For example,
 each K=896 row in Qwen2.5-0.5B has three blocks of 256 weights and a final
 block of 128 weights.
 
+The fourth argument selects the device. Use `-1` for CPU. A nonnegative
+index selects CUDA when built with `NCNN_CUDA`, otherwise Vulkan. CUDA
+defaults to FP32 with TF32 disabled. The KV cache stays on the GPU between
+prefill and decode. With `NCNN_WEIGHT_QUANT` enabled, CUDA also runs Q8_0.
+Each column reports the best tokens/s after warm-up.
+
+For decoders with zero-epsilon RMSNorm, all-zero weights cause division
+by zero. The CUDA benchmark generates unit RMSNorm gains and averaging
+Gemm weights for these decoders, including their Q8_0 variants. It keeps
+the original model parameters and checks hidden states and logits during
+the first warm-up of each phase.
+
+```shell
+./benchncnn_llm 4 1 2 0 0                 # CUDA device 0, four timed iterations
+./benchncnn_llm 4 1 2 0 0 bf16=1          # CUDA with BF16 storage
+./benchncnn_llm 4 1 2 0 0 backend=vulkan  # Vulkan in a dual-backend build
+```
+
 run benchncnn on android device
 ```shell
 # for running on android device, upload to /data/local/tmp/ folder

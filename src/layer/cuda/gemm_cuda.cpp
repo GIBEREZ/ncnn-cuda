@@ -34,34 +34,11 @@ namespace ncnn {
             return -1;
         }
 
-        bool supported = false;
-        switch (quantize_term)
+        // GGUF Q4_0/Q4_K/Q6_K and ConvRot codebook layouts require different
+        // scale and weight readers that CUDA does not implement. Run them on
+        // the base CPU path without reading them as packed divisor scales.
+        if (quantize_term > 902)
         {
-        case 400: case 401: case 402:
-        case 410: case 411: case 412:
-        case 600: case 601: case 602:
-        case 610: case 611: case 612:
-        case 800: case 801: case 802:
-        case 810: case 811: case 812:
-            supported = weight_scale_type == 0 && !weight_dynamic_int8;
-            break;
-        case 900:
-            supported = weight_bits == 8 && weight_scale_type == 2;
-            break;
-        case 901:
-        case 902:
-            supported = weight_bits == 8 && weight_scale_type == 1 && weight_group_size == 0;
-            break;
-        default:
-            break;
-        }
-        if (weight_rotation && quantize_term != 901 && quantize_term != 902)
-            supported = false;
-
-        if (!supported)
-        {
-            // GGUF Q4_0/Q4_K/Q6_K, ConvRot codebook and dynamic W4A8 block formats
-            // are not implemented by the CUDA kernels; run the base CPU path.
             NCNN_LOGE("  *  CUDA Gemm load_param  quantize_term=%d falls back to CPU", quantize_term);
             support_cuda = false;
             support_fp16_storage = false;
@@ -83,12 +60,12 @@ namespace ncnn {
         quant.input_scale = weight_has_input_scale;
         quant.rotation = weight_rotation;
 
-        // All INT8 options default to true. W4A8 requires a separate opt-in
-        // at model load and keeps exactly the same bytes as the W4A16 model.
+        // Explicit W4A8 models use the same packed weights as W4A16.
+        // Keep the optional override for legacy four-bit models.
         if (quant.bits == 4)
         {
             const char* mode = getenv("NCNN_CUDA_GEMM_W4A8");
-            quant.w4a8 = mode && strcmp(mode, "1") == 0;
+            quant.w4a8 = weight_dynamic_int8 || (mode && strcmp(mode, "1") == 0);
         }
         return 0;
     }
