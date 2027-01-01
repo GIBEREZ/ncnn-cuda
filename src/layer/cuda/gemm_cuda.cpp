@@ -34,6 +34,13 @@ namespace ncnn {
             return -1;
         }
 
+        // New GGUF and ConvRot layouts require different scale and weight readers.
+        if (quantize_term > 902)
+        {
+            NCNN_LOGE("  *  CUDA Gemm load_param failed  unsupported weight format %d", quantize_term);
+            return -1;
+        }
+
         // CUDA accepts half-width activations for all supported weight formats.
         support_fp16_storage = true;
         support_bf16_storage = true;
@@ -43,12 +50,12 @@ namespace ncnn {
         quant.input_scale = weight_has_input_scale;
         quant.rotation = weight_rotation;
 
-        // All INT8 options default to true. W4A8 requires a separate opt-in
-        // at model load and keeps exactly the same bytes as the W4A16 model.
+        // Explicit W4A8 models use the same packed weights as W4A16.
+        // Keep the optional override for legacy four-bit models.
         if (quant.bits == 4)
         {
             const char* mode = getenv("NCNN_CUDA_GEMM_W4A8");
-            quant.w4a8 = mode && strcmp(mode, "1") == 0;
+            quant.w4a8 = weight_dynamic_int8 || (mode && strcmp(mode, "1") == 0);
         }
         return 0;
     }

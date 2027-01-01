@@ -40,15 +40,21 @@ namespace ncnn {
             NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid projection dimensions");
             return -1;
         }
+#if NCNN_WEIGHT_QUANT
         if (weight_block_quantize)
         {
-            if (get_weight_block_quantize_params(model.bits, model.block_size, model.has_input_scales) != 0)
+            if (weight_dynamic_int8)
             {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid block format %d", quantize_term);
+                NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  unsupported dynamic W4A8 format %d", quantize_term);
                 return -1;
             }
+            model.bits = weight_bits;
+            model.block_size = weight_block_size;
+            model.has_input_scales = weight_has_input_scale;
         }
-        else if (quantize_term)
+        else
+#endif // NCNN_WEIGHT_QUANT
+        if (quantize_term)
             model.bits = 8;
 
         support_cuda = true;

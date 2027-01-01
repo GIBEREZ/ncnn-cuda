@@ -43,6 +43,8 @@ namespace ncnn {
 
         if (num_output <= 0 || input_dim <= 0 || (long long)num_output * input_dim != size)
             return embed_error("load_param", "invalid embedding table dimensions");
+        if (quantize_term >= 400 && quantize_term != 900)
+            return embed_error("load_param", "unsupported packed weight format");
         if (quantize_term == 900)
         {
 #if NCNN_WEIGHT_QUANT

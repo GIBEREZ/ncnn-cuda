@@ -2122,6 +2122,12 @@ namespace ncnn {
                 return __half2float(__ushort_as_half(static_cast<const unsigned short*>(scales)[index]));
             return divisor(index);
         }
+
+        __device__ __forceinline__ float descale(int j, int g) const
+        {
+            const float s = scale(j, g);
+            return term < 900 ? __frcp_rn(s) : s;
+        }
     };
 
     // Raw little-endian signed codes. The final 6-bit value may occupy
@@ -2756,13 +2762,10 @@ namespace ncnn {
             }
             if (lane == 0)
             {
-                const float scale = B.scale(j, g);
+                const float d = B.descale(j, g);
                 #pragma unroll
                 for (int r = 0; r < Rows; r++)
-                {
-                    const float product = dots[r] * descales[(size_t)(i + r) * B.groups + g];
-                    sums[r] += B.term < 900 ? __fdiv_rn(product, scale) : product * scale;
-                }
+                    sums[r] += dots[r] * d * descales[(size_t)(i + r) * B.groups + g];
             }
         }
         if (lane == 0)
@@ -2844,7 +2847,7 @@ namespace ncnn {
             float scales[4];
             #pragma unroll
             for (int j = 0; j < 4; j++)
-                scales[j] = B.scale(col + j / 2 * 8 + t * 2 + j % 2, g);
+                scales[j] = B.descale(col + j / 2 * 8 + t * 2 + j % 2, g);
             #pragma unroll
             for (int i = 0; i < 4; i++)
             {
@@ -2853,8 +2856,7 @@ namespace ncnn {
                 for (int j = 0; j < 4; j++)
                 {
                     const int dot = dots[i / 2][j / 2][i % 2 * 2 + j % 2];
-                    const float product = dot * descale;
-                    sums[i][j] += Bits == 4 || B.term < 900 ? __fdiv_rn(product, scales[j]) : product * scales[j];
+                    sums[i][j] += dot * scales[j] * descale;
                 }
             }
         }
