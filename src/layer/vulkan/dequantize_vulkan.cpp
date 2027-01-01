@@ -109,14 +109,21 @@ int Dequantize_vulkan::destroy_pipeline(const Option& /*opt*/)
 
 int Dequantize_vulkan::upload_model(VkTransfer& cmd, const Option& opt)
 {
+    Option opt_fp32 = opt;
+    opt_fp32.use_fp16_packed = false;
+    opt_fp32.use_fp16_storage = false;
+    opt_fp32.use_fp16_arithmetic = false;
+    opt_fp32.use_bf16_packed = false;
+    opt_fp32.use_bf16_storage = false;
+
     if (scale_data_size > 1)
     {
-        cmd.record_upload(scale_data, scale_data_gpu, opt);
+        cmd.record_upload(scale_data, scale_data_gpu, opt_fp32);
     }
 
     if (bias_data_size > 1)
     {
-        cmd.record_upload(bias_data, bias_data_gpu, opt);
+        cmd.record_upload(bias_data, bias_data_gpu, opt_fp32);
     }
 
     return 0;

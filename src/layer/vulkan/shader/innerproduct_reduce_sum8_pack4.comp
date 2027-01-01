@@ -17,7 +17,7 @@ layout(constant_id = shape_constant_id_offset + 1) const int h = 0;
 
 layout(constant_id = shape_constant_id_offset + 2) const int outw = 0;
 
-layout(binding = 0) readonly buffer bottom_blob { sfpvec4 bottom_blob_data[]; };
+layout(binding = 0) readonly buffer bottom_blob { vec4 bottom_blob_data[]; };
 layout(binding = 1) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
 layout(binding = 2) readonly buffer bias_blob { sfpvec4 bias_data[]; };
 
@@ -53,7 +53,7 @@ void main()
 
     for (int i = 0; i < psc(w); i++)
     {
-        sum += buffer_ld4(bottom_blob_data, v_offset + i);
+        sum += afpvec4(bottom_blob_data[v_offset + i]);
     }
 
     sum = activation_afpvec4(sum, activation_type, activation_param_0, activation_param_1);

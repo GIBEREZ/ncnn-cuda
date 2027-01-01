@@ -164,7 +164,8 @@ int InnerProduct_vulkan::create_pipeline(const Option& opt)
 
     if (num_input / in_elempack >= 32)
     {
-        Mat out_sum8_shape((num_input / in_elempack + 7) / 8, num_output / out_elempack, (void*)0, out_elemsize, out_elempack);
+        const size_t sum8_elemsize = (size_t)out_elempack * 4u;
+        Mat out_sum8_shape((num_input / in_elempack + 7) / 8, num_output / out_elempack, (void*)0, sum8_elemsize, out_elempack);
 
         // sum8
         {
@@ -444,10 +445,12 @@ int InnerProduct_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkCo
 
     if (num_input / in_elempack >= 32)
     {
+        const size_t sum8_elemsize = (size_t)out_elempack * 4u;
+
         // sum8
         VkMat top_blob_sum8;
         {
-            top_blob_sum8.create((num_input / in_elempack + 7) / 8, num_output / out_elempack, out_elemsize, out_elempack, opt.blob_vkallocator);
+            top_blob_sum8.create((num_input / in_elempack + 7) / 8, num_output / out_elempack, sum8_elemsize, out_elempack, opt.blob_vkallocator);
             if (top_blob_sum8.empty())
                 return -100;
 

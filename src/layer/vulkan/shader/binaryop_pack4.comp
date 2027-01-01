@@ -51,6 +51,42 @@ layout(push_constant) uniform parameter
     int outcstep;
 } p;
 
+// Refine approximate Vulkan OpFDiv to correctly rounded float division via FMA residual.
+float binaryop_exact_div(float x, float y)
+{
+    float q = x / y;
+    return q + fma(-q, y, x) / y;
+}
+
+float binaryop_fmod1(float x, float y)
+{
+    float t = trunc(binaryop_exact_div(x, y));
+    float r = fma(-t, y, x);
+    float s = (x < 0.0) != (y < 0.0) ? -1.0 : 1.0;
+    if (r != 0.0 && (r < 0.0) != (x < 0.0))
+        t -= s;
+    else if (abs(r) >= abs(y))
+        t += s;
+    return fma(-t, y, x);
+}
+
+float binaryop_fdiv1(float x, float y)
+{
+    return floor(binaryop_exact_div(x, y));
+}
+
+float binaryop_rem1(float x, float y)
+{
+    float r = binaryop_fmod1(x, y);
+    if (r != 0.0 && (r < 0.0) != (y < 0.0))
+        r += y;
+    return r;
+}
+
+vec4 binaryop_fmod4(vec4 x, vec4 y) { return vec4(binaryop_fmod1(x.x, y.x), binaryop_fmod1(x.y, y.y), binaryop_fmod1(x.z, y.z), binaryop_fmod1(x.w, y.w)); }
+vec4 binaryop_fdiv4(vec4 x, vec4 y) { return vec4(binaryop_fdiv1(x.x, y.x), binaryop_fdiv1(x.y, y.y), binaryop_fdiv1(x.z, y.z), binaryop_fdiv1(x.w, y.w)); }
+vec4 binaryop_rem4(vec4 x, vec4 y) { return vec4(binaryop_rem1(x.x, y.x), binaryop_rem1(x.y, y.y), binaryop_rem1(x.z, y.z), binaryop_rem1(x.w, y.w)); }
+
 void main()
 {
     int gx = int(gl_GlobalInvocationID.x);
@@ -112,13 +148,13 @@ void main()
     if (op_type == 11) res = atan(v2, v1);
 #endif
 #endif
-    if (op_type == 12) res = v1 - trunc(v1 / v2) * v2;
-    if (op_type == 13) res = v2 - trunc(v2 / v1) * v1;
+    if (op_type == 12) res = afpvec4(binaryop_fmod4(vec4(v1), vec4(v2)));
+    if (op_type == 13) res = afpvec4(binaryop_fmod4(vec4(v2), vec4(v1)));
     if (op_type == 14) res = max(v1, v2) + log(afpvec4(1.0) + exp(min(v1, v2) - max(v1, v2)));
-    if (op_type == 15) res = floor(v1 / v2);
-    if (op_type == 16) res = floor(v2 / v1);
-    if (op_type == 17) res = mod(v1, v2);
-    if (op_type == 18) res = mod(v2, v1);
+    if (op_type == 15) res = afpvec4(binaryop_fdiv4(vec4(v1), vec4(v2)));
+    if (op_type == 16) res = afpvec4(binaryop_fdiv4(vec4(v2), vec4(v1)));
+    if (op_type == 17) res = afpvec4(binaryop_rem4(vec4(v1), vec4(v2)));
+    if (op_type == 18) res = afpvec4(binaryop_rem4(vec4(v2), vec4(v1)));
 
     buffer_st4(top_blob_data, gi, res);
 }

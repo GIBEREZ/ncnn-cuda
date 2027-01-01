@@ -15,8 +15,8 @@ layout(constant_id = shape_constant_id_offset + 2) const uint out_stride = 0;
 
 layout(binding = 0) readonly buffer bottom_blob { ivec4 bottom_blob_data[]; };
 layout(binding = 1) writeonly buffer top_blob { sfpvec4 top_blob_data[]; };
-layout(binding = 2) readonly buffer scale_blob { sfpvec4 scale_blob_data[]; };
-layout(binding = 3) readonly buffer bias_blob { sfpvec4 bias_blob_data[]; };
+layout(binding = 2) readonly buffer scale_blob { vec4 scale_blob_data[]; };
+layout(binding = 3) readonly buffer bias_blob { vec4 bias_blob_data[]; };
 
 layout(push_constant) uniform parameter
 {
@@ -35,26 +35,26 @@ void main()
     if (gy >= p.c || gx >= p.in_stride)
         return;
 
-    afpvec4 scale = afpvec4(p.scale_value);
+    vec4 scale = vec4(p.scale_value);
     if (scale_data_size != 1)
     {
-        scale = buffer_ld4(scale_blob_data, gy);
+        scale = scale_blob_data[gy];
     }
 
-    afpvec4 bias = afpvec4(0.f);
+    vec4 bias = vec4(0.f);
     if (bias_data_size == 1)
     {
-        bias = afpvec4(p.bias_value);
+        bias = vec4(p.bias_value);
     }
     else if (bias_data_size != 0)
     {
-        bias = buffer_ld4(bias_blob_data, gy);
+        bias = bias_blob_data[gy];
     }
 
     const uint in_base = gy * p.in_stride + gx;
     const uint out_base = gy * p.out_stride + gx;
 
-    afpvec4 v_fp0 = afpvec4(bottom_blob_data[in_base]) * scale + bias;
-    buffer_st4(top_blob_data, out_base, v_fp0);
+    const vec4 v = vec4(bottom_blob_data[in_base]) * scale + bias;
+    buffer_st4(top_blob_data, out_base, afpvec4(v));
 
 }

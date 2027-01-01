@@ -315,11 +315,12 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
         }
     }
 
-    if (use_cooperative_matrix)
+    // cross fallback keeps qk_cross in fp32, which the cm cross shaders do not support
+    // (use_cooperative_matrix remains enabled for flash attention)
     {
         // qk cross
         {
-            std::vector<vk_specialization_type> specializations(13 + 9);
+            std::vector<vk_specialization_type> specializations(15);
             specializations[0].i = attn_mask;
             specializations[1].f = 0.f; // scale
             specializations[2].i = 0;   // M
@@ -333,88 +334,8 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
             specializations[10].i = 0;  // B_cstep
             specializations[11].i = 0;  // out_cstep
             specializations[12].i = 0;  // mask_cstep
-
-            specializations[13 + 0].u32 = coopmat_M;
-            specializations[13 + 1].u32 = coopmat_N;
-            specializations[13 + 2].u32 = coopmat_K;
-            specializations[13 + 3].u32 = coopmat_subgroup_size;
-            specializations[13 + 4].u32 = UNROLL_SG_M;
-            specializations[13 + 5].u32 = UNROLL_SG_N;
-            specializations[13 + 6].u32 = UNROLL_SG_K;
-            specializations[13 + 7].u32 = UNROLL_WG_M;
-            specializations[13 + 8].u32 = UNROLL_WG_N;
-
-            pipeline_sdpa_qk_cross = new Pipeline(vkdev);
-            pipeline_sdpa_qk_cross->set_subgroup_size(coopmat_subgroup_size);
-            pipeline_sdpa_qk_cross->set_local_size_xyz(coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N, 1, 1);
-            if (use_qcom_cooperative_matrix)
-            {
-                specializations.resize(23);
-                specializations[22].u32 = opt_cm.use_fp16_arithmetic ? coopmat_N / 2 : coopmat_N;
-                pipeline_sdpa_qk_cross->create(LayerShaderType::sdpa_cross_cm_qcom, opt_cm, specializations);
-            }
-            else
-                pipeline_sdpa_qk_cross->create(LayerShaderType::sdpa_cross_cm, opt_cm, specializations);
-        }
-
-        // qkv cross
-        {
-            std::vector<vk_specialization_type> specializations(13 + 9);
-            specializations[0].i = 0;   // attn_mask;
-            specializations[1].f = 1.f; // scale
-            specializations[2].i = 0;   // M
-            specializations[3].i = 0;   // N
-            specializations[4].i = 0;   // K
-            specializations[5].i = 0;   // B
-            specializations[6].i = 0;   // transB
-            specializations[7].i = 0;   // attn_mask.dims
-            specializations[8].i = 0;   // num_heads_per_group
-            specializations[9].i = 0;   // A_cstep
-            specializations[10].i = 0;  // B_cstep
-            specializations[11].i = 0;  // out_cstep
-            specializations[12].i = 0;  // mask_cstep
-
-            specializations[13 + 0].u32 = coopmat_M;
-            specializations[13 + 1].u32 = coopmat_N;
-            specializations[13 + 2].u32 = coopmat_K;
-            specializations[13 + 3].u32 = coopmat_subgroup_size;
-            specializations[13 + 4].u32 = UNROLL_SG_M;
-            specializations[13 + 5].u32 = UNROLL_SG_N;
-            specializations[13 + 6].u32 = UNROLL_SG_K;
-            specializations[13 + 7].u32 = UNROLL_WG_M;
-            specializations[13 + 8].u32 = UNROLL_WG_N;
-
-            pipeline_sdpa_qkv_cross = new Pipeline(vkdev);
-            pipeline_sdpa_qkv_cross->set_subgroup_size(coopmat_subgroup_size);
-            pipeline_sdpa_qkv_cross->set_local_size_xyz(coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N, 1, 1);
-            if (use_qcom_cooperative_matrix)
-            {
-                specializations.resize(23);
-                specializations[22].u32 = opt_cm.use_fp16_arithmetic ? coopmat_N / 2 : coopmat_N;
-                pipeline_sdpa_qkv_cross->create(LayerShaderType::sdpa_cross_cm_qcom, opt_cm, specializations);
-            }
-            else
-                pipeline_sdpa_qkv_cross->create(LayerShaderType::sdpa_cross_cm, opt_cm, specializations);
-        }
-    }
-    else
-    {
-        // qk cross
-        {
-            std::vector<vk_specialization_type> specializations(13);
-            specializations[0].i = attn_mask;
-            specializations[1].f = 0.f; // scale
-            specializations[2].i = 0;   // M
-            specializations[3].i = 0;   // N
-            specializations[4].i = 0;   // K
-            specializations[5].i = 0;   // B
-            specializations[6].i = 1;   // transB
-            specializations[7].i = 0;   // attn_mask.dims
-            specializations[8].i = 0;   // num_heads_per_group
-            specializations[9].i = 0;   // A_cstep
-            specializations[10].i = 0;  // B_cstep
-            specializations[11].i = 0;  // out_cstep
-            specializations[12].i = 0;  // mask_cstep
+            specializations[13].i = 0;  // a_fp32
+            specializations[14].i = 1;  // out_fp32
 
             pipeline_sdpa_qk_cross = new Pipeline(vkdev);
             pipeline_sdpa_qk_cross->set_local_size_xyz(8, 8, 1);
@@ -423,7 +344,7 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
 
         // qkv cross
         {
-            std::vector<vk_specialization_type> specializations(13);
+            std::vector<vk_specialization_type> specializations(15);
             specializations[0].i = 0;   // attn_mask;
             specializations[1].f = 1.f; // scale
             specializations[2].i = 0;   // M
@@ -437,6 +358,8 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
             specializations[10].i = 0;  // B_cstep
             specializations[11].i = 0;  // out_cstep
             specializations[12].i = 0;  // mask_cstep
+            specializations[13].i = 1;  // a_fp32
+            specializations[14].i = 0;  // out_fp32
 
             pipeline_sdpa_qkv_cross = new Pipeline(vkdev);
             pipeline_sdpa_qkv_cross->set_local_size_xyz(8, 8, 1);
@@ -445,6 +368,13 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
     }
 
     {
+        Option opt_fp32 = opt;
+        opt_fp32.use_fp16_storage = false;
+        opt_fp32.use_fp16_packed = false;
+        opt_fp32.use_fp16_arithmetic = false;
+        opt_fp32.use_bf16_storage = false;
+        opt_fp32.use_bf16_packed = false;
+
         qk_softmax = ncnn::create_layer_vulkan(ncnn::LayerType::Softmax);
         qk_softmax->vkdev = vkdev;
         ncnn::ParamDict pd;
@@ -452,7 +382,7 @@ int SDPA_vulkan::create_pipeline(const Option& opt)
         pd.set(1, 1);
         qk_softmax->load_param(pd);
         qk_softmax->load_model(ModelBinFromMatArray(0));
-        qk_softmax->create_pipeline(opt);
+        qk_softmax->create_pipeline(opt_fp32);
     }
 
     if (kv_cache)
@@ -547,7 +477,14 @@ int SDPA_vulkan::destroy_pipeline(const Option& opt)
 
     if (qk_softmax)
     {
-        qk_softmax->destroy_pipeline(opt);
+        Option opt_fp32 = opt;
+        opt_fp32.use_fp16_storage = false;
+        opt_fp32.use_fp16_packed = false;
+        opt_fp32.use_fp16_arithmetic = false;
+        opt_fp32.use_bf16_storage = false;
+        opt_fp32.use_bf16_packed = false;
+
+        qk_softmax->destroy_pipeline(opt_fp32);
         delete qk_softmax;
         qk_softmax = 0;
     }
@@ -915,7 +852,14 @@ int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkM
         return 0;
     }
 
-    VkMat qk_cross(dst_seqlen, src_seqlen, num_heads, elemsize, opt.workspace_vkallocator);
+    Option opt_fp32 = opt;
+    opt_fp32.use_fp16_storage = false;
+    opt_fp32.use_fp16_packed = false;
+    opt_fp32.use_fp16_arithmetic = false;
+    opt_fp32.use_bf16_storage = false;
+    opt_fp32.use_bf16_packed = false;
+
+    VkMat qk_cross(dst_seqlen, src_seqlen, num_heads, (size_t)4u, 1, opt.workspace_vkallocator);
     if (qk_cross.empty())
         return -100;
 
@@ -926,11 +870,13 @@ int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkM
         int K = embed_dim;
         int B = num_heads;
 
-        std::vector<VkMat> bindings(4);
+        std::vector<VkMat> bindings(6);
         bindings[0] = query;
         bindings[1] = key;
-        bindings[2] = qk_cross;
+        bindings[2] = VkMat();
         bindings[3] = attn_mask_blob;
+        bindings[4] = VkMat();
+        bindings[5] = qk_cross;
 
         std::vector<vk_constant_type> constants(11);
         constants[0].f = _scale;
@@ -945,30 +891,15 @@ int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkM
         constants[9].i = qk_cross.cstep;
         constants[10].i = attn_mask_blob.cstep;
 
-        if (use_cooperative_matrix)
-        {
-            const int blocks_x = (M + coopmat_M * UNROLL_SG_M * UNROLL_WG_M - 1) / (coopmat_M * UNROLL_SG_M * UNROLL_WG_M);
-            const int blocks_y = (N + coopmat_N * UNROLL_SG_N * UNROLL_WG_N - 1) / (coopmat_N * UNROLL_SG_N * UNROLL_WG_N);
+        VkMat dispatcher;
+        dispatcher.w = (N + 3) / 4;
+        dispatcher.h = (M + 3) / 4;
+        dispatcher.c = B;
 
-            VkMat dispatcher;
-            dispatcher.w = (blocks_x * blocks_y) * (coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N);
-            dispatcher.h = 1;
-            dispatcher.c = B;
-
-            cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher);
-        }
-        else
-        {
-            VkMat dispatcher;
-            dispatcher.w = (N + 3) / 4;
-            dispatcher.h = (M + 3) / 4;
-            dispatcher.c = B;
-
-            cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher);
-        }
+        cmd.record_pipeline(pipeline_sdpa_qk_cross, bindings, constants, dispatcher);
     }
 
-    qk_softmax->forward_inplace(qk_cross, cmd, opt);
+    qk_softmax->forward_inplace(qk_cross, cmd, opt_fp32);
 
     VkMat& top_blob = top_blobs[0];
     top_blob.create(out_embed_dim, src_seqlen, num_heads, elemsize, opt.blob_vkallocator);
@@ -982,11 +913,13 @@ int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkM
         int K = dst_seqlen;
         int B = num_heads;
 
-        std::vector<VkMat> bindings(4);
-        bindings[0] = qk_cross;
+        std::vector<VkMat> bindings(6);
+        bindings[0] = VkMat();
         bindings[1] = value;
         bindings[2] = top_blob;
         bindings[3] = VkMat();
+        bindings[4] = qk_cross;
+        bindings[5] = VkMat();
 
         std::vector<vk_constant_type> constants(11);
         constants[0].f = 1.f; // scale
@@ -1001,27 +934,12 @@ int SDPA_vulkan::forward(const std::vector<VkMat>& bottom_blobs, std::vector<VkM
         constants[9].i = top_blob.cstep;
         constants[10].i = 0; // mask_cstep
 
-        if (use_cooperative_matrix)
-        {
-            const int blocks_x = (M + coopmat_M * UNROLL_SG_M * UNROLL_WG_M - 1) / (coopmat_M * UNROLL_SG_M * UNROLL_WG_M);
-            const int blocks_y = (N + coopmat_N * UNROLL_SG_N * UNROLL_WG_N - 1) / (coopmat_N * UNROLL_SG_N * UNROLL_WG_N);
+        VkMat dispatcher;
+        dispatcher.w = (N + 3) / 4;
+        dispatcher.h = (M + 3) / 4;
+        dispatcher.c = B;
 
-            VkMat dispatcher;
-            dispatcher.w = (blocks_x * blocks_y) * (coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N);
-            dispatcher.h = 1;
-            dispatcher.c = B;
-
-            cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher);
-        }
-        else
-        {
-            VkMat dispatcher;
-            dispatcher.w = (N + 3) / 4;
-            dispatcher.h = (M + 3) / 4;
-            dispatcher.c = B;
-
-            cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher);
-        }
+        cmd.record_pipeline(pipeline_sdpa_qkv_cross, bindings, constants, dispatcher);
     }
 
     return 0;
