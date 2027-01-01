@@ -42,11 +42,23 @@ namespace ncnn {
         }
         if (weight_block_quantize)
         {
-            if (get_weight_block_quantize_params(model.bits, model.block_size, model.has_input_scales) != 0)
+#if NCNN_WEIGHT_QUANT
+            if (weight_dynamic_int8)
             {
-                NCNN_LOGE("  *  CUDA MultiHeadAttention load_param failed  invalid block format %d", quantize_term);
-                return -1;
+                // Dynamic W4A8 activation quantization is not implemented on CUDA.
+                NCNN_LOGE("  *  CUDA MultiHeadAttention load_param  quantize_term=%d falls back to CPU", quantize_term);
+                support_cuda = false;
+                support_fp16_storage = false;
+                support_bf16_storage = false;
+                support_int8_storage = false;
+                return 0;
             }
+            model.bits = weight_bits;
+            model.block_size = weight_block_size;
+            model.has_input_scales = weight_has_input_scale;
+#else
+            return -1;
+#endif
         }
         else if (quantize_term)
             model.bits = 8;
@@ -68,7 +80,7 @@ namespace ncnn {
     int MultiHeadAttention_cuda::load_model(const ModelBin& mb)
     {
         if (!support_cuda)
-            return -1;
+            return MultiHeadAttention::load_model(mb);
         for (int i = 0; i < 4; i++)
         {
             model.weights[i].release();
@@ -114,6 +126,8 @@ namespace ncnn {
 
     int MultiHeadAttention_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
+        if (!support_cuda)
+            return 0;
         Option upload_opt = opt;
         upload_opt.use_fp16_storage = false;
         upload_opt.use_bf16_storage = false;

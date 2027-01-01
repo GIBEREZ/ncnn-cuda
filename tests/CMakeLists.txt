@@ -83,7 +83,7 @@ if(TARGET ncnnllm2int AND NOT CMAKE_CROSSCOMPILING AND WITH_LAYER_gemm AND WITH_
         add_test(NAME test_quantize_tools
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_quantize_tools.py"
             $<TARGET_FILE:ncnnllm2int> $<TARGET_FILE:ncnndit2int> $<TARGET_FILE:ncnndit2table>
-            $<TARGET_FILE:ncnngguf2ncnn> $<TARGET_FILE:ncnncomfy2int8> $<TARGET_FILE:ncnnoptimize>
+            $<TARGET_FILE:gguf2ncnn> $<TARGET_FILE:ncnncomfy2int8> $<TARGET_FILE:ncnnoptimize>
             $<BOOL:${WITH_LAYER_rmsnorm}>)
     endif()
 endif()
@@ -91,6 +91,10 @@ endif()
 if(NCNN_VULKAN)
     ncnn_add_test(gpu)
     ncnn_add_test(command)
+    ncnn_add_test(command_reorder)
+    if(NCNN_STRING AND WITH_LAYER_input AND WITH_LAYER_split AND WITH_LAYER_convolution AND WITH_LAYER_relu AND WITH_LAYER_eltwise AND WITH_LAYER_innerproduct AND WITH_LAYER_slice AND WITH_LAYER_concat AND WITH_LAYER_swish AND WITH_LAYER_multiheadattention)
+        ncnn_add_test(command_reorder_vulkan)
+    endif()
     ncnn_add_test(pipeline_cache)
 
     if(NCNN_STRING AND WITH_LAYER_gemm AND WITH_LAYER_memorydata AND WITH_LAYER_binaryop)

@@ -38,6 +38,14 @@ namespace ncnn {
         return min(q, s.c - 1) * s.cstep + (min(z, s.d - 1) * s.h + min(y, s.h - 1)) * s.w + min(x, s.w - 1);
     }
 
+    static __device__ __forceinline__ float binaryop_floor_mod(float a, float b)
+    {
+        float r = fmodf(a, b);
+        if (r != 0.f && (r < 0.f) != (b < 0.f))
+            r += b;
+        return r;
+    }
+
     static __device__ __forceinline__ float binaryop_math(float x, float y, int op_type)
     {
         switch (op_type)
@@ -64,8 +72,8 @@ namespace ncnn {
         }
         case BinaryOp::Operation_FLOOR_DIVIDE: return floorf(x / y);
         case BinaryOp::Operation_RFLOOR_DIVIDE: return floorf(y / x);
-        case BinaryOp::Operation_REMAINDER: return remainderf(x, y);
-        case BinaryOp::Operation_RREMAINDER: return remainderf(y, x);
+        case BinaryOp::Operation_REMAINDER: return binaryop_floor_mod(x, y);
+        case BinaryOp::Operation_RREMAINDER: return binaryop_floor_mod(y, x);
         default: return __int_as_float(0x7fc00000);
         }
     }

@@ -5,6 +5,10 @@
 
 #include "cpu.h"
 
+#if NCNN_VULKAN
+#include "command_reorder.h"
+#endif // NCNN_VULKAN
+
 namespace ncnn {
 
 Option::Option()
@@ -12,7 +16,7 @@ Option::Option()
     lightmode = true;
     use_reserved_m0 = false;
     use_subgroup_ops = true;
-    use_reserved_0 = false;
+    use_vulkan_fused_ops = false;
 
     num_threads = get_physical_big_cpu_count();
     blob_allocator = 0;
@@ -69,8 +73,8 @@ Option::Option()
     use_weights_in_host_memory = false;
 
     flush_denormals = 3;
-    use_reserved_2f = false;
-    use_reserved_3f = false;
+    use_vulkan_tiled_decode = false;
+    use_vulkan_dynamic_packing = false;
     use_mapped_model_loading = false;
 
     use_local_pool_allocator = true;
@@ -89,7 +93,11 @@ Option::Option()
 
     use_int16_packed = true;
     use_int16_storage = true;
-    use_reserved_11 = false;
+#if NCNN_VULKAN
+    use_vulkan_command_reorder = (is_command_reorder_default_enabled_by_env() || is_command_reorder_passthrough_by_env()) && !is_command_reorder_disabled_by_env();
+#else
+    use_vulkan_command_reorder = false;
+#endif // NCNN_VULKAN
 }
 
 } // namespace ncnn

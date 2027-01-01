@@ -35,7 +35,9 @@ public:
     // enable subgroup in shader
     bool use_subgroup_ops;
 
-    bool use_reserved_0;
+    // enable fused/direct vulkan operator variants
+    // disabled by default for upstream compatibility
+    bool use_vulkan_fused_ops;
 
     // thread count
     // default value is the one returned by get_cpu_count()
@@ -154,8 +156,12 @@ public:
     // 3 = DAZ ON,  FTZ ON
     unsigned char flush_denormals;
 
-    bool use_reserved_2f;
-    bool use_reserved_3f;
+    // enable tiled/split-kv vulkan attention, norm, softmax, and reduction variants
+    // disabled by default for upstream compatibility
+    bool use_vulkan_tiled_decode;
+    // enable dynamic-shape/packing vulkan operator variants and expanded any-packing
+    // disabled by default for upstream compatibility
+    bool use_vulkan_dynamic_packing;
     bool use_mapped_model_loading;
 
     bool use_local_pool_allocator;
@@ -182,7 +188,8 @@ public:
     // enable int16 layout options for vulkan int8 shader intermediate data
     bool use_int16_packed;
     bool use_int16_storage;
-    bool use_reserved_11;
+    // enable vulkan command reorder
+    bool use_vulkan_command_reorder;
 };
 
 } // namespace ncnn
