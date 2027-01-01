@@ -1585,7 +1585,7 @@ int Gemm_vulkan::forward(const VkMat& bottom_blob, VkMat& top_blob, VkCompute& c
 }
 
 #if NCNN_WEIGHT_QUANT
-static Option get_option_wq(const Option& opt, int output_elemtype)
+static Option get_option_wq(const Option& opt, int output_elemtype, bool fp32_storage = false)
 {
     Option opt_wq = opt;
     opt_wq.use_fp16_packed = false;
@@ -1593,17 +1593,19 @@ static Option get_option_wq(const Option& opt, int output_elemtype)
     opt_wq.use_fp16_arithmetic = false;
     if (opt.use_bf16_packed || opt.use_bf16_storage)
         opt_wq.use_fp16_storage = false;
-    if (output_elemtype == 1)
+    if (output_elemtype == 1 || fp32_storage)
     {
         opt_wq.use_fp16_storage = false;
+        opt_wq.use_fp16_packed = false;
         opt_wq.use_bf16_storage = false;
+        opt_wq.use_bf16_packed = false;
     }
     return opt_wq;
 }
 
 int Gemm_vulkan::create_pipeline_wq(const Option& opt)
 {
-    const Option opt_wq = get_option_wq(opt, output_elemtype);
+    Option opt_wq = get_option_wq(opt, output_elemtype);
     const bool fuse_convrot_quantize = opt_wq.use_shader_local_memory && weight_rotation != 0
                                        && ((size_t)constantK + 64) * sizeof(float) <= vkdev->info.max_shared_memory_size();
     if (use_wq_int8(opt) && !is_k_quant())
@@ -1612,6 +1614,9 @@ int Gemm_vulkan::create_pipeline_wq(const Option& opt)
         if (ret != 0)
             return ret;
     }
+
+    // non-int8 rotated A stays in fp32 from rotation through gemm_wq
+    opt_wq = get_option_wq(opt, output_elemtype, weight_rotation && !pipeline_gemm_wq_int8);
 
     if (weight_rotation && (!pipeline_gemm_wq_int8 || !fuse_convrot_quantize))
     {
@@ -1817,7 +1822,7 @@ int Gemm_vulkan::upload_model_wq(VkTransfer& cmd, const Option& opt)
     B_data_packed_gpu.resize(n);
     B_data_descales_gpu.resize(n);
 
-    const Option opt_wq = get_option_wq(opt, output_elemtype);
+    const Option opt_wq = get_option_wq(opt, output_elemtype, weight_rotation && !pipeline_gemm_wq_int8);
     const Option opt_fp32 = get_option_wq(opt, 1);
     for (int i = 0; i < n; i++)
     {
@@ -2017,7 +2022,7 @@ int Gemm_vulkan::forward_wq(const std::vector<VkMat>& bottom_blobs, std::vector<
     const int N = constantN;
     const int K = constantK;
 
-    const Option opt_wq = get_option_wq(opt, output_elemtype);
+    const Option opt_wq = get_option_wq(opt, output_elemtype, weight_rotation && pipeline_gemm_wq_int8 == 0);
     const int cast_type = opt_wq.use_bf16_storage ? 5 : opt_wq.use_fp16_storage ? 2 : 1;
     const size_t elemsize = cast_type == 1 ? 4u : 2u;
 
@@ -2817,7 +2822,7 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
         if (output_elempack)
             out_elempack = output_elempack;
 
-        std::vector<vk_specialization_type> specializations(9 + 9);
+        std::vector<vk_specialization_type> specializations(9 + 10);
         specializations[0].f = alpha;
         specializations[1].f = beta;
         specializations[2].i = constantC;
@@ -2838,6 +2843,8 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
         specializations[9 + 7].u32 = UNROLL_WG_M;
         specializations[9 + 8].u32 = UNROLL_WG_N;
 
+        specializations[18].i = output_elemtype;
+
         // specialize dynamic output packing to avoid adreno store layout branches
         const bool use_output_pack_variants = vkdev->info.vendor_id() == 0x5143 && output_transpose == 0 && out_elempack == 0;
         if (use_output_pack_variants)
@@ -2848,8 +2855,9 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
         pipeline_gemm->set_local_size_xyz(coopmat_subgroup_size * UNROLL_WG_M * UNROLL_WG_N, 1, 1);
         if (use_qcom_cooperative_matrix)
         {
-            specializations.resize(19);
             specializations[18].u32 = constantB;
+            specializations.resize(20);
+            specializations[19].i = output_elemtype;
             pipeline_gemm->create(LayerShaderType::gemm_int8_cm_qcom, opt_int8, specializations);
         }
         else
@@ -2870,12 +2878,13 @@ int Gemm_vulkan::create_pipeline_int8(const Option& opt)
     }
     else
     {
-        std::vector<vk_specialization_type> specializations(5);
+        std::vector<vk_specialization_type> specializations(6);
         specializations[0].f = alpha;
         specializations[1].f = beta;
         specializations[2].i = constantC;
         specializations[3].i = constant_broadcast_type_C;
         specializations[4].i = output_transpose;
+        specializations[5].i = output_elemtype;
 
         pipeline_gemm = new Pipeline(vkdev);
         pipeline_gemm->set_local_size_xyz(8, 8, 1);
@@ -3072,7 +3081,7 @@ int Gemm_vulkan::forward_int8(const std::vector<VkMat>& bottom_blobs, std::vecto
     {
         elemsize = 4u;
     }
-    size_t out_elemsize = elemsize * out_elempack;
+    size_t out_elemsize = output_elemtype == 1 ? (size_t)out_elempack * 4u : elemsize * out_elempack;
 
     VkMat A_int8 = A;
     VkMat A_int8_descales = A_data_int8_descales_gpu;
@@ -3278,7 +3287,7 @@ int Gemm_vulkan::forward_int8(const std::vector<VkMat>& bottom_blobs, std::vecto
 
     if (use_cooperative_matrix)
     {
-        std::vector<VkMat> bindings(7);
+        std::vector<VkMat> bindings(9);
         bindings[0] = top_blob;
         bindings[1] = A_int8;
         bindings[2] = B_int8;
@@ -3286,6 +3295,8 @@ int Gemm_vulkan::forward_int8(const std::vector<VkMat>& bottom_blobs, std::vecto
         bindings[4] = top_blob;
         bindings[5] = A_int8_descales;
         bindings[6] = B_int8_descale;
+        bindings[7] = top_blob;
+        bindings[8] = top_blob;
 
         std::vector<vk_constant_type> constants(6);
         constants[0].u32 = M;
@@ -3308,7 +3319,7 @@ int Gemm_vulkan::forward_int8(const std::vector<VkMat>& bottom_blobs, std::vecto
     }
     else
     {
-        std::vector<VkMat> bindings(7);
+        std::vector<VkMat> bindings(9);
         bindings[0] = top_blob;
         bindings[1] = A_int8;
         bindings[2] = B_int8;
@@ -3316,6 +3327,8 @@ int Gemm_vulkan::forward_int8(const std::vector<VkMat>& bottom_blobs, std::vecto
         bindings[4] = top_blob;
         bindings[5] = A_int8_descales;
         bindings[6] = B_int8_descale;
+        bindings[7] = top_blob;
+        bindings[8] = top_blob;
 
         std::vector<vk_constant_type> constants(6);
         constants[0].i = M;

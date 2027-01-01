@@ -18,11 +18,15 @@ layout(constant_id = 9) const int A_cstep = 0;
 layout(constant_id = 10) const int B_cstep = 0;
 layout(constant_id = 11) const int out_cstep = 0;
 layout(constant_id = 12) const int mask_cstep = 0;
+layout(constant_id = 13) const int a_fp32 = 0;
+layout(constant_id = 14) const int out_fp32 = 0;
 
 layout(binding = 0) readonly buffer A_blob { sfpvec4 A_blob_data[]; };
 layout(binding = 1) readonly buffer B_blob { sfpvec4 B_blob_data[]; };
 layout(binding = 2) writeonly buffer top_blob { sfp top_blob_data[]; };
 layout(binding = 3) readonly buffer mask_blob { sfp mask_blob_data[]; };
+layout(binding = 4) readonly buffer A_fp32_blob { float A_fp32_blob_data[]; };
+layout(binding = 5) writeonly buffer top_fp32_blob { float top_fp32_blob_data[]; };
 
 layout(push_constant) uniform parameter
 {
@@ -79,10 +83,20 @@ void main()
             const uvec4 ai4m4 = ai4 % 4;
 
             afpvec4 a;
-            a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
-            a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
-            a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
-            a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
+            if (a_fp32 == 1)
+            {
+                a.r = afp(A_fp32_blob_data[ai4.r]);
+                a.g = afp(A_fp32_blob_data[ai4.g]);
+                a.b = afp(A_fp32_blob_data[ai4.b]);
+                a.a = afp(A_fp32_blob_data[ai4.a]);
+            }
+            else
+            {
+                a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
+                a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
+                a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
+                a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
+            }
 
             tmp_a[ly][lx] = afp2lfpvec4(a);
         }
@@ -157,10 +171,20 @@ void main()
             const uvec4 ai4m4 = ai4 % 4;
 
             afpvec4 a;
-            a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
-            a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
-            a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
-            a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
+            if (a_fp32 == 1)
+            {
+                a.r = afp(A_fp32_blob_data[ai4.r]);
+                a.g = afp(A_fp32_blob_data[ai4.g]);
+                a.b = afp(A_fp32_blob_data[ai4.b]);
+                a.a = afp(A_fp32_blob_data[ai4.a]);
+            }
+            else
+            {
+                a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
+                a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
+                a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
+                a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
+            }
 
             tmp_a[ly][lx] = afp2lfpvec4(a);
         }
@@ -225,19 +249,29 @@ void main()
 #else
     for (int k = 0; k < psc(K); k++)
     {
-        afpvec4 a;
-        {
-            const uvec4 gy4 = gy * 4 + uvec4(0, 1, 2, 3);
-            const uvec4 ai4 = gz * psc(A_cstep) + gy4 * psc(K) + k;
+            afpvec4 a;
+            {
+                const uvec4 gy4 = gy * 4 + uvec4(0, 1, 2, 3);
+                const uvec4 ai4 = gz * psc(A_cstep) + gy4 * psc(K) + k;
 
-            const uvec4 ai4d4 = ai4 / 4;
-            const uvec4 ai4m4 = ai4 % 4;
+                const uvec4 ai4d4 = ai4 / 4;
+                const uvec4 ai4m4 = ai4 % 4;
 
-            a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
-            a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
-            a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
-            a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
-        }
+                if (a_fp32 == 1)
+                {
+                    a.r = afp(A_fp32_blob_data[ai4.r]);
+                    a.g = afp(A_fp32_blob_data[ai4.g]);
+                    a.b = afp(A_fp32_blob_data[ai4.b]);
+                    a.a = afp(A_fp32_blob_data[ai4.a]);
+                }
+                else
+                {
+                    a.r = buffer_ld4(A_blob_data, ai4d4.r)[ai4m4.r];
+                    a.g = buffer_ld4(A_blob_data, ai4d4.g)[ai4m4.g];
+                    a.b = buffer_ld4(A_blob_data, ai4d4.b)[ai4m4.b];
+                    a.a = buffer_ld4(A_blob_data, ai4d4.a)[ai4m4.a];
+                }
+            }
 
         afpvec4 b;
         if (transB == 0)
@@ -348,30 +382,61 @@ void main()
         const uvec4 gy4 = gy * 4 + uvec4(0, 1, 2, 3);
         const uvec4 gi4 = gz * psc(out_cstep) + gy4 * psc(N) + gx * 4;
 
-        buffer_st1(top_blob_data, gi4.r, sum0.r);
-        if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.r + 1, sum0.g);
-        if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.r + 2, sum0.b);
-        if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.r + 3, sum0.a);
-        if (gy4.g < psc(M))
+        if (out_fp32 == 1)
         {
-            buffer_st1(top_blob_data, gi4.g, sum1.r);
-            if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.g + 1, sum1.g);
-            if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.g + 2, sum1.b);
-            if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.g + 3, sum1.a);
+            top_fp32_blob_data[gi4.r] = float(sum0.r);
+            if (gx * 4 + 1 < psc(N)) top_fp32_blob_data[gi4.r + 1] = float(sum0.g);
+            if (gx * 4 + 2 < psc(N)) top_fp32_blob_data[gi4.r + 2] = float(sum0.b);
+            if (gx * 4 + 3 < psc(N)) top_fp32_blob_data[gi4.r + 3] = float(sum0.a);
+            if (gy4.g < psc(M))
+            {
+                top_fp32_blob_data[gi4.g] = float(sum1.r);
+                if (gx * 4 + 1 < psc(N)) top_fp32_blob_data[gi4.g + 1] = float(sum1.g);
+                if (gx * 4 + 2 < psc(N)) top_fp32_blob_data[gi4.g + 2] = float(sum1.b);
+                if (gx * 4 + 3 < psc(N)) top_fp32_blob_data[gi4.g + 3] = float(sum1.a);
+            }
+            if (gy4.b < psc(M))
+            {
+                top_fp32_blob_data[gi4.b] = float(sum2.r);
+                if (gx * 4 + 1 < psc(N)) top_fp32_blob_data[gi4.b + 1] = float(sum2.g);
+                if (gx * 4 + 2 < psc(N)) top_fp32_blob_data[gi4.b + 2] = float(sum2.b);
+                if (gx * 4 + 3 < psc(N)) top_fp32_blob_data[gi4.b + 3] = float(sum2.a);
+            }
+            if (gy4.a < psc(M))
+            {
+                top_fp32_blob_data[gi4.a] = float(sum3.r);
+                if (gx * 4 + 1 < psc(N)) top_fp32_blob_data[gi4.a + 1] = float(sum3.g);
+                if (gx * 4 + 2 < psc(N)) top_fp32_blob_data[gi4.a + 2] = float(sum3.b);
+                if (gx * 4 + 3 < psc(N)) top_fp32_blob_data[gi4.a + 3] = float(sum3.a);
+            }
         }
-        if (gy4.b < psc(M))
+        else
         {
-            buffer_st1(top_blob_data, gi4.b, sum2.r);
-            if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.b + 1, sum2.g);
-            if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.b + 2, sum2.b);
-            if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.b + 3, sum2.a);
-        }
-        if (gy4.a < psc(M))
-        {
-            buffer_st1(top_blob_data, gi4.a, sum3.r);
-            if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.a + 1, sum3.g);
-            if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.a + 2, sum3.b);
-            if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.a + 3, sum3.a);
+            buffer_st1(top_blob_data, gi4.r, sum0.r);
+            if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.r + 1, sum0.g);
+            if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.r + 2, sum0.b);
+            if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.r + 3, sum0.a);
+            if (gy4.g < psc(M))
+            {
+                buffer_st1(top_blob_data, gi4.g, sum1.r);
+                if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.g + 1, sum1.g);
+                if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.g + 2, sum1.b);
+                if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.g + 3, sum1.a);
+            }
+            if (gy4.b < psc(M))
+            {
+                buffer_st1(top_blob_data, gi4.b, sum2.r);
+                if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.b + 1, sum2.g);
+                if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.b + 2, sum2.b);
+                if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.b + 3, sum2.a);
+            }
+            if (gy4.a < psc(M))
+            {
+                buffer_st1(top_blob_data, gi4.a, sum3.r);
+                if (gx * 4 + 1 < psc(N)) buffer_st1(top_blob_data, gi4.a + 1, sum3.g);
+                if (gx * 4 + 2 < psc(N)) buffer_st1(top_blob_data, gi4.a + 2, sum3.b);
+                if (gx * 4 + 3 < psc(N)) buffer_st1(top_blob_data, gi4.a + 3, sum3.a);
+            }
         }
     }
 }

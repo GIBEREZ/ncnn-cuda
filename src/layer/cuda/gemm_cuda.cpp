@@ -34,12 +34,22 @@ namespace ncnn {
             return -1;
         }
 
-        // New GGUF and ConvRot layouts require different scale and weight readers.
+        // GGUF Q4_0/Q4_K/Q6_K and ConvRot codebook layouts require different
+        // scale and weight readers that CUDA does not implement. Run them on
+        // the base CPU path without reading them as packed divisor scales.
         if (quantize_term > 902)
         {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed  unsupported weight format %d", quantize_term);
-            return -1;
+            NCNN_LOGE("  *  CUDA Gemm load_param  quantize_term=%d falls back to CPU", quantize_term);
+            support_cuda = false;
+            support_fp16_storage = false;
+            support_bf16_storage = false;
+            support_int8_storage = false;
+            support_packing = false;
+            quant = {};
+            return 0;
         }
+
+        support_cuda = true;
 
         // CUDA accepts half-width activations for all supported weight formats.
         support_fp16_storage = true;
@@ -85,13 +95,9 @@ namespace ncnn {
         }
 #endif // NCNN_INT8
         one_blob_only = false;
+        support_cuda = false;
         support_int8_storage = false;
         const int term = pd.get(18, 0);
-        if (pd.get(23, 0) && term != 901 && term != 902)
-        {
-            NCNN_LOGE("  *  CUDA Gemm load_param failed  rotation requires channel-wise INT8 weights");
-            return -1;
-        }
 #if NCNN_WEIGHT_QUANT
         const int ret = term >= 400 ? load_weight_params(pd) : Gemm::load_param(pd);
 #else
@@ -99,6 +105,13 @@ namespace ncnn {
 #endif // NCNN_WEIGHT_QUANT
         if (ret != 0)
             return ret;
+
+        if (term < 400)
+        {
+            support_cuda = true;
+            support_fp16_storage = true;
+            support_bf16_storage = true;
+        }
 
         // Legacy INT8 uses one scale for B. Block-quantized weights have
         // a different layout and must never be read as this format.
@@ -125,6 +138,14 @@ namespace ncnn {
         {
             NCNN_LOGE("  *  CUDA Gemm load_param failed  invalid constant shapes or C broadcast type");
             return -1;
+        }
+        if (!support_cuda)
+        {
+            support_int8_storage = false;
+            support_fp16_storage = false;
+            support_bf16_storage = false;
+            support_packing = false;
+            return 0;
         }
         support_int8_storage = quantize_term == 2 || quantize_term >= 800;
         return 0;
@@ -596,6 +617,8 @@ namespace ncnn {
         host_scales.release();
         host_input_scales.release();
         model_input_scales.release();
+        if (!support_cuda)
+            return Gemm::load_model(mb);
         if (quantize_term >= 400)
             return load_weight_model(mb);
 #endif // NCNN_WEIGHT_QUANT
@@ -633,6 +656,8 @@ namespace ncnn {
 
     int Gemm_cuda::create_pipeline(const Option& opt)
     {
+        if (!support_cuda)
+            return 0;
 #if NCNN_WEIGHT_QUANT
         if (quantize_term >= 400)
         {
@@ -663,6 +688,8 @@ namespace ncnn {
 
     int Gemm_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
+        if (!support_cuda)
+            return 0;
         if (!constantA && !constantB && (!constantC || constant_broadcast_type_C == -1))
             return 0;
 
@@ -851,6 +878,11 @@ namespace ncnn {
 
     int Gemm_cuda::run(const CudaMat* inputs, size_t input_count, CudaMat& output, CudaCompute& cmd, const Option& opt) const
     {
+        if (!support_cuda)
+        {
+            NCNN_LOGE("  *  CUDA Gemm forward failed  parameters require CPU execution");
+            return -1;
+        }
         NCNN_LOGE("  *  Running CUDA Gemm forward  alpha=%.6f beta=%.6f transA=%d transB=%d constantA=%d constantB=%d constantC=%d broadcastC=%d output_N1M=%d output_transpose=%d quantize_term=%d output_elemtype=%d",
                   alpha, beta, transA, transB, constantA, constantB, constantC,
                   constant_broadcast_type_C, output_N1M, output_transpose, quantize_term, output_elemtype);

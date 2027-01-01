@@ -4561,7 +4561,7 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
     // preserve kv cache storage layout and reserved capacity
     const int layer_index = d->net->blobs()[blob_index].producer;
     const Layer* layer = layer_index >= 0 && layer_index < (int)d->net->layers().size() ? d->net->layers()[layer_index] : 0;
-    if (layer && (layer->typeindex == LayerType::MultiHeadAttention || layer->typeindex == LayerType::SDPA) && layer->tops.size() == 3 && blob_index != layer->tops[0])
+    if (layer && is_kvcache_layer(layer) && blob_index != layer->tops[0])
         type = 1;
 
     bool need_extract = d->blob_mats[blob_index].dims == 0;
@@ -4645,6 +4645,7 @@ int Extractor::extract(int blob_index, Mat& feat, int type)
             }
 
             ncnn::VkCompute cmd(d->net->vulkan_device());
+            cmd.set_command_reorder(d->opt.use_vulkan_command_reorder);
 #if NCNN_BENCHMARK
             cmd.create_query_pool(d->net->layers().size() * 2);
 #endif // NCNN_BENCHMARK

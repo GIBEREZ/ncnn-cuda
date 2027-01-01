@@ -30,6 +30,15 @@
 
 #include <arm_neon.h>
 
+// Portable FMA macros: use hardware FMA on AArch64, fall back to MLA on AArch32
+#if defined(__aarch64__)
+#define VFMAQ_F32(a, b, c) vfmaq_f32(a, b, c)
+#define VFMSQ_F32(a, b, c) vfmsq_f32(a, b, c)
+#else
+#define VFMAQ_F32(a, b, c) vmlaq_f32(a, b, c)
+#define VFMSQ_F32(a, b, c) vmlsq_f32(a, b, c)
+#endif
+
 #define c_inv_mant_mask ~0x7f800000u
 #define c_cephes_SQRTHF 0.707106781186547524
 #define c_cephes_log_p0 7.0376836292E-2

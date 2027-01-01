@@ -16,8 +16,13 @@ namespace ncnn {
     }
 
     Embed_cuda::Embed_cuda()
-        : num_output(0), input_dim(0), bias_term(0), weight_data_size(0), quantize_term(0), weight_scale(1.f), weights_bf16(false)
+        : weight_scale(1.f), weights_bf16(false)
     {
+        num_output = 0;
+        input_dim = 0;
+        bias_term = 0;
+        weight_data_size = 0;
+        quantize_term = 0;
         one_blob_only = true;
         support_cuda = true;
         support_fp16_storage = true;
@@ -32,36 +37,61 @@ namespace ncnn {
         weights.release();
         bias.release();
         descales.release();
-        weight_data_size = 0;
+        support_cuda = false;
         support_int8_storage = false;
+        support_fp16_storage = false;
+        support_bf16_storage = false;
+        weight_scale = 1.f;
 
-        num_output = pd.get(0, 0);
-        input_dim = pd.get(1, 0);
-        bias_term = pd.get(2, 0);
-        const int size = pd.get(3, 0);
-        quantize_term = pd.get(18, 0);
+        const int ret = Embed::load_param(pd);
+        if (ret != 0)
+            return ret;
 
-        if (num_output <= 0 || input_dim <= 0 || (long long)num_output * input_dim != size)
+        if (num_output <= 0 || input_dim <= 0 || (long long)num_output * input_dim != weight_data_size)
             return embed_error("load_param", "invalid embedding table dimensions");
-        if (quantize_term >= 400 && quantize_term != 900)
-            return embed_error("load_param", "unsupported packed weight format");
+
+        if (quantize_term == 0)
+        {
+            support_cuda = true;
+            support_fp16_storage = true;
+            support_bf16_storage = true;
+            return 0;
+        }
+
         if (quantize_term == 900)
         {
 #if NCNN_WEIGHT_QUANT
-            if (num_output % 32)
-                return embed_error("load_param", "Q8_0 requires complete 32-element blocks");
+            // Embed::load_param already validated complete 32-element blocks.
+            support_cuda = true;
+            support_int8_storage = true;
+            return 0;
 #else
             return embed_error("load_param", "weight quantization disabled at build time");
 #endif
         }
-#if !NCNN_INT8
-        else if (quantize_term)
+
+#if NCNN_WEIGHT_QUANT
+        if (quantize_term == 903 || quantize_term == 904 || quantize_term == 905)
+        {
+            // Q4_0, Q4_K and Q6_K embedding tables run on the CPU layer.
+            NCNN_LOGE("  *  CUDA Embed load_param  quantize_term=%d falls back to CPU", quantize_term);
+            return 0;
+        }
+#endif
+
+        if (quantize_term && quantize_term < 400)
+        {
+#if NCNN_INT8
+            support_cuda = true;
+            support_int8_storage = true;
+            return 0;
+#else
             return embed_error("load_param", "INT8 disabled at build time");
 #endif
-        support_int8_storage = quantize_term != 0;
-        support_fp16_storage = !quantize_term;
-        support_bf16_storage = !quantize_term;
-        weight_data_size = size;
+        }
+
+        // Any other base-supported format runs on the CPU layer.
+        NCNN_LOGE("  *  CUDA Embed load_param  quantize_term=%d falls back to CPU", quantize_term);
         return 0;
     }
 
@@ -80,6 +110,9 @@ namespace ncnn {
         bias.release();
         descales.release();
         weight_scale = 1.f;
+        weights_bf16 = false;
+        if (!support_cuda)
+            return Embed::load_model(mb);
         if (weight_data_size == 0)
             return embed_error("load_model", "missing valid parameters");
 
@@ -122,6 +155,8 @@ namespace ncnn {
 
     int Embed_cuda::upload_model(CudaTransfer& cmd, const Option& opt)
     {
+        if (!support_cuda)
+            return 0;
         // CudaTransfer converts only floating tables. INT8 remains byte-exact.
         cmd.record_upload(weight_data, weights, opt);
         weights_bf16 = !quantize_term && opt.use_bf16_storage;
@@ -163,6 +198,8 @@ namespace ncnn {
     int Embed_cuda::forward(const CudaMat& input_blob, CudaMat& output_blob, CudaCompute& cmd, const Option& opt) const
     {
         NCNN_LOGE("  *  Running CUDA Embed forward  num_output=%d input_dim=%d bias_term=%d quantize_term=%d", num_output, input_dim, bias_term, quantize_term);
+        if (!support_cuda)
+            return embed_error("forward", "layer is configured for CPU execution");
         if (input_blob.empty() || !input_blob.gpu_data)
             return embed_error("forward", "input_blob is empty", -100);
         if (input_blob.elemsize != sizeof(int) || input_blob.dims < 1 || input_blob.dims > 4
